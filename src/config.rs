@@ -25,10 +25,36 @@ pub struct AppConfig {
     pub scale_slider: f32,
     pub band: String,
     pub mode: String,
+    // Optional Hamlib-compatible (rigctld) network server for WSJT-X, loggers, etc.
+    #[serde(default)]
+    pub hamlib_enabled: bool,
+    #[serde(default = "default_hamlib_port")]
+    pub hamlib_port: u16,
+    #[serde(default)]
+    pub hamlib_allow_lan: bool,
+    // Optional link to N3FJP's TCP API (N3FJP is the server; this app connects to it).
+    #[serde(default)]
+    pub n3fjp_enabled: bool,
+    #[serde(default = "default_n3fjp_host")]
+    pub n3fjp_host: String,
+    #[serde(default = "default_n3fjp_port")]
+    pub n3fjp_port: u16,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_hamlib_port() -> u16 {
+    4532
+}
+
+fn default_n3fjp_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_n3fjp_port() -> u16 {
+    1100
 }
 
 impl Default for AppConfig {
@@ -49,6 +75,12 @@ impl Default for AppConfig {
             scale_slider: 60.0,
             band: "20 M".to_string(),
             mode: "USB".to_string(),
+            hamlib_enabled: false,
+            hamlib_port: default_hamlib_port(),
+            hamlib_allow_lan: false,
+            n3fjp_enabled: false,
+            n3fjp_host: default_n3fjp_host(),
+            n3fjp_port: default_n3fjp_port(),
         }
     }
 }

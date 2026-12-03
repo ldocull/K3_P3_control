@@ -44,6 +44,10 @@ pub struct RigState {
     // K3 sub receiver on/off (SB;)
     pub sub_on: bool,
     pub mode_b: Option<u8>,
+    // Last band / mode reported for VFO A. Unlike band_id / mode_id (consumed by the UI),
+    // these stay put so other threads (the rigctl server) can read them.
+    pub band_a: Option<u8>,
+    pub mode_a: Option<u8>,
     pub band_id: Option<u8>,
     pub mode_id: Option<u8>,
     pub span_val: Option<u32>,
@@ -72,6 +76,8 @@ impl Default for RigState {
             band_b: None,
             sub_on: false,
             mode_b: None,
+            band_a: None,
+            mode_a: None,
             band_id: None,
             mode_id: None,
             span_val: None,
@@ -388,6 +394,7 @@ pub fn serial_worker(
                                     // band_id is take()n by the UI, so track the last value here
                                     changed |= last_band != Some(b);
                                     last_band = Some(b);
+                                    st.band_a = Some(b);
                                     st.band_id = Some(b);
                                 }
                             }
@@ -397,6 +404,7 @@ pub fn serial_worker(
                                 if let Ok(md) = s[2..s.len() - 1].parse::<u8>() {
                                     changed |= last_mode != Some(md);
                                     last_mode = Some(md);
+                                    st.mode_a = Some(md);
                                     st.mode_id = Some(md);
                                 }
                             }

@@ -9,6 +9,8 @@
 mod comms;
 mod config;
 mod meters;
+mod n3fjp;
+mod rigctl;
 mod station;
 mod video;
 mod widgets;
@@ -154,6 +156,11 @@ struct ElecraftP3App {
     sub_on: bool,
     // WR9R antenna switch + KAT500 tuner pop-out window
     station: station::StationPanel,
+    // Setup window (serial / video settings + optional Hamlib server)
+    setup_open: bool,
+    rigctl: rigctl::RigctlServer,
+    // Optional client link to N3FJP's TCP API
+    n3fjp: n3fjp::N3fjpLink,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
 
@@ -231,7 +238,7 @@ impl ElecraftP3App {
                 egui::WindowLevel::Normal
             }));
 
-        Self {
+        let mut app = Self {
             config,
             rig_state,
             serial_tx,
@@ -258,6 +265,9 @@ impl ElecraftP3App {
             vfo_b_mode: None,
             sub_on: false,
             station: station::StationPanel::new(Arc::clone(&running)),
+            setup_open: false,
+            rigctl: rigctl::RigctlServer::new(),
+            n3fjp: n3fjp::N3fjpLink::new(),
             cw_decode_active,
             meter_poll_active,
             meters: MeterBallistics::new(),
@@ -266,6 +276,305 @@ impl ElecraftP3App {
             ignore_poll_until: Instant::now(),
             hover_freq: None,
             running,
+        };
+        if app.config.hamlib_enabled {
+            app.start_rigctl();
+        }
+        if app.config.n3fjp_enabled {
+            app.start_n3fjp();
+        }
+        app
+    }
+
+    /// (Re)start the Hamlib-compatible network server with the current settings.
+    fn start_rigctl(&mut self) {
+        self.rigctl.start(
+            self.config.hamlib_port,
+            self.config.hamlib_allow_lan,
+            Arc::clone(&self.rig_state),
+            self.serial_tx.clone(),
+            Arc::clone(&self.running),
+        );
+    }
+
+    /// Stop the network server first on exit so a keyed transmitter is released.
+    fn shutdown_rigctl(&mut self) {
+        self.rigctl.stop();
+    }
+
+    /// (Re)connect the N3FJP API link with the current settings.
+    fn start_n3fjp(&mut self) {
+        let host = self.config.n3fjp_host.clone();
+        self.n3fjp.start(
+            &host,
+            self.config.n3fjp_port,
+            Arc::clone(&self.rig_state),
+            self.serial_tx.clone(),
+            Arc::clone(&self.running),
+        );
+    }
+
+    fn shutdown_n3fjp(&mut self) {
+        self.n3fjp.stop();
+    }
+
+    /// Setup window: radio serial port, video source and the optional Hamlib server.
+    fn show_setup_window(&mut self, ctx: &egui::Context) {
+        if !self.setup_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Setup")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                // ---- Radio / video ----
+                ui.label(egui::RichText::new("Radio and video").strong());
+                egui::Grid::new("setup_radio_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Video source:");
+                        egui::ComboBox::from_id_salt("vid_combo")
+                            .width(70.0)
+                            .selected_text(format!("{}", self.config.video_source))
+                            .show_ui(ui, |ui| {
+                                for &cam in &self.available_cameras {
+                                    ui.selectable_value(
+                                        &mut self.config.video_source,
+                                        cam,
+                                        format!("{}", cam),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Radio COM port:");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("port_combo")
+                                .width(90.0)
+                                .selected_text(&self.config.comm_port)
+                                .show_ui(ui, |ui| {
+                                    for port in &self.available_ports {
+                                        ui.selectable_value(
+                                            &mut self.config.comm_port,
+                                            port.clone(),
+                                            port,
+                                        );
+                                    }
+                                });
+                            if ui.button("Rescan").clicked() {
+                                self.available_ports = serialport::available_ports()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|p| p.port_name)
+                                    .collect();
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Baud rate:");
+                        egui::ComboBox::from_id_salt("baud_combo")
+                            .width(90.0)
+                            .selected_text(format!("{}", self.config.comm_rate))
+                            .show_ui(ui, |ui| {
+                                for &rate in &[4800, 9600, 19200, 38400, 57600, 115200] {
+                                    ui.selectable_value(
+                                        &mut self.config.comm_rate,
+                                        rate,
+                                        format!("{}", rate),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                if ui.button("Apply & Save").clicked() {
+                    self.config.save();
+                    let _ = self.video_source_tx.send(self.config.video_source);
+                    let _ = self.serial_tx.send(SerialCmd::Reconnect(
+                        self.config.comm_port.clone(),
+                        self.config.comm_rate,
+                    ));
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // ---- Hamlib-compatible network server ----
+                ui.label(egui::RichText::new("Hamlib network server (optional)").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Lets WSJT-X, N3FJP and other programs share the radio over TCP. \
+                         This app keeps the only serial connection to the K3.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+
+                let mut enabled = self.rigctl.is_running();
+                if ui
+                    .checkbox(&mut enabled, "Enable Hamlib (rigctld-compatible) server")
+                    .changed()
+                {
+                    self.config.hamlib_enabled = enabled;
+                    if enabled {
+                        self.start_rigctl();
+                    } else {
+                        self.shutdown_rigctl();
+                    }
+                    // stays unchecked (and shows the error) if the port could not be opened
+                    self.config.hamlib_enabled = self.rigctl.is_running();
+                    self.config.save();
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label("Port:");
+                    ui.add(egui::DragValue::new(&mut self.config.hamlib_port).range(1024..=65535));
+                    if ui
+                        .checkbox(
+                            &mut self.config.hamlib_allow_lan,
+                            "Allow other computers on the network",
+                        )
+                        .changed()
+                        && self.rigctl.is_running()
+                    {
+                        self.start_rigctl();
+                        self.config.save();
+                    }
+                });
+                if self.rigctl.is_running()
+                    && ui.button("Apply port (restarts the server)").clicked()
+                {
+                    self.start_rigctl();
+                    self.config.save();
+                }
+
+                ui.add_space(4.0);
+                let status = self.rigctl.status();
+                let ok = self.rigctl.is_running();
+                let color = if ok {
+                    egui::Color32::from_rgb(60, 190, 110)
+                } else if status.starts_with("Cannot") {
+                    egui::Color32::from_rgb(230, 70, 70)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.horizontal(|ui| {
+                    ui.colored_label(color, "●");
+                    ui.label(format!(
+                        "{}   |   clients: {}",
+                        status,
+                        self.rigctl.client_count()
+                    ));
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "WSJT-X: Settings > Radio > Rig = \"Hamlib NET rigctl\", \
+                         Network Server = 127.0.0.1:{}, PTT Method = CAT.",
+                        self.config.hamlib_port
+                    ))
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Activity log")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.rigctl.clear_log();
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in self.rigctl.log_lines() {
+                                    ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                }
+                            });
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // ---- N3FJP logger link (N3FJP TCP API) ----
+                ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
+                         click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
+                         its rig interface set to None.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.0);
+
+                let mut link_on = self.n3fjp.is_running();
+                if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
+                    self.config.n3fjp_enabled = link_on;
+                    if link_on {
+                        self.start_n3fjp();
+                    } else {
+                        self.shutdown_n3fjp();
+                    }
+                    self.config.save();
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Host:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.config.n3fjp_host)
+                            .desired_width(110.0),
+                    );
+                    ui.label("Port:");
+                    ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
+                });
+                if self.n3fjp.is_running()
+                    && ui.button("Apply host / port (reconnects)").clicked()
+                {
+                    self.start_n3fjp();
+                    self.config.save();
+                }
+
+                ui.add_space(4.0);
+                let n3_color = if self.n3fjp.is_connected() {
+                    egui::Color32::from_rgb(60, 190, 110)
+                } else if self.n3fjp.is_running() {
+                    egui::Color32::from_rgb(230, 170, 40)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.horizontal(|ui| {
+                    ui.colored_label(n3_color, "●");
+                    ui.label(self.n3fjp.status());
+                });
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("N3FJP activity log")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.n3fjp.clear_log();
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("n3fjp_log_scroll")
+                            .max_height(140.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in self.n3fjp.log_lines() {
+                                    ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                }
+                            });
+                    });
+            });
+        if !open {
+            self.setup_open = false;
         }
     }
 
@@ -1009,59 +1318,57 @@ impl eframe::App for ElecraftP3App {
 
             ui.separator();
 
-            // Row 1: Hardware Connection & Save/Exit
+            // Row 1: Setup button, status lights & Exit
             ui.horizontal(|ui| {
-                ui.label("VID:");
-                egui::ComboBox::from_id_salt("vid_combo")
-                    .width(48.0)
-                    .selected_text(format!("{}", self.config.video_source))
-                    .show_ui(ui, |ui| {
-                        for &cam in &self.available_cameras {
-                            ui.selectable_value(
-                                &mut self.config.video_source,
-                                cam,
-                                format!("{}", cam),
-                            );
-                        }
-                    });
-
-                ui.label("COM:");
-                egui::ComboBox::from_id_salt("port_combo")
-                    .width(74.0)
-                    .selected_text(&self.config.comm_port)
-                    .show_ui(ui, |ui| {
-                        for port in &self.available_ports {
-                            ui.selectable_value(&mut self.config.comm_port, port.clone(), port);
-                        }
-                    });
-
-                ui.label("Baud:");
-                egui::ComboBox::from_id_salt("baud_combo")
-                    .width(70.0)
-                    .selected_text(format!("{}", self.config.comm_rate))
-                    .show_ui(ui, |ui| {
-                        for &rate in &[4800, 9600, 19200, 38400, 57600, 115200] {
-                            ui.selectable_value(
-                                &mut self.config.comm_rate,
-                                rate,
-                                format!("{}", rate),
-                            );
-                        }
-                    });
-
-                if ui.button("Apply & Save").clicked() {
-                    self.config.save();
-                    let _ = self.video_source_tx.send(self.config.video_source);
-                    let _ = self.serial_tx.send(SerialCmd::Reconnect(
-                        self.config.comm_port.clone(),
-                        self.config.comm_rate,
-                    ));
+                if ui
+                    .selectable_label(self.setup_open, "  Setup...  ")
+                    .on_hover_text("Radio COM port, video source and the Hamlib network server")
+                    .clicked()
+                {
+                    self.setup_open = !self.setup_open;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "COM {} @ {}",
+                        self.config.comm_port, self.config.comm_rate
+                    ))
+                    .small()
+                    .weak(),
+                );
+                if self.rigctl.is_running() {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Hamlib :{}  ({} client{})",
+                            self.config.hamlib_port,
+                            self.rigctl.client_count(),
+                            if self.rigctl.client_count() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(60, 190, 110)),
+                    );
+                }
+                if self.n3fjp.is_running() {
+                    ui.separator();
+                    let (text, color) = if self.n3fjp.is_connected() {
+                        ("N3FJP linked", egui::Color32::from_rgb(60, 190, 110))
+                    } else {
+                        ("N3FJP waiting", egui::Color32::from_rgb(230, 170, 40))
+                    };
+                    ui.label(egui::RichText::new(text).small().color(color))
+                        .on_hover_text(self.n3fjp.status());
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Exit").clicked() {
                         self.config.save();
                         self.stop_tune_if_active();
+                        self.shutdown_rigctl();
+                        self.shutdown_n3fjp();
                         self.running.store(false, Ordering::SeqCst);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1361,7 +1668,10 @@ impl eframe::App for ElecraftP3App {
             let _ = self.serial_tx.send(SerialCmd::Wake);
         }
 
-        // 9b. Frequency entry pop-up (drawn last so it sits on top of the panels)
+        // 9b. Setup window (serial / video settings, Hamlib server)
+        self.show_setup_window(ctx);
+
+        // 9c. Frequency entry pop-up (drawn last so it sits on top of the panels)
         if self.freq_dialog.is_some() {
             self.show_freq_dialog(ctx);
         }
@@ -1369,6 +1679,8 @@ impl eframe::App for ElecraftP3App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_tune_if_active();
+        self.shutdown_rigctl();
+        self.shutdown_n3fjp();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
     }
