@@ -1,0 +1,25 @@
+[package]
+name = "K3_P3"
+version = "1.9.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+serialport = "4.6"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+regex = "1.11"
+nokhwa = { version = "0.10", features = ["input-native"] }
+image = { version = "0.25", default-features = false, features = ["ico"] }
+reqwest = { version = "0.12", features = ["blocking"] }
+html-escape = "0.2"
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
+
+
+# Optimise dependencies (video decode, egui, image) even in debug builds; the app's own
+# code stays quick to compile. Release builds (`cargo run --release`) are faster still.
+[profile.dev.package."*"]
+opt-level = 3

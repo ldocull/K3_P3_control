@@ -1,0 +1,233 @@
+//! Reusable header widgets: VFO cards, pill buttons and the mouse-tune target.
+
+use eframe::egui::{self, Color32, CursorIcon, Sense, Stroke};
+
+pub const ACCENT: Color32 = Color32::from_rgb(0, 120, 215);
+pub const RX_COLOR: Color32 = Color32::from_rgb(60, 190, 110);
+pub const TX_COLOR: Color32 = Color32::from_rgb(235, 85, 70);
+
+pub const VFO_CARD_W: f32 = 232.0;
+pub const VFO_CARD_H: f32 = 56.0;
+pub const PILL_W: f32 = 56.0;
+pub const PILL_H: f32 = 26.0;
+
+/// Which VFO the mouse tunes when you click / scroll on the panadapter.
+#[derive(PartialEq, Clone, Copy)]
+pub enum TuneTarget {
+    A,
+    B,
+}
+
+impl TuneTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            TuneTarget::A => "VFO A",
+            TuneTarget::B => "VFO B",
+        }
+    }
+
+    /// Colour used on top of the (dark) panadapter video: cursor line + readout.
+    pub fn overlay_color(self) -> Color32 {
+        match self {
+            TuneTarget::A => Color32::from_rgb(255, 240, 80),
+            TuneTarget::B => Color32::from_rgb(255, 80, 255),
+        }
+    }
+
+    /// Same hue, but readable on the light or dark UI theme.
+    pub fn ui_color(self, dark: bool) -> Color32 {
+        match (self, dark) {
+            (TuneTarget::A, true) => Color32::from_rgb(255, 240, 80),
+            (TuneTarget::A, false) => Color32::from_rgb(150, 110, 0),
+            (TuneTarget::B, true) => Color32::from_rgb(255, 80, 255),
+            (TuneTarget::B, false) => Color32::from_rgb(170, 0, 170),
+        }
+    }
+}
+
+/// 14074000 -> "14.074.000"
+pub fn format_freq(hz: i64) -> String {
+    let hz = hz.max(0);
+    format!(
+        "{:02}.{:03}.{:03}",
+        hz / 1_000_000,
+        (hz % 1_000_000) / 1_000,
+        hz % 1_000
+    )
+}
+
+/// A clickable VFO readout card. The selected card gets an accent border and a
+/// "MOUSE" tag. `role` is an optional small tag ("RX"/"TX") shown in split mode.
+pub fn vfo_card(
+    ui: &mut egui::Ui,
+    dark: bool,
+    label: &str,
+    freq: i64,
+    selected: bool,
+    role: Option<(&str, Color32)>,
+    info: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(VFO_CARD_W, VFO_CARD_H), Sense::click());
+    let hovered = resp.hovered();
+    let painter = ui.painter();
+
+    let bg = match (dark, selected) {
+        (true, true) => Color32::from_rgb(28, 42, 58),
+        (true, false) => Color32::from_rgb(31, 34, 40),
+        (false, true) => Color32::from_rgb(226, 240, 253),
+        (false, false) => Color32::from_rgb(252, 253, 255),
+    };
+    let border = if selected {
+        ACCENT
+    } else if hovered {
+        if dark {
+            Color32::from_rgb(96, 104, 120)
+        } else {
+            Color32::from_rgb(160, 170, 186)
+        }
+    } else if dark {
+        Color32::from_rgb(56, 61, 71)
+    } else {
+        Color32::from_rgb(198, 205, 216)
+    };
+    let border_w = if selected { 2.0_f32 } else { 1.0_f32 };
+    painter.rect(rect, 8.0, bg, Stroke::new(border_w, border));
+
+    // Letter badge (A / B)
+    let badge = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 24.0, rect.center().y),
+        egui::vec2(26.0, 26.0),
+    );
+    let (badge_fill, badge_text) = if selected {
+        (ACCENT, Color32::WHITE)
+    } else if dark {
+        (
+            Color32::from_rgb(52, 57, 67),
+            Color32::from_rgb(165, 174, 188),
+        )
+    } else {
+        (
+            Color32::from_rgb(214, 220, 230),
+            Color32::from_rgb(90, 98, 112),
+        )
+    };
+    painter.rect_filled(badge, 6.0, badge_fill);
+    painter.text(
+        badge.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        badge_text,
+    );
+
+    // Frequency readout: bright when selected, dimmed otherwise.
+    // VFO B is magenta to match the P3 panadapter; VFO A stays green.
+    let is_b = label == "B";
+    let freq_color = match (is_b, dark, selected) {
+        (false, true, true) => Color32::from_rgb(80, 225, 130),
+        (false, true, false) => Color32::from_rgb(128, 142, 138),
+        (false, false, true) => Color32::from_rgb(0, 115, 50),
+        (false, false, false) => Color32::from_rgb(120, 132, 128),
+        (true, true, true) => Color32::from_rgb(255, 80, 255),
+        (true, true, false) => Color32::from_rgb(150, 120, 150),
+        (true, false, true) => Color32::from_rgb(170, 0, 170),
+        (true, false, false) => Color32::from_rgb(135, 115, 135),
+    };
+    painter.text(
+        egui::pos2(rect.left() + 46.0, rect.top() + 21.0),
+        egui::Align2::LEFT_CENTER,
+        format_freq(freq),
+        egui::FontId::monospace(22.0),
+        freq_color,
+    );
+
+    // Band / mode line under the frequency
+    painter.text(
+        egui::pos2(rect.left() + 46.0, rect.bottom() - 13.0),
+        egui::Align2::LEFT_CENTER,
+        info,
+        egui::FontId::proportional(11.5),
+        if dark {
+            Color32::from_rgb(150, 160, 175)
+        } else {
+            Color32::from_rgb(95, 105, 120)
+        },
+    );
+
+    // Right-hand tags: MOUSE (selected) on top, RX/TX (split) below
+    if selected {
+        let tune_color = if dark {
+            Color32::from_rgb(100, 175, 250)
+        } else {
+            ACCENT
+        };
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.top() + 15.0),
+            egui::Align2::RIGHT_CENTER,
+            "MOUSE",
+            egui::FontId::proportional(10.0),
+            tune_color,
+        );
+    }
+    if let Some((text, color)) = role {
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 15.0),
+            egui::Align2::RIGHT_CENTER,
+            text,
+            egui::FontId::proportional(11.0),
+            color,
+        );
+    }
+
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "Click to tune VFO {} with the mouse\nDouble-click to type a frequency",
+            label
+        ))
+}
+
+/// A compact rounded button; `active` fills it with the accent colour (used for SPLIT).
+pub fn pill_button(ui: &mut egui::Ui, text: &str, active: bool, tip: &str) -> egui::Response {
+    pill_button_colored(ui, text, active, ACCENT, tip)
+}
+
+/// Same as `pill_button`, but the "active" fill colour is chosen by the caller
+/// (TUNE uses red because it keys the transmitter).
+pub fn pill_button_colored(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    active_fill: Color32,
+    tip: &str,
+) -> egui::Response {
+    let mut rich = egui::RichText::new(text).strong().size(13.0);
+    if active {
+        rich = rich.color(Color32::WHITE);
+    }
+    let mut btn = egui::Button::new(rich).rounding(6.0);
+    if active {
+        btn = btn.fill(active_fill);
+    }
+    ui.add_sized(egui::vec2(PILL_W, PILL_H), btn)
+        .on_hover_text(tip)
+}
+
+/// Like `pill_button` but with a caller-chosen width (used for the band / mode grids).
+pub fn pill_button_w(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    width: f32,
+    tip: &str,
+) -> egui::Response {
+    let mut rich = egui::RichText::new(text).strong().size(13.0);
+    if active {
+        rich = rich.color(Color32::WHITE);
+    }
+    let mut btn = egui::Button::new(rich).rounding(6.0);
+    if active {
+        btn = btn.fill(ACCENT);
+    }
+    ui.add_sized(egui::vec2(width, PILL_H), btn)
+        .on_hover_text(tip)
+}

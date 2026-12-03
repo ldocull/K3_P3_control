@@ -1,0 +1,528 @@
+//! Serial CAT communications with the K3 / P3 and shared rig state.
+
+use regex::Regex;
+use serialport::SerialPort;
+use std::{
+    io::{Read, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::Receiver,
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub enum SerialCmd {
+    Write(String),
+    Reconnect(String, u32),
+    /// Wait (ms) before the next command, e.g. the K3 needs time to settle after a band change
+    Pause(u64),
+    /// Send nothing, but switch to fast polling for a while (e.g. a KAT500 tune is starting)
+    Wake,
+}
+
+/// How long polling stays fast after the last command or the last change seen at the rig.
+const ACTIVE_HOLD: Duration = Duration::from_millis(3000);
+/// Fast-mode state rotation step (FA/FB, #REF, #SCL, BN, MD ...).
+const ACTIVE_STATE_STEP: Duration = Duration::from_millis(250);
+/// Idle: one combined status burst per second.
+const IDLE_STATE_STEP: Duration = Duration::from_millis(1000);
+/// TX query cadence while active (meters off): keeps TUNE / PTT feeling immediate.
+const ACTIVE_TX_STEP: Duration = Duration::from_millis(250);
+/// Meter cadence when the meters are shown.
+const METER_STEP: Duration = Duration::from_millis(45);
+
+pub struct RigState {
+    pub frequency: i64,
+    pub frequency_b: i64,
+    // TX / RX VFO selection (FT; / FR;) -- split = TX on B while RX on A
+    pub tx_vfo_b: bool,
+    pub rx_vfo_b: bool,
+    // Band / mode currently reported for VFO B (BN$; / MD$;)
+    pub band_b: Option<u8>,
+    // K3 sub receiver on/off (SB;)
+    pub sub_on: bool,
+    pub mode_b: Option<u8>,
+    pub band_id: Option<u8>,
+    pub mode_id: Option<u8>,
+    pub span_val: Option<u32>,
+    pub scale_val: Option<f32>,
+    pub ref_val: Option<f32>,
+    pub connected: bool,
+    pub status_msg: String,
+
+    // K3 Meter states
+    pub is_tx: bool,
+    pub s_meter_bars: f32,
+    pub pwr_bars: f32,
+    pub swr_val: f32,
+
+    // CW / Data Text Decode buffer (TB;)
+    pub cw_text: String,
+}
+
+impl Default for RigState {
+    fn default() -> Self {
+        Self {
+            frequency: 14_074_000,
+            frequency_b: 14_074_000,
+            tx_vfo_b: false,
+            rx_vfo_b: false,
+            band_b: None,
+            sub_on: false,
+            mode_b: None,
+            band_id: None,
+            mode_id: None,
+            span_val: None,
+            scale_val: None,
+            ref_val: None,
+            connected: false,
+            status_msg: "Initializing...".into(),
+            is_tx: false,
+            s_meter_bars: 0.0,
+            pwr_bars: 0.0,
+            swr_val: 1.0,
+            cw_text: String::new(),
+        }
+    }
+}
+
+impl RigState {
+    /// Split is on when transmitting on VFO B while receiving on VFO A.
+    pub fn is_split(&self) -> bool {
+        self.tx_vfo_b && !self.rx_vfo_b
+    }
+}
+
+pub fn band_list() -> &'static [(&'static str, u8)] {
+    &[
+        ("160 M", 0),
+        ("80 M", 1),
+        ("60 M", 2),
+        ("40 M", 3),
+        ("30 M", 4),
+        ("20 M", 5),
+        ("17 M", 6),
+        ("15 M", 7),
+        ("12 M", 8),
+        ("10 M", 9),
+        ("6 M", 10),
+    ]
+}
+
+pub fn mode_list() -> &'static [(&'static str, u8)] {
+    &[
+        ("LSB", 1),
+        ("USB", 2),
+        ("CW", 3),
+        ("FM", 4),
+        ("AM", 5),
+        ("DATA", 6),
+        ("CW-R", 7),
+        ("DATA-R", 9),
+    ]
+}
+
+pub fn band_name_of(id: Option<u8>) -> Option<&'static str> {
+    let id = id?;
+    band_list().iter().find(|&&(_, i)| i == id).map(|&(n, _)| n)
+}
+
+pub fn mode_name_of(id: Option<u8>) -> Option<&'static str> {
+    let id = id?;
+    mode_list().iter().find(|&&(_, i)| i == id).map(|&(n, _)| n)
+}
+
+pub fn band_id_of(name: &str) -> Option<u8> {
+    band_list()
+        .iter()
+        .find(|&&(n, _)| n == name)
+        .map(|&(_, i)| i)
+}
+
+pub fn mode_id_of(name: &str) -> Option<u8> {
+    mode_list()
+        .iter()
+        .find(|&&(n, _)| n == name)
+        .map(|&(_, i)| i)
+}
+
+/// The K3 only lets CAT set the band of VFO A (BN). For VFO B the band follows the
+/// frequency, so picking a band for B moves it to this typical frequency (Hz) in that band.
+pub fn band_default_hz(band_id: u8) -> i64 {
+    match band_id {
+        0 => 1_850_000,   // 160 M
+        1 => 3_750_000,   // 80 M
+        2 => 5_357_000,   // 60 M
+        3 => 7_150_000,   // 40 M
+        4 => 10_130_000,  // 30 M
+        5 => 14_200_000,  // 20 M
+        6 => 18_130_000,  // 17 M
+        7 => 21_250_000,  // 15 M
+        8 => 24_950_000,  // 12 M
+        9 => 28_400_000,  // 10 M
+        10 => 50_125_000, // 6 M
+        _ => 14_200_000,
+    }
+}
+
+pub fn serial_worker(
+    mut port_name: String,
+    mut baud_rate: u32,
+    rx: Receiver<SerialCmd>,
+    rig_state: Arc<Mutex<RigState>>,
+    cw_decode_active: Arc<AtomicBool>,
+    meter_poll_active: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+) {
+    let re_fa = Regex::new(r"FA0[^;]*;").unwrap();
+    let re_fb = Regex::new(r"FB0[^;]*;").unwrap();
+    let re_ft = Regex::new(r"FT[01];").unwrap();
+    let re_fr = Regex::new(r"FR[01];").unwrap();
+    let re_sb = Regex::new(r"SB[01];").unwrap();
+    let re_bn = Regex::new(r"BN[^;]*;").unwrap();
+    let re_bnb = Regex::new(r"BN\$[^;]*;").unwrap();
+    let re_mdb = Regex::new(r"MD\$[^;]*;").unwrap();
+    let re_md = Regex::new(r"MD[^;]*;").unwrap();
+    let re_spn = Regex::new(r"#SPN[^;]*;").unwrap();
+    let re_scl = Regex::new(r"#SCL[^;]*;").unwrap();
+    let re_ref = Regex::new(r"#REF[^;]*;").unwrap();
+    let re_bg = Regex::new(r"BG[^;]*;").unwrap();
+    let re_sw = Regex::new(r"SW[^;]*;").unwrap();
+    let re_tq = Regex::new(r"TQ[01];").unwrap();
+
+    let open_port = |name: &str, rate: u32, cw_on: bool| -> Option<Box<dyn SerialPort>> {
+        let mut p = serialport::new(name, rate)
+            .timeout(Duration::from_millis(35))
+            .open()
+            .ok()?;
+        let _ = p.write_data_terminal_ready(false);
+        let _ = p.write_request_to_send(false);
+        // Disable unsolicited K3 terminal text streaming (TT0;) on startup
+        let init_cmd = if cw_on {
+            b"TT0;#SPN;#SCL;#REF;FB;FT;FR;TB;" as &[u8]
+        } else {
+            b"TT0;#SPN;#SCL;#REF;FB;FT;FR;" as &[u8]
+        };
+        let _ = p.write_all(init_cmd);
+        Some(p)
+    };
+
+    let mut port = open_port(
+        &port_name,
+        baud_rate,
+        cw_decode_active.load(Ordering::Relaxed),
+    );
+    {
+        let mut st = rig_state.lock().unwrap();
+        st.connected = port.is_some();
+        st.status_msg = if port.is_some() {
+            format!("CAT: {}", port_name)
+        } else {
+            format!("CAT Offline ({})", port_name)
+        };
+    }
+
+    let mut slow_step: u8 = 0;
+    let mut idle_step: u8 = 0;
+    let mut last_band: Option<u8> = None;
+    let mut last_mode: Option<u8> = None;
+    let mut read_buf = String::new();
+    let mut last_fast_poll = Instant::now();
+    let mut last_cw_poll = Instant::now();
+    let mut last_slow_poll = Instant::now();
+    let mut last_reconnect_try = Instant::now();
+    // Start in fast mode so the UI fills in quickly after launch.
+    let mut active_until = Instant::now() + ACTIVE_HOLD;
+
+    while running.load(Ordering::SeqCst) {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                SerialCmd::Write(s) => {
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                    if let Some(p) = port.as_mut() {
+                        let _ = p.write_all(s.as_bytes());
+                    }
+                }
+                SerialCmd::Pause(ms) => {
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                SerialCmd::Wake => {
+                    active_until = Instant::now() + ACTIVE_HOLD;
+                }
+                SerialCmd::Reconnect(new_port, new_rate) => {
+                    port_name = new_port;
+                    baud_rate = new_rate;
+                    read_buf.clear();
+                    port = open_port(
+                        &port_name,
+                        baud_rate,
+                        cw_decode_active.load(Ordering::Relaxed),
+                    );
+                    let mut st = rig_state.lock().unwrap();
+                    st.connected = port.is_some();
+                    st.status_msg = if port.is_some() {
+                        format!("CAT: {}", port_name)
+                    } else {
+                        format!("CAT Offline ({})", port_name)
+                    };
+                }
+            }
+        }
+
+        if port.is_none() && last_reconnect_try.elapsed() >= Duration::from_secs(3) {
+            last_reconnect_try = Instant::now();
+            port = open_port(
+                &port_name,
+                baud_rate,
+                cw_decode_active.load(Ordering::Relaxed),
+            );
+            let mut st = rig_state.lock().unwrap();
+            st.connected = port.is_some();
+            if port.is_some() {
+                st.status_msg = format!("CAT: {}", port_name);
+                active_until = Instant::now() + ACTIVE_HOLD;
+            }
+        }
+
+        if let Some(p) = port.as_mut() {
+            let mut tmp = [0u8; 512];
+            if let Ok(n) = p.read(&mut tmp) {
+                if n > 0 {
+                    read_buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                    if read_buf.len() > 4096 {
+                        read_buf.clear();
+                    }
+                    while let Some(semi_idx) = read_buf.find(';') {
+                        let msg: String = read_buf.drain(..=semi_idx).collect();
+                        let mut st = rig_state.lock().unwrap();
+                        // Any change reported by the rig (knob turned, band/mode/TX switched at
+                        // the radio) wakes fast polling so the UI follows it closely.
+                        let mut changed = false;
+
+                        if let Some(m) = re_tq.find(&msg) {
+                            // TQ0; = receive, TQ1; = transmit (cheap TX query when meters are off)
+                            let tx = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.is_tx != tx;
+                            st.is_tx = tx;
+                            if !tx {
+                                st.pwr_bars = 0.0;
+                                st.swr_val = 1.0;
+                            }
+                        } else if let Some(m) = re_bg.find(&msg) {
+                            let s = m.as_str();
+                            let tx = s.contains('T');
+                            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                            let val = digits.parse::<f32>().unwrap_or(0.0);
+                            changed |= st.is_tx != tx;
+                            st.is_tx = tx;
+                            if tx {
+                                st.pwr_bars = val;
+                            } else {
+                                st.s_meter_bars = val;
+                                st.pwr_bars = 0.0;
+                                st.swr_val = 1.0;
+                            }
+                        } else if let Some(m) = re_sw.find(&msg) {
+                            let s = m.as_str();
+                            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+                            if !digits.is_empty() && digits != "209" {
+                                if let Ok(raw_swr) = digits.parse::<f32>() {
+                                    st.swr_val = (raw_swr / 10.0).max(1.0);
+                                }
+                            }
+                        } else if let Some(m) = re_fa.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 6 {
+                                if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
+                                    changed |= st.frequency != f;
+                                    st.frequency = f;
+                                }
+                            }
+                        } else if let Some(m) = re_fb.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 6 {
+                                if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
+                                    changed |= st.frequency_b != f;
+                                    st.frequency_b = f;
+                                }
+                            }
+                        } else if let Some(m) = re_ft.find(&msg) {
+                            // FT0; = TX on VFO A, FT1; = TX on VFO B
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.tx_vfo_b != v;
+                            st.tx_vfo_b = v;
+                        } else if let Some(m) = re_fr.find(&msg) {
+                            // FR0; = RX on VFO A, FR1; = RX on VFO B
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.rx_vfo_b != v;
+                            st.rx_vfo_b = v;
+                        } else if let Some(m) = re_sb.find(&msg) {
+                            // SB0; = sub receiver off, SB1; = on
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.sub_on != v;
+                            st.sub_on = v;
+                        } else if let Some(m) = re_bnb.find(&msg) {
+                            // BN$nn; = VFO B band
+                            let s = m.as_str();
+                            if s.len() > 4 {
+                                if let Ok(b) = s[3..s.len() - 1].parse::<u8>() {
+                                    changed |= st.band_b != Some(b);
+                                    st.band_b = Some(b);
+                                }
+                            }
+                        } else if let Some(m) = re_mdb.find(&msg) {
+                            // MD$n; = VFO B mode
+                            let s = m.as_str();
+                            if s.len() > 4 {
+                                if let Ok(md) = s[3..s.len() - 1].parse::<u8>() {
+                                    changed |= st.mode_b != Some(md);
+                                    st.mode_b = Some(md);
+                                }
+                            }
+                        } else if let Some(m) = re_bn.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 3 {
+                                if let Ok(b) = s[2..s.len() - 1].parse::<u8>() {
+                                    // band_id is take()n by the UI, so track the last value here
+                                    changed |= last_band != Some(b);
+                                    last_band = Some(b);
+                                    st.band_id = Some(b);
+                                }
+                            }
+                        } else if let Some(m) = re_md.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 3 {
+                                if let Ok(md) = s[2..s.len() - 1].parse::<u8>() {
+                                    changed |= last_mode != Some(md);
+                                    last_mode = Some(md);
+                                    st.mode_id = Some(md);
+                                }
+                            }
+                        } else if let Some(m) = re_spn.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 5 {
+                                if let Ok(span) = s[4..s.len() - 1].parse::<u32>() {
+                                    st.span_val = Some(span);
+                                }
+                            }
+                        } else if let Some(m) = re_scl.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 5 {
+                                if let Ok(scl) = s[4..s.len() - 1].parse::<f32>() {
+                                    st.scale_val = Some(scl);
+                                }
+                            }
+                        } else if let Some(m) = re_ref.find(&msg) {
+                            let s = m.as_str();
+                            if s.len() > 5 {
+                                if let Ok(rf) = s[4..s.len() - 1].parse::<f32>() {
+                                    st.ref_val = Some(rf);
+                                }
+                            }
+                        } else if let Some(tb_pos) = msg.find("TB") {
+                            // Strictly ignore TB responses unless CW Decode button is toggled ON
+                            if cw_decode_active.load(Ordering::Relaxed) {
+                                // K3 TB response format: TBtrnn<text>; (5-byte header + ';' terminator)
+                                let tb_slice = &msg[tb_pos..];
+                                if tb_slice.len() > 6 && tb_slice.ends_with(';') {
+                                    let decoded = &tb_slice[5..tb_slice.len() - 1];
+                                    if !decoded.is_empty() {
+                                        st.cw_text.push_str(decoded);
+                                        let char_len = st.cw_text.chars().count();
+                                        if char_len > 240 {
+                                            st.cw_text =
+                                                st.cw_text.chars().skip(char_len - 240).collect();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            active_until = Instant::now() + ACTIVE_HOLD;
+                        }
+                    }
+                }
+            }
+
+            let meters_active = meter_poll_active.load(Ordering::Relaxed);
+            let is_tx = rig_state.lock().unwrap().is_tx;
+            // Fast while something is changing (our commands, rig-side changes) or transmitting.
+            let active = is_tx || Instant::now() < active_until;
+
+            // 1. TX / meter poll.
+            //    Meters shown: BG; (S-meter / power) at 45 ms, plus SW; while transmitting.
+            //    Meters hidden: no meter queries at all, only the tiny TQ; TX query -- every
+            //    250 ms while active, otherwise folded into the once-a-second idle burst below.
+            let tx_poll: Option<(Duration, &[u8])> = if meters_active {
+                Some((METER_STEP, if is_tx { b"BG;SW;" as &[u8] } else { b"BG;" }))
+            } else if active {
+                Some((ACTIVE_TX_STEP, b"TQ;" as &[u8]))
+            } else {
+                None
+            };
+            if let Some((interval, cmd)) = tx_poll {
+                if last_fast_poll.elapsed() >= interval {
+                    last_fast_poll = Instant::now();
+                    if p.write_all(cmd).is_err() {
+                        port = None;
+                        let mut st = rig_state.lock().unwrap();
+                        st.connected = false;
+                        st.status_msg = format!("CAT Lost ({})", port_name);
+                        continue;
+                    }
+                }
+            }
+
+            // 2. Dedicated Fast CW/Data Text Decode Poll (110ms) — strictly gated by CW Decode button
+            if last_cw_poll.elapsed() >= Duration::from_millis(110) {
+                last_cw_poll = Instant::now();
+                if cw_decode_active.load(Ordering::Relaxed) {
+                    if p.write_all(b"TB;").is_err() {
+                        port = None;
+                        let mut st = rig_state.lock().unwrap();
+                        st.connected = false;
+                        st.status_msg = format!("CAT Lost ({})", port_name);
+                        continue;
+                    }
+                }
+            }
+
+            // 3. Rig state poll.
+            //    Active: 250 ms rotation incl. P3 #REF / #SCL (for slider and band changes).
+            //    Idle:   one burst per second -- VFO A/B, band, mode (+ TX when meters are off),
+            //            alternating VFO B band/mode with split/sub status. No #REF / #SCL.
+            let state_step = if active { ACTIVE_STATE_STEP } else { IDLE_STATE_STEP };
+            if last_slow_poll.elapsed() >= state_step {
+                last_slow_poll = Instant::now();
+                let state_cmd: Vec<u8> = if active {
+                    slow_step = (slow_step + 1) % 6;
+                    match slow_step {
+                        0 | 3 => b"FA;FB;".to_vec(),
+                        1 => b"#REF;".to_vec(),
+                        2 => b"#SCL;SB;".to_vec(),
+                        4 => b"BN;BN$;FT;".to_vec(),
+                        _ => b"MD;MD$;FR;".to_vec(),
+                    }
+                } else {
+                    idle_step = (idle_step + 1) % 2;
+                    let mut c = b"FA;FB;BN;MD;".to_vec();
+                    if !meters_active {
+                        c.extend_from_slice(b"TQ;");
+                    }
+                    c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
+                    c
+                };
+                if p.write_all(&state_cmd).is_err() {
+                    port = None;
+                    let mut st = rig_state.lock().unwrap();
+                    st.connected = false;
+                    st.status_msg = format!("CAT Lost ({})", port_name);
+                }
+            }
+        }
+
+        thread::sleep(Duration::from_millis(8));
+    }
+}

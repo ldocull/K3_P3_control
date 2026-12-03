@@ -1,0 +1,317 @@
+//! K3 triple-meter support: ballistics (smoothing / peak hold) and analog meter drawing.
+
+use eframe::egui;
+use std::{f32::consts::PI, time::Instant};
+
+// Calibration & Meter Constants (matching K3 Triple Meter script)
+pub const POWER_PER_BAR: f32 = 10.0;
+pub const PEAK_HOLD_TIME: f32 = 1.2;
+pub const DECAY_RATE: f32 = 1.0;
+pub const TX_DEBOUNCE_TIME: f32 = 0.250;
+pub const FILTER_ALPHA_PWR: f32 = 0.90;
+pub const FILTER_ALPHA_SWR: f32 = 0.70;
+
+/// Values ready to be drawn by the meter row.
+pub struct MeterReadings {
+    pub s_ratio: f32,
+    pub s_txt: String,
+    pub pwr_ratio: f32,
+    pub swr_ratio: f32,
+    pub swr_txt: String,
+}
+
+/// Meter smoothing & peak-hold ballistics state.
+pub struct MeterBallistics {
+    pub last_tx_time: Option<Instant>,
+    pub peak_power_watts: f32,
+    pub peak_time_updated: Instant,
+    pub smooth_swr: f32,
+    pub smooth_pwr_bars: f32,
+    /// Time of the previous update; the ballistics are tuned in 60 fps "frames",
+    /// scaled by real elapsed time so they behave the same at any redraw rate.
+    last_update: Instant,
+}
+
+impl Default for MeterBallistics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MeterBallistics {
+    pub fn new() -> Self {
+        Self {
+            last_tx_time: None,
+            peak_power_watts: 0.0,
+            peak_time_updated: Instant::now(),
+            smooth_swr: 1.0,
+            smooth_pwr_bars: 0.0,
+            last_update: Instant::now(),
+        }
+    }
+
+    /// Feed the latest raw rig readings and get back display-ready values
+    /// (matching the K3 Triple Meter logic).
+    pub fn update(
+        &mut self,
+        is_tx: bool,
+        s_bars: f32,
+        pwr_bars: f32,
+        swr_val: f32,
+    ) -> MeterReadings {
+        let now = Instant::now();
+        // Number of 60 fps frames that have elapsed (capped so a stall doesn't jump the needles)
+        let k = (now.duration_since(self.last_update).as_secs_f32() * 60.0).clamp(0.0, 10.0);
+        self.last_update = now;
+        // Per-frame filter alpha converted to the elapsed time
+        let alpha_pwr = 1.0 - (1.0 - FILTER_ALPHA_PWR).powf(k);
+        let alpha_swr = 1.0 - (1.0 - FILTER_ALPHA_SWR).powf(k);
+        if is_tx {
+            self.last_tx_time = Some(now);
+            self.smooth_pwr_bars =
+                (alpha_pwr * pwr_bars) + ((1.0 - alpha_pwr) * self.smooth_pwr_bars);
+            self.smooth_swr = (alpha_swr * swr_val) + ((1.0 - alpha_swr) * self.smooth_swr);
+        } else {
+            self.smooth_pwr_bars = 0.0;
+        }
+
+        let in_tx_window = is_tx
+            || self
+                .last_tx_time
+                .map(|t| now.duration_since(t).as_secs_f32() < TX_DEBOUNCE_TIME)
+                .unwrap_or(false);
+
+        let (s_ratio, s_txt) = if !in_tx_window {
+            let sr = s_bars / 21.0;
+            let st = if s_bars <= 9.0 {
+                format!("S{}", s_bars.round() as i32)
+            } else {
+                format!("S9+{}dB", ((s_bars - 9.0) * 5.0).round() as i32)
+            };
+            self.peak_power_watts = (self.peak_power_watts - (DECAY_RATE * 0.4 * k)).max(0.0);
+            (sr, st)
+        } else {
+            let instant_watts = self.smooth_pwr_bars * POWER_PER_BAR;
+            if instant_watts > self.peak_power_watts {
+                self.peak_power_watts = instant_watts;
+                self.peak_time_updated = now;
+            } else if now.duration_since(self.peak_time_updated).as_secs_f32() > PEAK_HOLD_TIME {
+                self.peak_power_watts = (self.peak_power_watts - (DECAY_RATE * 0.25 * k)).max(0.0);
+            }
+            (0.0, "S0".to_string())
+        };
+
+        let pwr_ratio = self.peak_power_watts / 120.0;
+
+        let swr_c = self.smooth_swr.clamp(1.0, 5.0);
+        let swr_ratio = if swr_c > 1.0 {
+            swr_c.ln() / 5.0_f32.ln()
+        } else {
+            0.0
+        };
+        let swr_txt = if self.smooth_swr > 1.0 {
+            format!("{:.1}", self.smooth_swr)
+        } else {
+            "1.0".to_string()
+        };
+
+        MeterReadings {
+            s_ratio,
+            s_txt,
+            pwr_ratio,
+            swr_ratio,
+            swr_txt,
+        }
+    }
+}
+
+/// Draws the S-meter / Power / SWR triple analog meter row.
+pub fn draw_meter_row(
+    ui: &mut egui::Ui,
+    dark: bool,
+    ballistics: &MeterBallistics,
+    readings: &MeterReadings,
+) {
+    let normal_readout = if dark {
+        egui::Color32::from_rgb(80, 235, 120)
+    } else {
+        egui::Color32::from_rgb(0, 125, 50)
+    };
+    let alert_readout = egui::Color32::from_rgb(235, 65, 65);
+
+    ui.columns(3, |cols| {
+        // S-Meter
+        let s_ticks = [
+            (0.0 / 21.0, "0", false),
+            (1.0 / 21.0, "1", false),
+            (3.0 / 21.0, "3", false),
+            (5.0 / 21.0, "5", false),
+            (7.0 / 21.0, "7", false),
+            (9.0 / 21.0, "9", false),
+            (11.2 / 21.0, "+20", true),
+            (15.2 / 21.0, "+40", true),
+            (19.2 / 21.0, "+60", true),
+        ];
+        draw_analog_meter(
+            &mut cols[0],
+            dark,
+            "S-METER",
+            &readings.s_txt,
+            normal_readout,
+            readings.s_ratio,
+            &s_ticks,
+        );
+
+        // Power Meter
+        let p_ticks = [
+            (0.0 / 120.0, "0", false),
+            (30.0 / 120.0, "30", false),
+            (60.0 / 120.0, "60", false),
+            (90.0 / 120.0, "90", false),
+            (120.0 / 120.0, "120", false),
+        ];
+        draw_analog_meter(
+            &mut cols[1],
+            dark,
+            "POWER (PEAK)",
+            &format!("{:.1} W", ballistics.peak_power_watts),
+            normal_readout,
+            readings.pwr_ratio,
+            &p_ticks,
+        );
+
+        // SWR Meter
+        let ln5 = 5.0_f32.ln();
+        let swr_ticks = [
+            (0.0, "1.0", false),
+            (1.5_f32.ln() / ln5, "1.5", false),
+            (2.0_f32.ln() / ln5, "2.0", false),
+            (3.0_f32.ln() / ln5, "3.0", true),
+            (4.0_f32.ln() / ln5, "4.0", true),
+            (1.0, "5.0", true),
+        ];
+        let swr_col = if ballistics.smooth_swr > 2.0 {
+            alert_readout
+        } else {
+            normal_readout
+        };
+        draw_analog_meter(
+            &mut cols[2],
+            dark,
+            "SWR",
+            &readings.swr_txt,
+            swr_col,
+            readings.swr_ratio,
+            &swr_ticks,
+        );
+    });
+}
+
+// --- ANALOG METER RENDERING (Consistent Light/Dark Vector Style) ---
+pub fn draw_analog_meter(
+    ui: &mut egui::Ui,
+    dark: bool,
+    title: &str,
+    readout: &str,
+    readout_color: egui::Color32,
+    ratio: f32,
+    ticks: &[(f32, &str, bool)],
+) {
+    let desired_size = egui::vec2(ui.available_width(), 126.0);
+    let (rect, _resp) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    let painter = ui.painter();
+
+    // Meter Card Background & Bezel
+    let bg = if dark {
+        egui::Color32::from_rgb(31, 34, 40)
+    } else {
+        egui::Color32::from_rgb(252, 253, 255)
+    };
+    let border = if dark {
+        egui::Color32::from_rgb(56, 61, 71)
+    } else {
+        egui::Color32::from_rgb(198, 205, 216)
+    };
+    painter.rect(rect, 8.0, bg, egui::Stroke::new(1.0_f32, border));
+
+    let cx = rect.center().x;
+    let cy = rect.top() + 88.0;
+    let r = 64.0_f32;
+
+    let arc_color = if dark {
+        egui::Color32::from_rgb(215, 222, 232)
+    } else {
+        egui::Color32::from_rgb(55, 62, 74)
+    };
+    let label_color = if dark {
+        egui::Color32::from_rgb(165, 174, 188)
+    } else {
+        egui::Color32::from_rgb(90, 98, 112)
+    };
+
+    // Draw Scale Arc (150 deg to 30 deg)
+    let segments = 36;
+    let mut arc_pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let t = i as f32 / segments as f32;
+        let deg = 150.0 - t * 120.0;
+        let rad = deg * PI / 180.0;
+        arc_pts.push(egui::pos2(cx + r * rad.cos(), cy - r * rad.sin()));
+    }
+    painter.add(egui::Shape::line(
+        arc_pts,
+        egui::Stroke::new(1.5_f32, arc_color),
+    ));
+
+    // Draw Ticks & Labels
+    for &(tick_ratio, label, is_alert) in ticks {
+        let deg = 150.0 - tick_ratio.clamp(0.0, 1.0) * 120.0;
+        let rad = deg * PI / 180.0;
+        let t_color = if is_alert {
+            egui::Color32::from_rgb(230, 65, 65)
+        } else {
+            arc_color
+        };
+        let p_outer = egui::pos2(cx + r * rad.cos(), cy - r * rad.sin());
+        let p_inner = egui::pos2(cx + (r - 6.0) * rad.cos(), cy - (r - 6.0) * rad.sin());
+        painter.line_segment([p_outer, p_inner], egui::Stroke::new(1.5_f32, t_color));
+
+        let p_text = egui::pos2(cx + (r - 15.0) * rad.cos(), cy - (r - 15.0) * rad.sin());
+        painter.text(
+            p_text,
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(9.5),
+            if is_alert { t_color } else { label_color },
+        );
+    }
+
+    // Subtle Gauge Title
+    painter.text(
+        egui::pos2(cx, cy - 22.0),
+        egui::Align2::CENTER_CENTER,
+        title,
+        egui::FontId::proportional(10.0),
+        label_color,
+    );
+
+    // Needle
+    let clamped = ratio.clamp(0.0, 1.0);
+    let n_deg = 150.0 - clamped * 120.0;
+    let n_rad = n_deg * PI / 180.0;
+    let tip = egui::pos2(cx + (r - 7.0) * n_rad.cos(), cy - (r - 7.0) * n_rad.sin());
+    painter.line_segment(
+        [egui::pos2(cx, cy), tip],
+        egui::Stroke::new(2.2_f32, egui::Color32::from_rgb(235, 55, 55)),
+    );
+    painter.circle_filled(egui::pos2(cx, cy), 3.5, arc_color);
+
+    // Digital Readout Pill Below Pivot
+    painter.text(
+        egui::pos2(cx, rect.bottom() - 16.0),
+        egui::Align2::CENTER_CENTER,
+        readout,
+        egui::FontId::monospace(12.5),
+        readout_color,
+    );
+}

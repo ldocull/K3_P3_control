@@ -1,0 +1,5 @@
+/target
+*.exe
+*.pdb
+p3_config.json
+*.bak
