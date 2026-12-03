@@ -7,6 +7,9 @@ meters, CW/data decode, and a pop-out window for the WR9R antenna switch and KAT
 
 Written in Rust with [egui](https://github.com/emilk/egui).
 Author: Larry O'Cull, WR9R.
+---
+
+<img width="1922" height="1048" alt="Capture" src="https://github.com/user-attachments/assets/ef75bfda-9d03-472c-8da2-c93d58dc2057" />
 
 ---
 
