@@ -56,8 +56,52 @@ pub fn format_freq(hz: i64) -> String {
     )
 }
 
+/// A small padlock, closed when `locked`, open (shackle raised) when not. `size` is its
+/// overall height.
+pub fn draw_padlock(painter: &egui::Painter, center: egui::Pos2, size: f32, locked: bool, color: Color32) {
+    let w = size * 0.72;
+    let body_h = size * 0.52;
+    let body = egui::Rect::from_min_max(
+        egui::pos2(center.x - w / 2.0, center.y + size / 2.0 - body_h),
+        egui::pos2(center.x + w / 2.0, center.y + size / 2.0),
+    );
+    painter.rect_filled(body, size * 0.1, color);
+    // Shackle: a U over the body; raised and open on the right when unlocked
+    let r = w * 0.32;
+    let lift = if locked { 0.0 } else { size * 0.16 };
+    let top = body.top() - lift;
+    let cy = top - size * 0.12;
+    let mut pts = vec![egui::pos2(center.x - r, top + lift)];
+    for i in 0..=12 {
+        let a = std::f32::consts::PI * (1.0 - i as f32 / 12.0);
+        pts.push(egui::pos2(center.x + r * a.cos(), cy - r * a.sin()));
+    }
+    pts.push(egui::pos2(center.x + r, if locked { top } else { cy + r * 0.2 }));
+    painter.add(egui::Shape::line(pts, Stroke::new((size * 0.13).max(1.2), color)));
+}
+
+/// Colour of a VFO lock icon: amber when locked, dim when not.
+pub fn lock_color(locked: bool, dark: bool) -> Color32 {
+    match (locked, dark) {
+        (true, true) => Color32::from_rgb(255, 190, 70),
+        (true, false) => Color32::from_rgb(190, 110, 0),
+        (false, true) => Color32::from_rgb(110, 118, 132),
+        (false, false) => Color32::from_rgb(150, 158, 172),
+    }
+}
+
+/// What happened on a VFO card this frame.
+pub struct VfoCardOut {
+    pub resp: egui::Response,
+    /// Tuning step (Hz) of the digit under the mouse, if any
+    pub wheel_step: Option<i64>,
+    /// The lock icon was clicked
+    pub lock_clicked: bool,
+}
+
 /// A clickable VFO readout card. The selected card gets an accent border and a
 /// "MOUSE" tag. `role` is an optional small tag ("RX"/"TX") shown in split mode.
+#[allow(clippy::too_many_arguments)]
 pub fn vfo_card(
     ui: &mut egui::Ui,
     dark: bool,
@@ -66,8 +110,22 @@ pub fn vfo_card(
     selected: bool,
     role: Option<(&str, Color32)>,
     info: &str,
-) -> (egui::Response, Option<i64>) {
+    locked: bool,
+) -> VfoCardOut {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(VFO_CARD_W, VFO_CARD_H), Sense::click());
+    // Lock icon at the middle of the right edge, with its own click area (on top of the card)
+    let lock_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - 18.0, rect.center().y),
+        egui::vec2(22.0, 18.0),
+    );
+    let lock_resp = ui
+        .interact(lock_rect, resp.id.with("lock"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if locked {
+            format!("VFO {} is locked: click to unlock", label)
+        } else {
+            format!("Click to lock VFO {}", label)
+        });
     let hovered = resp.hovered();
     let painter = ui.painter();
 
@@ -145,7 +203,8 @@ pub fn vfo_card(
     // Which digit is the mouse over? Its place value is the mouse-wheel tuning step.
     // Underline it so it is clear what the wheel will change.
     let mut wheel_step = None;
-    if let Some(pos) = resp.hover_pos() {
+    // (no digit underline on a locked VFO: the wheel will not tune it)
+    if let Some(pos) = resp.hover_pos().filter(|_| !locked) {
         let n_chars = freq_text.chars().count();
         let char_w = freq_rect.width() / n_chars as f32;
         if char_w > 0.0
@@ -214,12 +273,25 @@ pub fn vfo_card(
         );
     }
 
+    draw_padlock(
+        painter,
+        lock_rect.center(),
+        if lock_resp.hovered() { 15.0 } else { 13.0 },
+        locked,
+        lock_color(locked, dark),
+    );
+
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!(
         "Click to tune VFO {} with the mouse\nDouble-click to type a frequency\n\
          Mouse wheel over a digit steps that digit",
         label
     ));
-    (resp, wheel_step)
+    VfoCardOut {
+        resp,
+        // A locked VFO cannot be tuned from the card
+        wheel_step,
+        lock_clicked: lock_resp.clicked(),
+    }
 }
 
 /// A compact rounded button; `active` fills it with the accent colour (used for SPLIT).

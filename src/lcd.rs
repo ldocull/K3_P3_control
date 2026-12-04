@@ -13,6 +13,8 @@ const LCD_BG: Color32 = Color32::from_rgb(250, 142, 48);
 const LCD_INK: Color32 = Color32::from_rgb(38, 24, 14);
 /// Unlit segments: just visible, as on a real LCD
 const LCD_GHOST: Color32 = Color32::from_rgb(244, 137, 46);
+/// A clickable icon that is off: a little stronger than a ghost segment, to be findable
+const LCD_GHOST_STRONG: Color32 = Color32::from_rgb(228, 126, 40);
 const BEZEL: Color32 = Color32::from_rgb(22, 22, 24);
 
 /// What the LCD shows.
@@ -45,6 +47,9 @@ pub struct LcdData<'a> {
     pub nominal_hz: u32,
     /// The mouse wheel over the passband adjusts SHIFT (true) or WIDTH (false)
     pub adjust_shift: bool,
+    /// VFO A / VFO B locked
+    pub lock_a: bool,
+    pub lock_b: bool,
 }
 
 /// Where the mouse is on the LCD's frequency readouts: the tuning step (Hz) of the digit
@@ -54,7 +59,15 @@ pub struct LcdHover {
     pub b_step: Option<i64>,
     /// Over the filter passband graphic
     pub passband: bool,
+    /// Over the VFO A / VFO B padlock
+    pub lock_a: bool,
+    pub lock_b: bool,
 }
+
+/// Padlock positions: above the A box and below the B box, as on the K3.
+const LOCK_A_POS: (f32, f32) = (897.0, 43.0);
+const LOCK_B_POS: (f32, f32) = (897.0, 204.0);
+const LOCK_SIZE: f32 = 24.0;
 
 /// Audio range the passband graphic spans, and where it sits on the design grid.
 const PB_SPAN_HZ: f32 = 4000.0;
@@ -113,16 +126,35 @@ pub fn draw_k3_lcd(
     };
 
     let passband = hover.is_some_and(|p| g.r(PB_X0 - 8.0, 160.0, PB_X1 + 8.0, 214.0).contains(p));
+    let lock_hit = |(x, y): (f32, f32)| {
+        let h = LOCK_SIZE / 2.0 + 3.0;
+        hover.is_some_and(|p| g.r(x - h, y - h, x + h, y + h).contains(p))
+    };
+    let (lock_a_hover, lock_b_hover) = (lock_hit(LOCK_A_POS), lock_hit(LOCK_B_POS));
+    // Padlocks: solid when locked; unlocked they show faintly, like an unlit LCD segment,
+    // so there is always something to click
+    for ((x, y), locked) in [(LOCK_A_POS, d.lock_a), (LOCK_B_POS, d.lock_b)] {
+        crate::widgets::draw_padlock(
+            painter,
+            g.p(x, y),
+            LOCK_SIZE * g.u,
+            true,
+            if locked { LCD_INK } else { LCD_GHOST_STRONG },
+        );
+    }
 
     draw_bargraph(painter, &g, d);
     draw_icons(painter, &g, d, passband);
 
     LcdHover {
-        // VFO A: large digits, top centre, down to 1 Hz (as the K3 shows it with FINE on)
-        a_step: draw_freq(painter, &g, d.freq_a, true, 372.0, 22.0, 84.0, hover),
+        // VFO A: large digits, top centre, down to 1 Hz (as the K3 shows it with FINE on).
+        // A locked VFO's digits do not respond to the mouse.
+        a_step: draw_freq(painter, &g, d.freq_a, true, 372.0, 22.0, 84.0, hover.filter(|_| !d.lock_a)),
         // VFO B: smaller digits, lower right, 10 Hz
-        b_step: draw_freq(painter, &g, d.freq_b, false, 600.0, 150.0, 54.0, hover),
+        b_step: draw_freq(painter, &g, d.freq_b, false, 600.0, 150.0, 54.0, hover.filter(|_| !d.lock_b)),
         passband,
+        lock_a: lock_a_hover,
+        lock_b: lock_b_hover,
     }
 }
 

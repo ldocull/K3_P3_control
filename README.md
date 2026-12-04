@@ -63,6 +63,10 @@ green, and VFO B is magenta to match the P3's colour scheme.
 - **Double-click** a card to type a frequency in kHz and/or pick a band and mode.
   Double-click a band or mode in the list to apply it at once.
 - In split, the cards are marked **RX** (A) and **TX** (B).
+- **Padlock** (right edge of each card): click to lock or unlock that VFO at the K3
+  (`LK` / `LK$`). It is amber when locked, and it also follows the radio's own LOCK
+  button. A locked VFO ignores the app: wheel tuning, frequency entry and panadapter
+  click / drag / scroll do nothing to it. A and B lock separately.
 
 Between the cards are the front-panel buttons:
 
@@ -74,6 +78,17 @@ Between the cards are the front-panel buttons:
 | SPOT | Spot tone |
 | TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
 | SUB | Sub receiver on / off (needs the KRX3 sub receiver) |
+
+Either side of the VFO cards:
+
+| Button | What it does |
+|---|---|
+| MIC / LINE (left) | Mic input: the mic or LINE IN, set through the K3 menu |
+| SPKRS (right) | One or two speakers (CONFIG:SPKRS), set through the K3 menu |
+
+The K3 cannot report either setting over CAT, so these buttons show what the app last
+sent ("MIC ?" until the first click). A change made at the radio is not seen. The K3's
+display flicks into its menu for a moment when you click one.
 
 ### P3 panadapter (P3 mode)
 
@@ -113,6 +128,8 @@ left and RF power on the right, and the filter is 1.05 kHz wide.*
 
 - **VFO A** in large digits to 1 Hz, and **VFO B** below it to 10 Hz.
 - **Mode**, and boxed **A** / **B** with the **TX** arrow pointing at the transmit VFO.
+- **Padlocks** above the A box and below the B box. Solid when that VFO is locked, faint
+  when not. Click one to lock or unlock its VFO.
 - **Bargraph**: the S-meter in receive. In transmit it shows SWR on the left and RF power
   on the right.
 - **Annunciators**, shown when they are on: **ANT1/ANT2**, **AGC-S/AGC-F**, **PRE**,
@@ -184,6 +201,18 @@ cargo build --release
 
 The program ends up in `target\release\`. You can also run `make.bat`.
 
+### Version number
+
+The version in the title bar comes from the git release tags (see `build.rs`):
+
+- A release built by GitHub from a tag such as `v1.9.1` shows `v1.9.1`.
+- A local build shows the nearest tag plus the commits since, such as
+  `v1.9.1-3-gabc1234`.
+- Without git, it falls back to the version in `Cargo.toml`.
+
+To make a release, push a tag (`git tag v1.9.1` then `git push origin v1.9.1`). The build
+workflow builds it and attaches the `.exe` to a GitHub Release.
+
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
 ## Settings files
@@ -192,7 +221,7 @@ The app creates these files in the folder it runs from:
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, window size and position, theme, sliders, Hamlib and N3FJP settings |
+| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500 |
 
 Both are personal to your station, so they are left out of the repo by `.gitignore`.
@@ -229,6 +258,9 @@ src/
 | Split | `FT` / `FR` |
 | Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE |
 | Sub receiver | `SB0` / `SB1` |
+| VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
+| Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
+| Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
 | Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode) |
 | LCD annunciators | `AN` antenna, `GT` AGC, `PA` preamp, `RA` attenuator, `NB` noise blanker, `VX` VOX, `IC` (full QSK flag) |
