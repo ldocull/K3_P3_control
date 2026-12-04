@@ -43,6 +43,9 @@ pub struct RigState {
     pub band_b: Option<u8>,
     // K3 sub receiver on/off (SB;)
     pub sub_on: bool,
+    // VFO A / VFO B lock (LK; / LK$;)
+    pub lock_a: bool,
+    pub lock_b: bool,
     pub mode_b: Option<u8>,
     // Last band / mode reported for VFO A. Unlike band_id / mode_id (consumed by the UI),
     // these stay put so other threads (the rigctl server) can read them.
@@ -90,6 +93,8 @@ impl Default for RigState {
             rx_vfo_b: false,
             band_b: None,
             sub_on: false,
+            lock_a: false,
+            lock_b: false,
             mode_b: None,
             band_a: None,
             mode_a: None,
@@ -216,6 +221,8 @@ pub fn serial_worker(
     let re_ft = Regex::new(r"FT[01];").unwrap();
     let re_fr = Regex::new(r"FR[01];").unwrap();
     let re_sb = Regex::new(r"SB[01];").unwrap();
+    let re_lkb = Regex::new(r"LK\$([01]);").unwrap();
+    let re_lk = Regex::new(r"LK([01]);").unwrap();
     let re_bn = Regex::new(r"BN[^;]*;").unwrap();
     let re_bnb = Regex::new(r"BN\$[^;]*;").unwrap();
     let re_mdb = Regex::new(r"MD\$[^;]*;").unwrap();
@@ -255,7 +262,7 @@ pub fn serial_worker(
         if lcd {
             init_cmd.extend_from_slice(LCD_STATUS_QUERY.as_bytes());
         }
-        init_cmd.extend_from_slice(b"FB;FT;FR;");
+        init_cmd.extend_from_slice(b"FB;FT;FR;LK;LK$;");
         if cw_on {
             init_cmd.extend_from_slice(b"TB;");
         }
@@ -425,6 +432,16 @@ pub fn serial_worker(
                             let v = m.as_str().as_bytes()[2] == b'1';
                             changed |= st.rx_vfo_b != v;
                             st.rx_vfo_b = v;
+                        } else if let Some(c) = re_lkb.captures(&msg) {
+                            // LK$1; = VFO B locked
+                            let v = &c[1] == "1";
+                            changed |= st.lock_b != v;
+                            st.lock_b = v;
+                        } else if let Some(c) = re_lk.captures(&msg) {
+                            // LK1; = VFO A locked
+                            let v = &c[1] == "1";
+                            changed |= st.lock_a != v;
+                            st.lock_a = v;
                         } else if let Some(m) = re_sb.find(&msg) {
                             // SB0; = sub receiver off, SB1; = on
                             let v = m.as_str().as_bytes()[2] == b'1';
@@ -648,12 +665,12 @@ pub fn serial_worker(
                             }
                             c
                         }
-                        4 => b"BN;BN$;FT;".to_vec(),
+                        4 => b"BN;BN$;FT;LK;LK$;".to_vec(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
                 } else {
                     idle_step = (idle_step + 1) % 2;
-                    let mut c = b"FA;FB;BN;MD;".to_vec();
+                    let mut c = b"FA;FB;BN;MD;LK;LK$;".to_vec();
                     if !meters_active {
                         c.extend_from_slice(b"TQ;");
                     }

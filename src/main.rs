@@ -207,6 +207,9 @@ struct ElecraftP3App {
     vfo_b_mode: Option<u8>,
     // K3 sub receiver state (SB;)
     sub_on: bool,
+    // VFO A / VFO B lock (LK; / LK$;): a locked VFO cannot be tuned from the app
+    lock_a: bool,
+    lock_b: bool,
     // WR9R antenna switch + KAT500 tuner pop-out window
     station: station::StationPanel,
     // Setup window (serial / video settings + optional Hamlib server)
@@ -336,6 +339,8 @@ impl ElecraftP3App {
             vfo_b_band: None,
             vfo_b_mode: None,
             sub_on: false,
+            lock_a: false,
+            lock_b: false,
             station: station::StationPanel::new(Arc::clone(&running)),
             setup_open: false,
             rigctl: rigctl::RigctlServer::new(),
@@ -836,6 +841,8 @@ impl ElecraftP3App {
                 center_hz,
                 nominal_hz,
                 adjust_shift: self.filter_adjust_shift,
+                lock_a: self.lock_a,
+                lock_b: self.lock_b,
             },
         );
 
@@ -858,8 +865,22 @@ impl ElecraftP3App {
                 self.freq_dialog = Some(FreqDialog::new(t, f, band, mode));
             }
         }
-        if hover.a_step.is_some() || hover.b_step.is_some() || hover.passband {
+        if hover.a_step.is_some()
+            || hover.b_step.is_some()
+            || hover.passband
+            || hover.lock_a
+            || hover.lock_b
+        {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // Padlocks lock / unlock their VFO
+        if resp.clicked() {
+            if hover.lock_a {
+                self.toggle_lock(TuneTarget::A);
+            } else if hover.lock_b {
+                self.toggle_lock(TuneTarget::B);
+            }
         }
 
         // Passband: the wheel adjusts WIDTH or SHIFT, a click swaps which (like pushing the
@@ -1183,6 +1204,9 @@ impl ElecraftP3App {
         current: i64,
         step: Option<i64>,
     ) {
+        if self.vfo_locked(target) {
+            return;
+        }
         let notches = wheel_notches(ctx);
         if notches == 0 {
             return;
@@ -1214,6 +1238,58 @@ impl ElecraftP3App {
             TuneTarget::A => self.send_cat(&format!("FA000{:08};FA;", new)),
             TuneTarget::B => self.send_cat(&format!("FB000{:08};FB;", new)),
         }
+    }
+
+    /// Mic input: LINE IN or the mic, through the K3 menu (MIC+LIN off, then MIC SEL stepped
+    /// to the end of its list). The K3 cannot report it, so the button shows what was sent.
+    fn set_mic_line_in(&mut self, line_in: bool) {
+        self.send_cat(if line_in {
+            "MN015;MP000;MN053;UP;UP;UP;MN255;"
+        } else {
+            "MN015;MP000;MN053;DN;DN;DN;MN255;"
+        });
+        self.config.mic_line_in = Some(line_in);
+        self.config.save();
+    }
+
+    /// Speakers: 1 or 2 (CONFIG:SPKRS, stepped to the end of its list through the menu).
+    fn set_two_speakers(&mut self, two: bool) {
+        self.send_cat(if two { "MN069;UP;MN255;" } else { "MN069;DN;MN255;" });
+        self.config.two_speakers = Some(two);
+        self.config.save();
+    }
+
+    fn vfo_locked(&self, target: TuneTarget) -> bool {
+        match target {
+            TuneTarget::A => self.lock_a,
+            TuneTarget::B => self.lock_b,
+        }
+    }
+
+    /// The mouse is set to tune a VFO (not a marker) that is locked.
+    fn mouse_target_locked(&self) -> bool {
+        self.active_marker == ActiveMarker::None && self.vfo_locked(self.tune_target)
+    }
+
+    /// Lock or unlock a VFO at the K3 (LK / LK$), showing the new state at once.
+    fn toggle_lock(&mut self, target: TuneTarget) {
+        let lock = !self.vfo_locked(target);
+        {
+            let mut st = self.rig_state.lock().unwrap();
+            match target {
+                TuneTarget::A => st.lock_a = lock,
+                TuneTarget::B => st.lock_b = lock,
+            }
+        }
+        match target {
+            TuneTarget::A => self.lock_a = lock,
+            TuneTarget::B => self.lock_b = lock,
+        }
+        let n = u8::from(lock);
+        self.send_cat(&match target {
+            TuneTarget::A => format!("LK{};LK;", n),
+            TuneTarget::B => format!("LK${};LK$;", n),
+        });
     }
 
     /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
@@ -1326,6 +1402,8 @@ impl eframe::App for ElecraftP3App {
             self.vfo_b_band = state.band_b;
             self.vfo_b_mode = state.mode_b;
             self.sub_on = state.sub_on;
+            self.lock_a = state.lock_a;
+            self.lock_b = state.lock_b;
             (
                 state.frequency,
                 state.frequency_b,
@@ -1372,10 +1450,36 @@ impl eframe::App for ElecraftP3App {
                 row_size,
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    // Centre the whole group: 2 cards + a 3-button-wide column + 2 outer gaps
+                    // Centre the whole group: MIC button, 2 cards, a 3-button-wide column,
+                    // SPKR button, and the gaps between them
                     let gap = ui.spacing().item_spacing.x;
-                    let group_w = 2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap;
+                    let group_w = 2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap;
                     ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
+
+                    // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
+                    let line_in = self.config.mic_line_in;
+                    if widgets::pill_button(
+                        ui,
+                        match line_in {
+                            Some(true) => "LINE",
+                            Some(false) => "MIC",
+                            None => "MIC ?",
+                        },
+                        line_in == Some(true),
+                        &format!(
+                            "{}
+The K3 cannot report its mic input, so a change made at the                              radio is not shown here.",
+                            match line_in {
+                                Some(true) => "Last set from this app: LINE IN. Click for the mic.",
+                                Some(false) => "Last set from this app: MIC. Click for LINE IN.",
+                                None => "Not set from this app yet. Click for LINE IN.",
+                            }
+                        ),
+                    )
+                    .clicked()
+                    {
+                        self.set_mic_line_in(line_in != Some(true));
+                    }
 
                     // In split, VFO A is the receive VFO and VFO B is the transmit VFO
                     let a_role = if split {
@@ -1391,7 +1495,7 @@ impl eframe::App for ElecraftP3App {
 
                     let a_info = self.vfo_info_text(TuneTarget::A);
                     let b_info = self.vfo_info_text(TuneTarget::B);
-                    let (a_resp, a_step) = widgets::vfo_card(
+                    let a_card = widgets::vfo_card(
                         ui,
                         dark,
                         "A",
@@ -1399,11 +1503,16 @@ impl eframe::App for ElecraftP3App {
                         self.tune_target == TuneTarget::A,
                         a_role,
                         &a_info,
+                        self.vfo_locked(TuneTarget::A),
                     );
+                    let (a_resp, a_step) = (a_card.resp, a_card.wheel_step);
+                    if a_card.lock_clicked {
+                        self.toggle_lock(TuneTarget::A);
+                    }
                     if a_resp.clicked() {
                         self.tune_target = TuneTarget::A;
                     }
-                    if a_resp.double_clicked() {
+                    if a_resp.double_clicked() && !self.vfo_locked(TuneTarget::A) {
                         let (band, mode) = self.vfo_band_mode(TuneTarget::A);
                         self.freq_dialog = Some(FreqDialog::new(TuneTarget::A, freq, band, mode));
                     }
@@ -1480,7 +1589,7 @@ impl eframe::App for ElecraftP3App {
                         });
                     });
 
-                    let (b_resp, b_step) = widgets::vfo_card(
+                    let b_card = widgets::vfo_card(
                         ui,
                         dark,
                         "B",
@@ -1488,17 +1597,44 @@ impl eframe::App for ElecraftP3App {
                         self.tune_target == TuneTarget::B,
                         b_role,
                         &b_info,
+                        self.vfo_locked(TuneTarget::B),
                     );
+                    let (b_resp, b_step) = (b_card.resp, b_card.wheel_step);
+                    if b_card.lock_clicked {
+                        self.toggle_lock(TuneTarget::B);
+                    }
                     if b_resp.clicked() {
                         self.tune_target = TuneTarget::B;
                     }
-                    if b_resp.double_clicked() {
+                    if b_resp.double_clicked() && !self.vfo_locked(TuneTarget::B) {
                         let (band, mode) = self.vfo_band_mode(TuneTarget::B);
                         self.freq_dialog = Some(FreqDialog::new(TuneTarget::B, freq_b, band, mode));
                     }
                     // Mouse wheel over the card tunes VFO B directly
                     if b_resp.hovered() {
                         self.wheel_tune_vfo(ctx, TuneTarget::B, freq_b, b_step);
+                    }
+
+                    // Speakers: 1 or 2. Not highlighted: the K3 cannot report the setting, so
+                    // the app only knows what it last sent.
+                    let two = self.config.two_speakers;
+                    if widgets::pill_button(
+                        ui,
+                        "SPKRS",
+                        false,
+                        &format!(
+                            "{}
+The K3 cannot report its speaker setting, so a change made at                              the radio is not shown here.",
+                            match two {
+                                Some(true) => "Last set from this app: 2 speakers. Click for 1.",
+                                Some(false) => "Last set from this app: 1 speaker. Click for 2.",
+                                None => "Not set from this app yet. Click for 2 speakers.",
+                            }
+                        ),
+                    )
+                    .clicked()
+                    {
+                        self.set_two_speakers(two != Some(true));
                     }
                 },
             );
@@ -1533,10 +1669,11 @@ impl eframe::App for ElecraftP3App {
                 // Click-to-tune is a P3 feature
                 if self.config.p3_present {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "Mouse tunes: {} (click / drag / scroll)",
-                            tgt_label
-                        ))
+                        egui::RichText::new(if self.mouse_target_locked() {
+                            format!("Mouse tunes: {} (locked)", tgt_label)
+                        } else {
+                            format!("Mouse tunes: {} (click / drag / scroll)", tgt_label)
+                        })
                         .small()
                         .strong()
                         .color(tgt_color),
@@ -2025,7 +2162,7 @@ impl eframe::App for ElecraftP3App {
                     ui.painter()
                         .galley(text_rect.min, galley, egui::Color32::WHITE);
 
-                    if response.clicked() {
+                    if response.clicked() && !self.mouse_target_locked() {
                         let cmd = self.tune_cmd(target_freq);
                         self.send_cat(&cmd);
                     }
@@ -2036,7 +2173,9 @@ impl eframe::App for ElecraftP3App {
                 // Click-and-drag tuning: hold the left button and move; the selected VFO
                 // (or marker) follows the pointer. Throttled to ~25 updates/s, with a final
                 // exact update on release.
-                if response.drag_started_by(egui::PointerButton::Primary) {
+                if response.drag_started_by(egui::PointerButton::Primary)
+                    && !self.mouse_target_locked()
+                {
                     // The P3 re-centres on VFO A as it moves, so freeze the centre
                     // frequency for the whole drag to avoid a feedback loop.
                     self.drag_anchor = Some(freq);
@@ -2073,7 +2212,7 @@ impl eframe::App for ElecraftP3App {
                     }
                 }
 
-                if response.hovered() {
+                if response.hovered() && !self.mouse_target_locked() {
                     let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
                     match (self.tune_target, scroll_y > 0.0, scroll_y < 0.0) {
                         (TuneTarget::A, true, _) => self.send_cat("UP3;FA;"),

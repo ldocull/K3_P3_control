@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 pub const CONFIG_FILE: &str = "p3_config.json";
-pub const VERSION: &str = "WR9R V2.4 (Rust)";
+/// Shown in the title bar. APP_VERSION comes from the git release tag (see build.rs).
+pub const VERSION: &str = concat!("WR9R ", env!("APP_VERSION"), " (Rust)");
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AppConfig {
@@ -23,6 +24,12 @@ pub struct AppConfig {
     // show_meters checkbox decides (see deck_view).
     #[serde(default)]
     pub p3_deck: Option<DeckView>,
+    // Last mic input / speaker count sent to the K3 from this app (None: never sent). The
+    // K3 cannot report these over CAT, so this is not necessarily what the radio is set to.
+    #[serde(default)]
+    pub mic_line_in: Option<bool>,
+    #[serde(default)]
+    pub two_speakers: Option<bool>,
     #[serde(default)]
     pub cw_decode_enabled: bool,
     pub window_x: f32,
@@ -76,6 +83,8 @@ impl Default for AppConfig {
             show_meters: true,
             p3_present: true,
             p3_deck: None,
+            mic_line_in: None,
+            two_speakers: None,
             cw_decode_enabled: false,
             window_x: 100.0,
             window_y: 100.0,
