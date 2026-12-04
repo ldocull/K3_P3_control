@@ -19,11 +19,11 @@ Author: Larry O'Cull, WR9R.
 
 ---
 
-<img width="1922" height="1048" alt="Capture" src="https://github.com/user-attachments/assets/ef75bfda-9d03-472c-8da2-c93d58dc2057" />
+![P3 panadapter with the K3 LCD in the bottom deck, tuned to a CW signal on 40 m](docs/p3-deck-lcd.jpg)
 
-<img width="1922" height="1048" alt="Capture3" src="https://github.com/user-attachments/assets/ea165fe0-fd2a-491a-a2eb-ad5926092183" />
-
-<img width="1922" height="1048" alt="Capture2" src="https://github.com/user-attachments/assets/345dcb0e-10eb-4e55-870f-ab978a373641" />
+*P3 mode with **Deck: K3 LCD**. The green and magenta lines are VFO A and VFO B. The
+LCD shows a 150 Hz CW filter centred on the 700 Hz pitch, with VOX, QSK, AGC-S and ANT1
+lit.*
 
 ---
 
@@ -97,10 +97,19 @@ The **Deck** dropdown at the top right chooses what sits under the panadapter:
 - **K3 LCD**: a compact version of the K3 display described below.
 - **None**: nothing, so the panadapter gets the most room.
 
+![P3 panadapter with the analog K3 meters in the bottom deck](docs/p3-deck-meters.jpg)
+
+*P3 mode with **Deck: K3 Meters**, reading S8 on the signal at VFO A.*
+
 ### K3 LCD
 
 The LCD is shown in place of the P3 video when there is no P3, or in the bottom deck when
 you pick **Deck: K3 LCD**. It looks like the K3's own display:
+
+![The K3 LCD filling the window with no P3, during TUNE](docs/no-p3-lcd.jpg)
+
+*No P3 (**P3 panadapter: None**), transmitting with TUNE. The bargraph shows SWR on the
+left and RF power on the right, and the filter is 1.05 kHz wide.*
 
 - **VFO A** in large digits to 1 Hz, and **VFO B** below it to 10 Hz.
 - **Mode**, and boxed **A** / **B** with the **TX** arrow pointing at the transmit VFO.
@@ -120,6 +129,11 @@ The LCD is also a control:
   (centre), by 50 Hz a click. The ▸ marker shows which one the wheel will change.
 - **Click the passband** to switch between width and shift, like pushing the K3's knob.
 - **Double-click the passband** to re-centre it.
+
+![Mouse over the passband: it is framed, and the marker points at BW](docs/passband-control.jpg)
+
+*With the mouse over the passband it is framed, and ▸ marks BW as the value the wheel
+will change.*
 
 Without a P3, the **K3 Meters** checkbox puts the analog meters under the LCD. They grow
 to fill the window.
