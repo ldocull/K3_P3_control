@@ -71,7 +71,15 @@ pub struct RigState {
     pub preamp: Option<bool>,   // PA;
     pub atten: Option<bool>,    // RA;
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
+    pub vox: Option<bool>,      // VX;
+    pub nb: Option<bool>,       // NB; (main receiver)
+    pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
+    pub center_hz: Option<u32>, // IS; passband centre (audio Hz)
+    pub cw_pitch_hz: Option<u32>, // CW; (10 Hz units on the wire)
 }
+
+/// Everything the K3 LCD's annunciators need, in one burst (sent when an LCD appears).
+pub const LCD_STATUS_QUERY: &str = "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;";
 
 impl Default for RigState {
     fn default() -> Self {
@@ -102,6 +110,11 @@ impl Default for RigState {
             preamp: None,
             atten: None,
             bw_hz: None,
+            vox: None,
+            nb: None,
+            full_qsk: None,
+            center_hz: None,
+            cw_pitch_hz: None,
         }
     }
 }
@@ -218,6 +231,14 @@ pub fn serial_worker(
     let re_pa = Regex::new(r"PA[01];").unwrap();
     let re_ra = Regex::new(r"RA\d{2};").unwrap();
     let re_bw = Regex::new(r"BW\d{4};").unwrap();
+    let re_vx = Regex::new(r"VX[01];").unwrap();
+    let re_nb = Regex::new(r"NB[01];").unwrap();
+    // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
+    let re_ic = Regex::new(r"^IC(.{5});").unwrap();
+    // IS: a space, then the passband centre in Hz
+    let re_is = Regex::new(r"IS (\d{4});").unwrap();
+    // CW pitch, 10 Hz units (anchored: "CW" can turn up inside other text)
+    let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
 
     let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
         let mut p = serialport::new(name, rate)
@@ -232,7 +253,7 @@ pub fn serial_worker(
             init_cmd.extend_from_slice(b"#SPN;#SCL;#REF;");
         }
         if lcd {
-            init_cmd.extend_from_slice(b"AN;GT;PA;RA;BW;");
+            init_cmd.extend_from_slice(LCD_STATUS_QUERY.as_bytes());
         }
         init_cmd.extend_from_slice(b"FB;FT;FR;");
         if cw_on {
@@ -334,7 +355,9 @@ pub fn serial_worker(
             let mut tmp = [0u8; 512];
             if let Ok(n) = p.read(&mut tmp) {
                 if n > 0 {
-                    read_buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                    // Byte-for-byte (Latin-1): the K3 is ASCII except the IC; flag bytes,
+                    // which have bit 7 set and would be lost to UTF-8 decoding
+                    read_buf.extend(tmp[..n].iter().map(|&b| b as char));
                     if read_buf.len() > 4096 {
                         read_buf.clear();
                     }
@@ -484,6 +507,31 @@ pub fn serial_worker(
                             let v = &m.as_str()[2..4] != "00";
                             changed |= st.atten != Some(v);
                             st.atten = Some(v);
+                        } else if let Some(m) = re_vx.find(&msg) {
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.vox != Some(v);
+                            st.vox = Some(v);
+                        } else if let Some(m) = re_nb.find(&msg) {
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.nb != Some(v);
+                            st.nb = Some(v);
+                        } else if let Some(c) = re_ic.captures(&msg) {
+                            // Byte c (third flag byte), bit 6 = full QSK
+                            if let Some(ch) = c[1].chars().nth(2) {
+                                let v = (ch as u32) & 0x40 != 0;
+                                changed |= st.full_qsk != Some(v);
+                                st.full_qsk = Some(v);
+                            }
+                        } else if let Some(c) = re_cwp.captures(&msg) {
+                            if let Ok(v) = c[1].parse::<u32>() {
+                                changed |= st.cw_pitch_hz != Some(v * 10);
+                                st.cw_pitch_hz = Some(v * 10);
+                            }
+                        } else if let Some(c) = re_is.captures(&msg) {
+                            if let Ok(v) = c[1].parse::<u32>() {
+                                changed |= st.center_hz != Some(v);
+                                st.center_hz = Some(v);
+                            }
                         } else if let Some(m) = re_bw.find(&msg) {
                             if let Ok(v) = m.as_str()[2..6].parse::<u32>() {
                                 changed |= st.bw_hz != Some(v * 10);
@@ -593,7 +641,7 @@ pub fn serial_worker(
                                 c.extend_from_slice(if slow_step == 1 { b"#REF;" as &[u8] } else { b"#SCL;" });
                             }
                             if lcd {
-                                c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;" as &[u8] } else { b"GT;BW;" });
+                                c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                             }
                             if slow_step == 2 {
                                 c.extend_from_slice(b"SB;");
@@ -611,7 +659,7 @@ pub fn serial_worker(
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
                     if lcd {
-                        c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;" as &[u8] } else { b"GT;BW;" });
+                        c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                     }
                     c
                 };

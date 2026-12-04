@@ -121,6 +121,31 @@ fn parse_khz(text: &str) -> Result<i64, String> {
     Ok(hz)
 }
 
+/// Mouse-wheel notches this frame (up positive): one per wheel click, or per touchpad
+/// scroll event.
+fn wheel_notches(ctx: &egui::Context) -> i64 {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .map(|e| match e {
+                egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                    egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                        let n = delta.y.round() as i64;
+                        if n == 0 {
+                            delta.y.signum() as i64
+                        } else {
+                            n
+                        }
+                    }
+                    // Touchpads report pixels: one step per event, by direction
+                    egui::MouseWheelUnit::Point => delta.y.signum() as i64,
+                },
+                _ => 0,
+            })
+            .sum()
+    })
+}
+
 /// This frame's rig readings that the K3 LCD shows.
 #[derive(Clone, Copy)]
 struct Live {
@@ -140,6 +165,10 @@ struct ElecraftP3App {
     // Last mouse-wheel frequency sent from a VFO card (VFO, Hz, when), so quick
     // wheel notches add up before the rig reports the new frequency back
     wheel_pending: Option<(TuneTarget, i64, Instant)>,
+    // Filter control on the K3 LCD passband: the wheel adjusts SHIFT (true) or WIDTH,
+    // and the last value sent (shift?, Hz, when) so quick notches add up
+    filter_adjust_shift: bool,
+    filter_pending: Option<(bool, u32, Instant)>,
     serial_tx: Sender<SerialCmd>,
     video_rx: Receiver<VideoFrame>,
     video_status_rx: Receiver<VideoStatus>,
@@ -272,6 +301,8 @@ impl ElecraftP3App {
             config,
             rig_state,
             wheel_pending: None,
+            filter_adjust_shift: false,
+            filter_pending: None,
             serial_tx,
             video_rx,
             video_status_rx,
@@ -651,7 +682,7 @@ impl ElecraftP3App {
             self.video_texture = None;
         }
         // Read the new set of status values (P3 sliders, or the K3 display's annunciators)
-        self.send_cat(if p3 { "#SPN;#SCL;#REF;" } else { "AN;GT;PA;RA;BW;" });
+        self.send_cat(if p3 { "#SPN;#SCL;#REF;" } else { comms::LCD_STATUS_QUERY });
         self.config.save();
     }
 
@@ -661,7 +692,7 @@ impl ElecraftP3App {
             .store(self.config.meters_polled(), Ordering::Relaxed);
         let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
         if self.config.lcd_shown() && !lcd_was {
-            self.send_cat("AN;GT;PA;RA;BW;");
+            self.send_cat(comms::LCD_STATUS_QUERY);
         }
     }
 
@@ -723,10 +754,22 @@ impl ElecraftP3App {
             s_bars,
             pwr_bars,
         } = live;
-        let (ant, agc_slow, preamp, atten, bw_hz, tx_on_b) = {
+        let (ant, agc_slow, preamp, atten, bw_hz, tx_on_b, vox, nb, full_qsk, center_hz, pitch) = {
             let st = self.rig_state.lock().unwrap();
-            (st.ant, st.agc_slow, st.preamp, st.atten, st.bw_hz, st.tx_vfo_b)
+            (
+                st.ant, st.agc_slow, st.preamp, st.atten, st.bw_hz, st.tx_vfo_b, st.vox, st.nb,
+                st.full_qsk, st.center_hz, st.cw_pitch_hz,
+            )
         };
+        // The passband's unshifted centre for the mode: CW pitch (TONE), 2.2 kHz in DATA,
+        // 1.5 kHz in voice modes
+        let nominal_hz = match self.vfo_band_mode(TuneTarget::A).1 {
+            Some(3) | Some(7) => pitch.unwrap_or(700),
+            Some(6) | Some(9) => 2200,
+            _ => 1500,
+        };
+        // QSK only means something in CW (modes 3 = CW, 7 = CW-R)
+        let cw = matches!(self.vfo_band_mode(TuneTarget::A).1, Some(3) | Some(7));
         let mode = comms::mode_name_of(self.vfo_band_mode(TuneTarget::A).1).unwrap_or("");
 
         let lcd_rect = rect;
@@ -750,6 +793,12 @@ impl ElecraftP3App {
                 preamp,
                 atten,
                 bw_hz,
+                vox,
+                nb,
+                qsk: full_qsk.filter(|_| cw),
+                center_hz,
+                nominal_hz,
+                adjust_shift: self.filter_adjust_shift,
             },
         );
 
@@ -772,8 +821,53 @@ impl ElecraftP3App {
                 self.freq_dialog = Some(FreqDialog::new(t, f, band, mode));
             }
         }
-        if hover.a_step.is_some() || hover.b_step.is_some() {
+        if hover.a_step.is_some() || hover.b_step.is_some() || hover.passband {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        // Passband: the wheel adjusts WIDTH or SHIFT, a click swaps which (like pushing the
+        // K3's knob), a double-click re-centres the passband
+        if hover.passband {
+            if resp.clicked() {
+                self.filter_adjust_shift = !self.filter_adjust_shift;
+            }
+            if resp.double_clicked() {
+                self.filter_pending = None;
+                self.send_cat("IS 9999;IS;");
+            }
+            self.wheel_filter(ctx, bw_hz, center_hz);
+        }
+    }
+
+    /// One wheel notch moves the filter width or shift by 50 Hz. The rig may round or limit
+    /// the value for the mode; BW;/IS; read it back.
+    fn wheel_filter(&mut self, ctx: &egui::Context, bw_hz: Option<u32>, center_hz: Option<u32>) {
+        let notches = wheel_notches(ctx);
+        if notches == 0 {
+            return;
+        }
+        let shift = self.filter_adjust_shift;
+        let Some(current) = (if shift { center_hz } else { bw_hz }) else {
+            return; // not read from the rig yet
+        };
+        let base = match self.filter_pending {
+            Some((s, v, when)) if s == shift && when.elapsed() < Duration::from_millis(600) => v,
+            _ => current,
+        };
+        let new = (base as i64 + notches * 50).clamp(50, 9990) as u32;
+        self.filter_pending = Some((shift, new, Instant::now()));
+        {
+            let mut st = self.rig_state.lock().unwrap();
+            if shift {
+                st.center_hz = Some(new);
+            } else {
+                st.bw_hz = Some(new);
+            }
+        }
+        if shift {
+            self.send_cat(&format!("IS {:04};IS;", new));
+        } else {
+            self.send_cat(&format!("BW{:04};BW;IS;", new / 10));
         }
     }
 
@@ -1052,26 +1146,7 @@ impl ElecraftP3App {
         current: i64,
         step: Option<i64>,
     ) {
-        let notches: i64 = ctx.input(|i| {
-            i.events
-                .iter()
-                .map(|e| match e {
-                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
-                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                            let n = delta.y.round() as i64;
-                            if n == 0 {
-                                delta.y.signum() as i64
-                            } else {
-                                n
-                            }
-                        }
-                        // Touchpads report pixels: one step per event, by direction
-                        egui::MouseWheelUnit::Point => delta.y.signum() as i64,
-                    },
-                    _ => 0,
-                })
-                .sum()
-        });
+        let notches = wheel_notches(ctx);
         if notches == 0 {
             return;
         }

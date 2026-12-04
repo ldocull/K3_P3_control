@@ -34,14 +34,37 @@ pub struct LcdData<'a> {
     pub preamp: Option<bool>,
     pub atten: Option<bool>,
     pub bw_hz: Option<u32>,
+    pub vox: Option<bool>,
+    pub nb: Option<bool>,
+    /// Full QSK (CW only; None outside CW)
+    pub qsk: Option<bool>,
+    /// Passband centre, audio Hz (IS;)
+    pub center_hz: Option<u32>,
+    /// The mode's unshifted centre (CW pitch, 1.5 kHz voice, 2.2 kHz data): the passband
+    /// graphic is centred when the filter sits here
+    pub nominal_hz: u32,
+    /// The mouse wheel over the passband adjusts SHIFT (true) or WIDTH (false)
+    pub adjust_shift: bool,
 }
 
 /// Where the mouse is on the LCD's frequency readouts: the tuning step (Hz) of the digit
 /// under the pointer, per VFO.
-#[derive(Default)]
 pub struct LcdHover {
     pub a_step: Option<i64>,
     pub b_step: Option<i64>,
+    /// Over the filter passband graphic
+    pub passband: bool,
+}
+
+/// Audio range the passband graphic spans, and where it sits on the design grid.
+const PB_SPAN_HZ: f32 = 4000.0;
+const PB_X0: f32 = 115.0;
+const PB_X1: f32 = 290.0;
+
+/// x of an audio frequency, with the mode's nominal centre in the middle of the graphic.
+fn pb_x(hz: f32, nominal: f32) -> f32 {
+    let t = 0.5 + (hz - nominal) / PB_SPAN_HZ;
+    PB_X0 + t.clamp(0.0, 1.0) * (PB_X1 - PB_X0)
 }
 
 /// Maps the design grid onto the screen.
@@ -83,14 +106,17 @@ pub fn draw_k3_lcd(
         u,
     };
 
+    let passband = hover.is_some_and(|p| g.r(PB_X0 - 8.0, 160.0, PB_X1 + 8.0, 214.0).contains(p));
+
     draw_bargraph(painter, &g, d);
-    draw_icons(painter, &g, d);
+    draw_icons(painter, &g, d, passband);
 
     LcdHover {
         // VFO A: large digits, top centre, down to 1 Hz (as the K3 shows it with FINE on)
         a_step: draw_freq(painter, &g, d.freq_a, true, 372.0, 22.0, 84.0, hover),
         // VFO B: smaller digits, lower right, 10 Hz
         b_step: draw_freq(painter, &g, d.freq_b, false, 600.0, 150.0, 54.0, hover),
+        passband,
     }
 }
 
@@ -194,7 +220,7 @@ fn draw_bargraph(painter: &egui::Painter, g: &Grid, d: &LcdData) {
 // Annunciators: mode, A / B, TX arrow, ANT, AGC, PRE, ATT, SUB, filter passband
 // ---------------------------------------------------------------------------------------
 
-fn draw_icons(painter: &egui::Painter, g: &Grid, d: &LcdData) {
+fn draw_icons(painter: &egui::Painter, g: &Grid, d: &LcdData, passband_hover: bool) {
     let ink = Stroke::new((1.6 * g.u).max(1.0), LCD_INK);
     let text = |x: f32, y: f32, s: &str, size: f32| {
         painter.text(g.p(x, y), egui::Align2::CENTER_CENTER, s, g.font(size), LCD_INK);
@@ -240,26 +266,69 @@ fn draw_icons(painter: &egui::Painter, g: &Grid, d: &LcdData) {
     if d.preamp == Some(true) {
         text(522.0, 152.0, "PRE", 16.0);
     }
+    if d.nb == Some(true) {
+        text(360.0, 152.0, "NB", 16.0);
+    }
+    if d.vox == Some(true) {
+        text(372.0, 176.0, "VOX", 16.0);
+    }
+    if d.qsk == Some(true) {
+        text(428.0, 176.0, "QSK", 16.0);
+    }
 
-    // Filter passband: a trapezoid whose width follows the bandwidth (0-4 kHz)
+    // Filter passband: a trapezoid from the low to the high audio edge, i.e. centre (IS)
+    // +/- half the bandwidth (BW), drawn relative to the mode's nominal centre so an
+    // unshifted filter sits in the middle (4 kHz across the graphic).
     let base_y = 206.0;
-    painter.line_segment([g.p(115.0, base_y), g.p(290.0, base_y)], ink);
+    painter.line_segment([g.p(PB_X0, base_y), g.p(PB_X1, base_y)], ink);
     if let Some(bw) = d.bw_hz {
-        let half = (bw as f32 / 4000.0).clamp(0.08, 1.0) * 80.0;
-        let cx = 202.0;
+        let bw = bw as f32;
+        let nominal = d.nominal_hz as f32;
+        let center = d.center_hz.map(|c| c as f32).unwrap_or(nominal);
+        let (lo, hi) = (pb_x(center - bw / 2.0, nominal), pb_x(center + bw / 2.0, nominal));
+        let (lo, hi) = if hi - lo < 6.0 {
+            ((lo + hi) / 2.0 - 3.0, (lo + hi) / 2.0 + 3.0)
+        } else {
+            (lo, hi)
+        };
+        let slope = ((hi - lo) * 0.12).min(8.0);
         let poly = vec![
-            g.p(cx - half - 6.0, base_y - 2.0),
-            g.p(cx - half + 4.0, 172.0),
-            g.p(cx + half - 4.0, 172.0),
-            g.p(cx + half + 6.0, base_y - 2.0),
+            g.p(lo, base_y - 2.0),
+            g.p(lo + slope, 172.0),
+            g.p(hi - slope, 172.0),
+            g.p(hi, base_y - 2.0),
         ];
         painter.add(egui::Shape::convex_polygon(poly, LCD_INK, Stroke::NONE));
-        let bw_txt = if bw >= 1000 {
-            format!("BW {:.2}", bw as f32 / 1000.0)
+    }
+
+    // Width and shift readouts; while the mouse is over the passband, a marker shows
+    // which one the wheel adjusts and a frame shows the passband is a control
+    let khz = |hz: u32| {
+        if hz >= 1000 {
+            format!("{:.2}", hz as f32 / 1000.0)
         } else {
-            format!("BW .{:02}", bw / 10)
-        };
-        text(468.0, 200.0, &bw_txt, 16.0);
+            format!(".{:02}", hz / 10)
+        }
+    };
+    let rows = [
+        (192.0, d.bw_hz.map(|b| format!("BW {}", khz(b))), !d.adjust_shift),
+        (214.0, d.center_hz.map(|c| format!("SH {}", khz(c))), d.adjust_shift),
+    ];
+    for (y, txt, active) in rows {
+        if let Some(t) = txt {
+            painter.text(g.p(474.0, y), egui::Align2::LEFT_CENTER, t, g.font(16.0), LCD_INK);
+        }
+        if active && passband_hover {
+            let tri = vec![g.p(460.0, y - 6.0), g.p(460.0, y + 6.0), g.p(469.0, y)];
+            painter.add(egui::Shape::convex_polygon(tri, LCD_INK, Stroke::NONE));
+        }
+    }
+    if passband_hover {
+        painter.rect_stroke(
+            g.r(PB_X0 - 6.0, 162.0, PB_X1 + 6.0, 212.0),
+            3.0 * g.u,
+            Stroke::new(g.u.max(1.0), LCD_INK),
+        );
     }
 }
 
