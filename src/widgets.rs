@@ -66,7 +66,7 @@ pub fn vfo_card(
     selected: bool,
     role: Option<(&str, Color32)>,
     info: &str,
-) -> egui::Response {
+) -> (egui::Response, Option<i64>) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(VFO_CARD_W, VFO_CARD_H), Sense::click());
     let hovered = resp.hovered();
     let painter = ui.painter();
@@ -133,13 +133,48 @@ pub fn vfo_card(
         (true, false, true) => Color32::from_rgb(170, 0, 170),
         (true, false, false) => Color32::from_rgb(135, 115, 135),
     };
-    painter.text(
+    let freq_text = format_freq(freq);
+    let freq_rect = painter.text(
         egui::pos2(rect.left() + 46.0, rect.top() + 21.0),
         egui::Align2::LEFT_CENTER,
-        format_freq(freq),
+        &freq_text,
         egui::FontId::monospace(22.0),
         freq_color,
     );
+
+    // Which digit is the mouse over? Its place value is the mouse-wheel tuning step.
+    // Underline it so it is clear what the wheel will change.
+    let mut wheel_step = None;
+    if let Some(pos) = resp.hover_pos() {
+        let n_chars = freq_text.chars().count();
+        let char_w = freq_rect.width() / n_chars as f32;
+        if char_w > 0.0
+            && pos.x >= freq_rect.left()
+            && pos.x < freq_rect.right()
+            && pos.y >= freq_rect.top() - 4.0
+            && pos.y <= freq_rect.bottom() + 4.0
+        {
+            let idx = ((pos.x - freq_rect.left()) / char_w) as usize;
+            // A '.' separator counts as the digit to its left
+            let idx = if freq_text.as_bytes().get(idx) == Some(&b'.') {
+                idx.saturating_sub(1)
+            } else {
+                idx
+            };
+            // Digits to the right of this one (separators skipped) give the power of ten
+            let places = freq_text.as_bytes()[idx + 1..]
+                .iter()
+                .filter(|c| c.is_ascii_digit())
+                .count();
+            wheel_step = Some(10_i64.pow(places as u32));
+            let x0 = freq_rect.left() + idx as f32 * char_w;
+            let y = freq_rect.bottom() + 1.0;
+            painter.line_segment(
+                [egui::pos2(x0 + 1.0, y), egui::pos2(x0 + char_w - 1.0, y)],
+                Stroke::new(2.0_f32, freq_color),
+            );
+        }
+    }
 
     // Band / mode line under the frequency
     painter.text(
@@ -179,11 +214,12 @@ pub fn vfo_card(
         );
     }
 
-    resp.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(format!(
-            "Click to tune VFO {} with the mouse\nDouble-click to type a frequency",
-            label
-        ))
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!(
+        "Click to tune VFO {} with the mouse\nDouble-click to type a frequency\n\
+         Mouse wheel over a digit steps that digit",
+        label
+    ));
+    (resp, wheel_step)
 }
 
 /// A compact rounded button; `active` fills it with the accent colour (used for SPLIT).

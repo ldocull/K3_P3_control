@@ -1,66 +1,178 @@
 # K3_P3 Control
 
-A Windows desktop app for the **Elecraft K3** and **P3 panadapter**. It shows the P3's
-SVGA video on your PC screen and lets you tune the K3 by clicking, dragging or scrolling
-right on the panadapter display. It also has the main K3 front-panel functions, the K3
-meters, CW/data decode, and a pop-out window for the WR9R antenna switch and KAT500 tuner.
+A Windows desktop app for the **Elecraft K3**, with or without a **P3 panadapter**.
+
+- **With a P3**, it shows the P3's SVGA video on your PC screen, and you tune the K3 by
+  clicking, dragging or scrolling right on the panadapter.
+- **Without a P3**, it shows a K3-style amber LCD in its place.
+
+Either way, it also has:
+
+- the main K3 front-panel buttons
+- analog S / power / SWR meters
+- CW/data text decode
+- a pop-out window for the WR9R antenna switch and KAT500 tuner
+- an optional network link so WSJT-X, N3FJP and other programs can share the radio
 
 Written in Rust with [egui](https://github.com/emilk/egui).
 Author: Larry O'Cull, WR9R.
+
 ---
 
-<img width="1922" height="1048" alt="Capture" src="https://github.com/user-attachments/assets/ef75bfda-9d03-472c-8da2-c93d58dc2057" />
+![P3 panadapter with the K3 LCD in the bottom deck, tuned to a CW signal on 40 m](docs/p3-deck-lcd.jpg)
 
-<img width="1922" height="1048" alt="Capture3" src="https://github.com/user-attachments/assets/ea165fe0-fd2a-491a-a2eb-ad5926092183" />
-
-<img width="1922" height="1048" alt="Capture2" src="https://github.com/user-attachments/assets/345dcb0e-10eb-4e55-870f-ab978a373641" />
+*P3 mode with **Deck: K3 LCD**. The green and magenta lines are VFO A and VFO B. The
+LCD shows a 150 Hz CW filter centred on the 700 Hz pitch, with VOX, QSK, AGC-S and ANT1
+lit.*
 
 ---
 
 ## What you need
 
 - **Elecraft K3** connected to the PC by a serial (CAT) port. The default is COM4 at
-  38400 baud. You can change this in the app.
-- **Elecraft P3 with the SVGA option**. Its video output goes into a **USB video capture
-  device**, which Windows sees as a camera.
+  38400 baud. You can change this in **Setup**.
+- *(Optional)* **Elecraft P3 with the SVGA option**. Its video output goes into a
+  **USB video capture device**, which Windows sees as a camera. No P3? Choose
+  **P3 panadapter: None** in Setup and the app shows the K3 LCD instead.
 - *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
   tuner on the network (TCP port 4627).
 
-## Features
+## First run
 
-**Panadapter tuning**
-- **Click** anywhere on the P3 display to tune there.
+1. Click **Setup...** at the bottom left.
+2. Pick the K3's **COM port** and **baud rate**.
+3. Under **P3 panadapter**, pick **P3 (video)** or **None (K3 display)**.
+4. With a P3, pick the **video source** the P3 is connected to.
+5. Click **Apply & Save**.
+
+Settings are saved as you change them and restored the next time the app starts.
+
+## Operating
+
+### VFO A and VFO B (top of the window)
+
+The two VFO cards show the frequency to 1 Hz, with the band and mode underneath. VFO A is
+green, and VFO B is magenta to match the P3's colour scheme.
+
+- **Mouse wheel over a digit** tunes by that digit: the 1 MHz digit steps 1 MHz, the
+  100 Hz digit steps 100 Hz, and so on down to 1 Hz. The digit under the mouse is
+  underlined so you can see which one you are tuning. Spin as fast as you like: every
+  click of the wheel counts, even before the radio reports back.
+- **Mouse wheel elsewhere on the card** steps one K3 tuning step.
+- **Click** a card to choose which VFO the mouse tunes on the panadapter.
+- **Double-click** a card to type a frequency in kHz and/or pick a band and mode.
+  Double-click a band or mode in the list to apply it at once.
+- In split, the cards are marked **RX** (A) and **TX** (B).
+
+Between the cards are the front-panel buttons:
+
+| Button | What it does |
+|---|---|
+| A/B | Swap VFO A and VFO B |
+| A=B | Copy VFO A to VFO B |
+| SPLIT | Split on / off (receive on A, transmit on B) |
+| SPOT | Spot tone |
+| TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
+| SUB | Sub receiver on / off (needs the KRX3 sub receiver) |
+
+### P3 panadapter (P3 mode)
+
+- **Click** anywhere on the display to tune there.
 - **Click and drag** to sweep the VFO with the mouse. Updates are throttled to about
-  25 per second, and the exact final frequency is sent on release.
+  25 per second, and the exact final frequency is sent when you let go.
 - **Scroll wheel** steps the VFO up or down.
-- A **cursor line and readout** show the frequency under the mouse. The line is yellow
-  for VFO A and markers, and cyan for VFO B. The readout includes the sideband offset:
-  ±1.5 kHz for USB/LSB/DATA.
+- A **cursor line and readout** show the frequency under the mouse: yellow for VFO A and
+  the markers, magenta for VFO B. The readout includes the sideband offset (±1.5 kHz for
+  USB/LSB/DATA).
+- **SPAN**: 2K, 10K, 50K, 100K, 200K.
+- **MKR**: Marker A, Marker B, QSY, Markers off. While a marker is on, the mouse moves the
+  marker instead of the VFO.
+- **SCALE** (left slider, 10–80 dB) and **REF** level (right slider, −170 to +10 dBm).
 
-**VFO A / VFO B**
-- Click a VFO card to choose which VFO the mouse tunes.
-- **Double-click** a card to open a dialog where you can type a frequency in kHz and
-  pick a band and/or mode. Double-click a band or mode to apply it at once.
-- In split, the cards are marked RX (A) and TX (B).
+### The bottom deck (P3 mode)
 
-**Front-panel buttons**
-- A/B, A=B, SPLIT
-- SPOT
-- TUNE, which is click on / click off. It transmits a carrier and is always turned off
-  when you exit the app.
-- SUB, the sub receiver on/off. This needs the KRX3 sub receiver.
+The **Deck** dropdown at the top right chooses what sits under the panadapter:
 
-**P3 controls**
-- Span: 2K, 10K, 50K, 100K and 200K
-- Marker A / Marker B / QSY / Markers off
-- SCALE (left slider, 10–80 dB) and REF level (right slider, −170 to +10 dBm)
+- **K3 Meters**: analog S-meter, power (with peak hold) and SWR meters.
+- **K3 LCD**: a compact version of the K3 display described below.
+- **None**: nothing, so the panadapter gets the most room.
 
-**Other**
-- K3 triple meters (S / PWR / SWR) with peak hold. You can turn these off.
-- CW / data text decode ticker, which uses the K3's `TB;` command.
-- TX/RX indicator, plus CAT and video connection status.
-- Dark or light theme and a *Stay on Top* option.
-- **Station window**: WR9R antenna selector (5 antennas) and KAT500 tuner remote.
+![P3 panadapter with the analog K3 meters in the bottom deck](docs/p3-deck-meters.jpg)
+
+*P3 mode with **Deck: K3 Meters**, reading S8 on the signal at VFO A.*
+
+### K3 LCD
+
+The LCD is shown in place of the P3 video when there is no P3, or in the bottom deck when
+you pick **Deck: K3 LCD**. It looks like the K3's own display:
+
+![The K3 LCD filling the window with no P3, during TUNE](docs/no-p3-lcd.jpg)
+
+*No P3 (**P3 panadapter: None**), transmitting with TUNE. The bargraph shows SWR on the
+left and RF power on the right, and the filter is 1.05 kHz wide.*
+
+- **VFO A** in large digits to 1 Hz, and **VFO B** below it to 10 Hz.
+- **Mode**, and boxed **A** / **B** with the **TX** arrow pointing at the transmit VFO.
+- **Bargraph**: the S-meter in receive. In transmit it shows SWR on the left and RF power
+  on the right.
+- **Annunciators**, shown when they are on: **ANT1/ANT2**, **AGC-S/AGC-F**, **PRE**,
+  **ATT**, **NB**, **VOX**, **QSK** (full break-in, CW only) and **SUB**.
+- **Filter passband**: drawn from the filter's real low and high edges. An unshifted
+  filter sits in the middle of the graphic. The middle is the CW pitch in CW, 1.5 kHz in
+  SSB and AM, and 2.2 kHz in DATA. **BW** and **SH** show the width and centre in kHz.
+
+The LCD is also a control:
+
+- **Mouse wheel over a digit** tunes VFO A or VFO B by that digit, as on the VFO cards.
+- **Double-click a frequency** to type one.
+- **Mouse wheel over the passband** changes the filter **width**, or the **shift**
+  (centre), by 50 Hz a click. The ▸ marker shows which one the wheel will change.
+- **Click the passband** to switch between width and shift, like pushing the K3's knob.
+- **Double-click the passband** to re-centre it.
+
+![Mouse over the passband: it is framed, and the marker points at BW](docs/passband-control.jpg)
+
+*With the mouse over the passband it is framed, and ▸ marks BW as the value the wheel
+will change.*
+
+Without a P3, the **K3 Meters** checkbox puts the analog meters under the LCD. They grow
+to fill the window.
+
+### Meters
+
+With the meters or the LCD on screen, the app keeps the K3's meter in **SWR/RF** mode
+(`TM0;`), so the power reading is real RF output rather than ALC. It sends this when the
+meters are turned on, when the radio connects, and at the start of each transmission.
+With the meters off, the radio's METER button works as normal.
+
+### Other
+
+- **CW / Data decode**: a ticker of the K3's decoded text (`TB;`). Turn it on with the
+  **CW Decode** button.
+- **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
+  the KAT500 tuner remote.
+- **Stay on Top**, and a **Light / Dark** theme.
+- The status bar shows TX/RX, the CAT connection and (with a P3) the video connection.
+
+## Sharing the radio with other programs
+
+The app keeps the only serial connection to the K3. Other programs reach the radio through
+it, so nothing fights over the COM port. Both options are in **Setup**.
+
+**Hamlib network server** (rigctld-compatible), for WSJT-X, N3FJP and anything else that
+supports "Hamlib NET rigctl":
+
+- Default port 4532, on this computer only.
+- Tick **Allow other computers on the network** to open it up to your LAN.
+- In WSJT-X: Settings > Radio > Rig = **Hamlib NET rigctl**, Network Server =
+  `127.0.0.1:4532`.
+
+**N3FJP logger link**: the app connects to N3FJP's TCP API (default port 1100) and acts
+as N3FJP's rig interface.
+
+- N3FJP follows VFO A's frequency and mode.
+- Clicking a spot in N3FJP tunes the K3.
+- Set N3FJP's own rig interface to **None**.
 
 ## Building
 
@@ -74,20 +186,13 @@ The program ends up in `target\release\`. You can also run `make.bat`.
 
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
-## First run
-
-1. Start the app and open the **VID** list at the bottom. Pick the capture device the
-   P3 is connected to.
-2. Pick the K3's **COM** port and **Baud** rate.
-3. Click **Apply & Save**.
-
 ## Settings files
 
 The app creates these files in the folder it runs from:
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | COM port, baud rate, video source, window size and position, theme, sliders |
+| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, window size and position, theme, sliders, Hamlib and N3FJP settings |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500 |
 
 Both are personal to your station, so they are left out of the repo by `.gitignore`.
@@ -102,12 +207,15 @@ Cargo.toml      Dependencies
 make.bat        Build script
 wr9r.ico        App icon
 src/
-  main.rs       Main window, VFO dialog, panadapter tuning
+  main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
   video.rs      P3 video capture thread
-  meters.rs     K3 triple meters and peak hold
+  lcd.rs        K3-style LCD display
+  meters.rs     Analog S / power / SWR meters and peak hold
   widgets.rs    VFO cards and buttons
   station.rs    Antenna switch and KAT500 pop-out window
+  rigctl.rs     Hamlib-compatible network server
+  n3fjp.rs      N3FJP logger link
   config.rs     Saved settings (p3_config.json)
 ```
 
@@ -116,26 +224,22 @@ src/
 | Function | Commands |
 |---|---|
 | Frequency | `FA` / `FB` (11 digits) |
-| Band | `BN` (VFO A only; VFO B's band follows its frequency) |
+| Band | `BN` (VFO A only; VFO B's band follows its frequency), `BN$` |
 | Mode | `MD` / `MD$` (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM, 6 DATA, 7 CW-R, 9 DATA-R) |
 | Split | `FT` / `FR` |
 | Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE |
 | Sub receiver | `SB0` / `SB1` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
+| Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode) |
+| LCD annunciators | `AN` antenna, `GT` AGC, `PA` preamp, `RA` attenuator, `NB` noise blanker, `VX` VOX, `IC` (full QSK flag) |
+| Filter | `BW` width (10 Hz units), `IS` shift / centre (`IS 9999;` re-centres), `CW` pitch |
 | Text decode | `TB`, `TT0` |
 | P3 | `#SPN`, `#SCL`, `#REF`, `#MKA` / `#MKB`, `#MFA` / `#MFB`, `#QSY` |
 
 After a band change, the app waits 500 ms so the K3 can settle before it sends the next
-command.
-
-## Still to check on the radio
-
-- TUNE turning off cleanly with `RX;`
-- Setting VFO B (`FB`) across bands
-- Split indicator
-- SUB button on a K3 without a sub receiver
-- How click-and-drag tuning feels
-- VFO B band/mode readback (`BN$;`, `MD$;`)
+command. Polling speeds up while something is changing (or while transmitting) and drops
+to one status burst a second when the radio is idle. Without a P3, no P3 commands are
+sent.
 
 ---
 

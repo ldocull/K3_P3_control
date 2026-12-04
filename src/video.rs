@@ -52,6 +52,8 @@ pub fn video_worker(
     frame_tx: Sender<VideoFrame>,
     status_tx: Sender<VideoStatus>,
     running: Arc<AtomicBool>,
+    // false when no P3 is fitted: the camera is released and nothing is captured
+    enabled: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
     let frame_interval = Duration::from_millis(1000 / VIDEO_MAX_FPS);
@@ -65,7 +67,11 @@ pub fn video_worker(
         Some(cam)
     };
 
-    let mut cam = open_cam(source_idx);
+    let mut cam = if enabled.load(Ordering::SeqCst) {
+        open_cam(source_idx)
+    } else {
+        None
+    };
     let _ = status_tx.send(VideoStatus {
         connected: cam.is_some(),
         msg: if cam.is_some() {
@@ -78,6 +84,21 @@ pub fn video_worker(
     let mut fail_streak: u32 = 0;
 
     while running.load(Ordering::SeqCst) {
+        if !enabled.load(Ordering::SeqCst) {
+            // No P3: let go of the capture device and idle until it is switched back on
+            if cam.is_some() {
+                close_camera_cleanly(&mut cam);
+                let _ = status_tx.send(VideoStatus {
+                    connected: false,
+                    msg: "VID off (no P3)".to_string(),
+                });
+            }
+            while let Ok(new_idx) = source_rx.try_recv() {
+                source_idx = new_idx;
+            }
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         if let Ok(new_idx) = source_rx.try_recv() {
             source_idx = new_idx;
             close_camera_cleanly(&mut cam);
