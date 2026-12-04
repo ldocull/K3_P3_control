@@ -156,6 +156,13 @@ struct Live {
     pwr_bars: f32,
 }
 
+/// Smallest window (inner size, points). In the LCD-only view the height minimum shrinks to
+/// what the LCD needs at MIN_WIN_W (see `draw_k3_display`).
+const MIN_WIN_W: f32 = 840.0;
+const MIN_WIN_H: f32 = 580.0;
+/// Absolute floor for a remembered window height; the per-view minimum is applied at runtime.
+const MIN_WIN_H_FLOOR: f32 = 300.0;
+
 /// Height of the K3 LCD when it sits in the bottom deck beside the P3.
 const DECK_LCD_H: f32 = 150.0;
 
@@ -222,6 +229,9 @@ struct ElecraftP3App {
     r_slider_ready: bool,
     ignore_poll_until: Instant,
     hover_freq: Option<i64>,
+    // Minimum window height this frame's view wants, and the one last sent to the OS
+    min_win_h: f32,
+    min_win_h_sent: f32,
     running: Arc<AtomicBool>,
 }
 
@@ -339,6 +349,8 @@ impl ElecraftP3App {
             r_slider_ready: false,
             ignore_poll_until: Instant::now(),
             hover_freq: None,
+            min_win_h: MIN_WIN_H,
+            min_win_h_sent: 0.0,
             running,
         };
         if app.config.hamlib_enabled {
@@ -696,6 +708,24 @@ impl ElecraftP3App {
         }
     }
 
+    /// Send the minimum window size for the current view to the OS when it changes, and grow
+    /// the window if it is now below it (e.g. the P3 or meters were just turned back on).
+    fn apply_min_window_size(&mut self, ctx: &egui::Context) {
+        let want = self.min_win_h;
+        if (want - self.min_win_h_sent).abs() < 0.5 {
+            return;
+        }
+        self.min_win_h_sent = want;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(MIN_WIN_W, want)));
+        let screen = ctx.screen_rect();
+        if screen.height() < want - 0.5 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                screen.width().max(MIN_WIN_W),
+                want,
+            )));
+        }
+    }
+
     /// The K3-style LCD (and, when on, larger analog meters) in place of the P3 video.
     fn draw_k3_display(
         &mut self,
@@ -719,6 +749,13 @@ impl ElecraftP3App {
         let lcd_h = if self.config.show_meters {
             (area.height() - meter_h - gap).max(60.0)
         } else {
+            // LCD alone: let the window shrink until the glass fills the height at the
+            // minimum width, so the margins above and below match those at the sides.
+            let screen = ctx.screen_rect();
+            let chrome_w = screen.width() - area.width();
+            let chrome_h = screen.height() - area.height();
+            let lcd_min_h = lcd::natural_height(MIN_WIN_W - chrome_w);
+            self.min_win_h = (chrome_h + lcd_min_h).ceil().clamp(MIN_WIN_H_FLOOR, MIN_WIN_H);
             area.height()
         };
 
@@ -1206,6 +1243,8 @@ impl eframe::App for ElecraftP3App {
         // tick is enough to pick up rig state (mouse / keyboard input repaints at once).
         let tick_ms = if self.config.meters_polled() { 33 } else { 100 };
         ctx.request_repaint_after(Duration::from_millis(tick_ms));
+        // The view drawn below may lower this (LCD alone)
+        self.min_win_h = MIN_WIN_H;
 
         // Capture live window position & size so they persist reliably on exit
         ctx.input(|i| {
@@ -2060,6 +2099,8 @@ impl eframe::App for ElecraftP3App {
         if self.freq_dialog.is_some() {
             self.show_freq_dialog(ctx);
         }
+
+        self.apply_min_window_size(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2086,11 +2127,12 @@ fn main() -> eframe::Result<()> {
     let config = AppConfig::load();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([
-            config.window_width.max(840.0),
-            config.window_height.max(580.0),
+            config.window_width.max(MIN_WIN_W),
+            config.window_height.max(MIN_WIN_H_FLOOR),
         ])
         .with_position([config.window_x, config.window_y])
-        .with_min_inner_size([840.0, 580.0]);
+        // Per-view minimum height is applied on the first frame (apply_min_window_size)
+        .with_min_inner_size([MIN_WIN_W, MIN_WIN_H_FLOOR]);
 
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

@@ -87,6 +87,12 @@ impl Grid {
 
 /// Draw the LCD into `rect` (it is centred there at its own aspect ratio) and report
 /// which frequency digit, if any, the mouse is over.
+/// Height the LCD (bezel included) fills at `width` without spare space above or below.
+pub fn natural_height(width: f32) -> f32 {
+    let margin = 10.0;
+    (width - 2.0 * margin).max(0.0) * DESIGN_H / DESIGN_W + 2.0 * margin
+}
+
 pub fn draw_k3_lcd(
     painter: &egui::Painter,
     rect: Rect,
