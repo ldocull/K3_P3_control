@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
 pub const CONFIG_FILE: &str = "p3_config.json";
-pub const VERSION: &str = "WR9R V2.3 (Rust)";
+pub const VERSION: &str = "WR9R V2.4 (Rust)";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AppConfig {
@@ -15,6 +15,14 @@ pub struct AppConfig {
     pub dark_mode: bool,
     #[serde(default = "default_true")]
     pub show_meters: bool,
+    // A P3 panadapter (video capture) is fitted. Without one the video area shows a
+    // K3-style LCD display instead, and the P3-only controls are hidden.
+    #[serde(default = "default_true")]
+    pub p3_present: bool,
+    // With a P3: what the bottom deck shows. Unset in older configs, where the
+    // show_meters checkbox decides (see deck_view).
+    #[serde(default)]
+    pub p3_deck: Option<DeckView>,
     #[serde(default)]
     pub cw_decode_enabled: bool,
     pub window_x: f32,
@@ -66,6 +74,8 @@ impl Default for AppConfig {
             stay_on_top: false,
             dark_mode: true,
             show_meters: true,
+            p3_present: true,
+            p3_deck: None,
             cw_decode_enabled: false,
             window_x: 100.0,
             window_y: 100.0,
@@ -85,7 +95,48 @@ impl Default for AppConfig {
     }
 }
 
+/// What the bottom deck shows when a P3 is fitted.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeckView {
+    None,
+    Meters,
+    Lcd,
+}
+
+impl DeckView {
+    pub fn label(self) -> &'static str {
+        match self {
+            DeckView::None => "None",
+            DeckView::Meters => "K3 Meters",
+            DeckView::Lcd => "K3 LCD",
+        }
+    }
+}
+
 impl AppConfig {
+    /// The bottom-deck choice (P3 fitted), falling back to the older meters checkbox.
+    pub fn deck_view(&self) -> DeckView {
+        self.p3_deck.unwrap_or(if self.show_meters {
+            DeckView::Meters
+        } else {
+            DeckView::None
+        })
+    }
+
+    /// The K3 LCD is on screen: in place of the P3, or in the deck beside it.
+    pub fn lcd_shown(&self) -> bool {
+        !self.p3_present || self.deck_view() == DeckView::Lcd
+    }
+
+    /// Rig meter readings (BG; / SW;) are needed: by the meters or by the LCD bargraph.
+    pub fn meters_polled(&self) -> bool {
+        if self.p3_present {
+            self.deck_view() != DeckView::None
+        } else {
+            true
+        }
+    }
+
     pub fn load() -> Self {
         if Path::new(CONFIG_FILE).exists() {
             if let Ok(data) = fs::read_to_string(CONFIG_FILE) {

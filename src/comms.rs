@@ -64,6 +64,13 @@ pub struct RigState {
 
     // CW / Data Text Decode buffer (TB;)
     pub cw_text: String,
+
+    // Front-panel status for the K3-style LCD (polled only when no P3 is fitted)
+    pub ant: Option<u8>,        // AN; 1 or 2
+    pub agc_slow: Option<bool>, // GT; 002 fast, 004 slow
+    pub preamp: Option<bool>,   // PA;
+    pub atten: Option<bool>,    // RA;
+    pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
 }
 
 impl Default for RigState {
@@ -90,6 +97,11 @@ impl Default for RigState {
             pwr_bars: 0.0,
             swr_val: 1.0,
             cw_text: String::new(),
+            ant: None,
+            agc_slow: None,
+            preamp: None,
+            atten: None,
+            bw_hz: None,
         }
     }
 }
@@ -173,6 +185,7 @@ pub fn band_default_hz(band_id: u8) -> i64 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn serial_worker(
     mut port_name: String,
     mut baud_rate: u32,
@@ -180,6 +193,9 @@ pub fn serial_worker(
     rig_state: Arc<Mutex<RigState>>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
+    p3_active: Arc<AtomicBool>,
+    // K3 LCD on screen: poll its front-panel annunciators (AN / GT / PA / RA / BW)
+    lcd_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 ) {
     let re_fa = Regex::new(r"FA0[^;]*;").unwrap();
@@ -197,8 +213,13 @@ pub fn serial_worker(
     let re_bg = Regex::new(r"BG[^;]*;").unwrap();
     let re_sw = Regex::new(r"SW[^;]*;").unwrap();
     let re_tq = Regex::new(r"TQ[01];").unwrap();
+    let re_an = Regex::new(r"AN[12];").unwrap();
+    let re_gt = Regex::new(r"GT\d{3}[^;]*;").unwrap();
+    let re_pa = Regex::new(r"PA[01];").unwrap();
+    let re_ra = Regex::new(r"RA\d{2};").unwrap();
+    let re_bw = Regex::new(r"BW\d{4};").unwrap();
 
-    let open_port = |name: &str, rate: u32, cw_on: bool| -> Option<Box<dyn SerialPort>> {
+    let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
         let mut p = serialport::new(name, rate)
             .timeout(Duration::from_millis(35))
             .open()
@@ -206,12 +227,18 @@ pub fn serial_worker(
         let _ = p.write_data_terminal_ready(false);
         let _ = p.write_request_to_send(false);
         // Disable unsolicited K3 terminal text streaming (TT0;) on startup
-        let init_cmd = if cw_on {
-            b"TT0;#SPN;#SCL;#REF;FB;FT;FR;TB;" as &[u8]
-        } else {
-            b"TT0;#SPN;#SCL;#REF;FB;FT;FR;" as &[u8]
-        };
-        let _ = p.write_all(init_cmd);
+        let mut init_cmd = b"TT0;".to_vec();
+        if p3 {
+            init_cmd.extend_from_slice(b"#SPN;#SCL;#REF;");
+        }
+        if lcd {
+            init_cmd.extend_from_slice(b"AN;GT;PA;RA;BW;");
+        }
+        init_cmd.extend_from_slice(b"FB;FT;FR;");
+        if cw_on {
+            init_cmd.extend_from_slice(b"TB;");
+        }
+        let _ = p.write_all(&init_cmd);
         Some(p)
     };
 
@@ -219,6 +246,8 @@ pub fn serial_worker(
         &port_name,
         baud_rate,
         cw_decode_active.load(Ordering::Relaxed),
+        p3_active.load(Ordering::Relaxed),
+        lcd_active.load(Ordering::Relaxed),
     );
     {
         let mut st = rig_state.lock().unwrap();
@@ -236,6 +265,11 @@ pub fn serial_worker(
     let mut last_mode: Option<u8> = None;
     let mut read_buf = String::new();
     let mut last_fast_poll = Instant::now();
+    // TM0; (K3 meter to SWR/RF) is sent once when the meters are switched on or the port
+    // opens, and again at the start of each transmission. These track when it is due.
+    let mut tm0_sent = false;
+    let mut prev_tx = false;
+    let mut port_was_open = false;
     let mut last_cw_poll = Instant::now();
     let mut last_slow_poll = Instant::now();
     let mut last_reconnect_try = Instant::now();
@@ -265,6 +299,8 @@ pub fn serial_worker(
                         &port_name,
                         baud_rate,
                         cw_decode_active.load(Ordering::Relaxed),
+                        p3_active.load(Ordering::Relaxed),
+                        lcd_active.load(Ordering::Relaxed),
                     );
                     let mut st = rig_state.lock().unwrap();
                     st.connected = port.is_some();
@@ -283,6 +319,8 @@ pub fn serial_worker(
                 &port_name,
                 baud_rate,
                 cw_decode_active.load(Ordering::Relaxed),
+                p3_active.load(Ordering::Relaxed),
+                lcd_active.load(Ordering::Relaxed),
             );
             let mut st = rig_state.lock().unwrap();
             st.connected = port.is_some();
@@ -429,6 +467,28 @@ pub fn serial_worker(
                                     st.ref_val = Some(rf);
                                 }
                             }
+                        } else if let Some(m) = re_an.find(&msg) {
+                            let v = m.as_str().as_bytes()[2] - b'0';
+                            changed |= st.ant != Some(v);
+                            st.ant = Some(v);
+                        } else if let Some(m) = re_gt.find(&msg) {
+                            // GT002; = fast AGC, GT004; = slow AGC
+                            let v = &m.as_str()[2..5] == "004";
+                            changed |= st.agc_slow != Some(v);
+                            st.agc_slow = Some(v);
+                        } else if let Some(m) = re_pa.find(&msg) {
+                            let v = m.as_str().as_bytes()[2] == b'1';
+                            changed |= st.preamp != Some(v);
+                            st.preamp = Some(v);
+                        } else if let Some(m) = re_ra.find(&msg) {
+                            let v = &m.as_str()[2..4] != "00";
+                            changed |= st.atten != Some(v);
+                            st.atten = Some(v);
+                        } else if let Some(m) = re_bw.find(&msg) {
+                            if let Ok(v) = m.as_str()[2..6].parse::<u32>() {
+                                changed |= st.bw_hz != Some(v * 10);
+                                st.bw_hz = Some(v * 10);
+                            }
                         } else if let Some(tb_pos) = msg.find("TB") {
                             // Strictly ignore TB responses unless CW Decode button is toggled ON
                             if cw_decode_active.load(Ordering::Relaxed) {
@@ -455,6 +515,8 @@ pub fn serial_worker(
             }
 
             let meters_active = meter_poll_active.load(Ordering::Relaxed);
+            let p3 = p3_active.load(Ordering::Relaxed);
+            let lcd = lcd_active.load(Ordering::Relaxed);
             let is_tx = rig_state.lock().unwrap().is_tx;
             // Fast while something is changing (our commands, rig-side changes) or transmitting.
             let active = is_tx || Instant::now() < active_until;
@@ -463,6 +525,12 @@ pub fn serial_worker(
             //    Meters shown: BG; (S-meter / power) at 45 ms, plus SW; while transmitting.
             //    Meters hidden: no meter queries at all, only the tiny TQ; TX query -- every
             //    250 ms while active, otherwise folded into the once-a-second idle burst below.
+            if !port_was_open || !meters_active || (is_tx && !prev_tx) {
+                tm0_sent = false;
+            }
+            port_was_open = true;
+            prev_tx = is_tx;
+
             let tx_poll: Option<(Duration, &[u8])> = if meters_active {
                 Some((METER_STEP, if is_tx { b"BG;SW;" as &[u8] } else { b"BG;" }))
             } else if active {
@@ -473,7 +541,17 @@ pub fn serial_worker(
             if let Some((interval, cmd)) = tx_poll {
                 if last_fast_poll.elapsed() >= interval {
                     last_fast_poll = Instant::now();
-                    if p.write_all(cmd).is_err() {
+                    // The power and SWR meters read BG;, which gives RF power only in the K3's
+                    // SWR/RF meter mode (in CMP/ALC mode it gives ALC). Select SWR/RF (TM0;)
+                    // ahead of the first read after the meters go on, the port opens, or TX
+                    // starts. TM0; is a SET, so the rig sends no reply.
+                    let tm0: &[u8] = if meters_active && !tm0_sent {
+                        tm0_sent = true;
+                        b"TM0;"
+                    } else {
+                        b""
+                    };
+                    if p.write_all(&[tm0, cmd].concat()).is_err() {
                         port = None;
                         let mut st = rig_state.lock().unwrap();
                         st.connected = false;
@@ -508,8 +586,20 @@ pub fn serial_worker(
                     slow_step = (slow_step + 1) % 6;
                     match slow_step {
                         0 | 3 => b"FA;FB;".to_vec(),
-                        1 => b"#REF;".to_vec(),
-                        2 => b"#SCL;SB;".to_vec(),
+                        // P3 reference / scale and / or the K3 LCD's front-panel status
+                        1 | 2 => {
+                            let mut c = Vec::new();
+                            if p3 {
+                                c.extend_from_slice(if slow_step == 1 { b"#REF;" as &[u8] } else { b"#SCL;" });
+                            }
+                            if lcd {
+                                c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;" as &[u8] } else { b"GT;BW;" });
+                            }
+                            if slow_step == 2 {
+                                c.extend_from_slice(b"SB;");
+                            }
+                            c
+                        }
                         4 => b"BN;BN$;FT;".to_vec(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
@@ -520,6 +610,9 @@ pub fn serial_worker(
                         c.extend_from_slice(b"TQ;");
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
+                    if lcd {
+                        c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;" as &[u8] } else { b"GT;BW;" });
+                    }
                     c
                 };
                 if p.write_all(&state_cmd).is_err() {
@@ -529,6 +622,10 @@ pub fn serial_worker(
                     st.status_msg = format!("CAT Lost ({})", port_name);
                 }
             }
+        }
+
+        if port.is_none() {
+            port_was_open = false;
         }
 
         thread::sleep(Duration::from_millis(8));

@@ -8,6 +8,7 @@
 
 mod comms;
 mod config;
+mod lcd;
 mod meters;
 mod n3fjp;
 mod rigctl;
@@ -16,7 +17,7 @@ mod video;
 mod widgets;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, VERSION};
+use config::{AppConfig, DeckView, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -120,9 +121,25 @@ fn parse_khz(text: &str) -> Result<i64, String> {
     Ok(hz)
 }
 
+/// This frame's rig readings that the K3 LCD shows.
+#[derive(Clone, Copy)]
+struct Live {
+    freq: i64,
+    freq_b: i64,
+    is_tx: bool,
+    s_bars: f32,
+    pwr_bars: f32,
+}
+
+/// Height of the K3 LCD when it sits in the bottom deck beside the P3.
+const DECK_LCD_H: f32 = 150.0;
+
 struct ElecraftP3App {
     config: AppConfig,
     rig_state: Arc<Mutex<RigState>>,
+    // Last mouse-wheel frequency sent from a VFO card (VFO, Hz, when), so quick
+    // wheel notches add up before the rig reports the new frequency back
+    wheel_pending: Option<(TuneTarget, i64, Instant)>,
     serial_tx: Sender<SerialCmd>,
     video_rx: Receiver<VideoFrame>,
     video_status_rx: Receiver<VideoStatus>,
@@ -163,6 +180,10 @@ struct ElecraftP3App {
     n3fjp: n3fjp::N3fjpLink,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
+    // P3 fitted: video capture and P3 polling run only while this is set
+    p3_active: Arc<AtomicBool>,
+    // K3 LCD on screen: the serial worker polls its annunciators
+    lcd_active: Arc<AtomicBool>,
 
     // Meter Smoothing & Peak-Hold Ballistics
     meters: MeterBallistics,
@@ -181,7 +202,10 @@ impl ElecraftP3App {
 
         let running = Arc::new(AtomicBool::new(true));
         let cw_decode_active = Arc::new(AtomicBool::new(config.cw_decode_enabled));
-        let meter_poll_active = Arc::new(AtomicBool::new(config.show_meters));
+        // The K3 display (no P3) shows the rig's bargraph, so it needs meter polling too
+        let meter_poll_active = Arc::new(AtomicBool::new(config.meters_polled()));
+        let p3_active = Arc::new(AtomicBool::new(config.p3_present));
+        let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
         let rig_state = Arc::new(Mutex::new(RigState::default()));
         let (serial_tx, serial_rx) = mpsc::channel::<SerialCmd>();
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>();
@@ -201,6 +225,8 @@ impl ElecraftP3App {
         let run_serial = Arc::clone(&running);
         let cw_flag_clone = Arc::clone(&cw_decode_active);
         let meter_poll_clone = Arc::clone(&meter_poll_active);
+        let p3_serial = Arc::clone(&p3_active);
+        let lcd_serial = Arc::clone(&lcd_active);
         let init_port = config.comm_port.clone();
         let init_rate = config.comm_rate;
 
@@ -212,12 +238,15 @@ impl ElecraftP3App {
                 rig_clone,
                 cw_flag_clone,
                 meter_poll_clone,
+                p3_serial,
+                lcd_serial,
                 run_serial,
             );
         });
 
         // Spawn Video Capture Background Thread with clean stop_stream recovery
         let run_video = Arc::clone(&running);
+        let p3_video = Arc::clone(&p3_active);
         let init_cam = config.video_source;
         let video_ctx = cc.egui_ctx.clone();
         thread::spawn(move || {
@@ -227,6 +256,7 @@ impl ElecraftP3App {
                 video_tx,
                 video_status_tx,
                 run_video,
+                p3_video,
                 video_ctx,
             );
         });
@@ -241,6 +271,7 @@ impl ElecraftP3App {
         let mut app = Self {
             config,
             rig_state,
+            wheel_pending: None,
             serial_tx,
             video_rx,
             video_status_rx,
@@ -270,6 +301,8 @@ impl ElecraftP3App {
             n3fjp: n3fjp::N3fjpLink::new(),
             cw_decode_active,
             meter_poll_active,
+            p3_active,
+            lcd_active,
             meters: MeterBallistics::new(),
             l_slider_ready: false,
             r_slider_ready: false,
@@ -324,6 +357,7 @@ impl ElecraftP3App {
             return;
         }
         let mut open = true;
+        let mut p3_changed = false;
         egui::Window::new("Setup")
             .open(&mut open)
             .collapsible(false)
@@ -349,6 +383,28 @@ impl ElecraftP3App {
                                     );
                                 }
                             });
+                        ui.end_row();
+
+                        ui.label("P3 panadapter:");
+                        let before = self.config.p3_present;
+                        egui::ComboBox::from_id_salt("p3_combo")
+                            .width(150.0)
+                            .selected_text(if self.config.p3_present {
+                                "P3 (video)"
+                            } else {
+                                "None (K3 display)"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.config.p3_present, true, "P3 (video)");
+                                ui.selectable_value(
+                                    &mut self.config.p3_present,
+                                    false,
+                                    "None (K3 display)",
+                                );
+                            });
+                        if self.config.p3_present != before {
+                            p3_changed = true;
+                        }
                         ui.end_row();
 
                         ui.label("Radio COM port:");
@@ -575,6 +631,149 @@ impl ElecraftP3App {
             });
         if !open {
             self.setup_open = false;
+        }
+        if p3_changed {
+            self.apply_p3_present();
+        }
+    }
+
+    /// Switch between the P3 panadapter and the K3 display (no P3) right away.
+    fn apply_p3_present(&mut self) {
+        let p3 = self.config.p3_present;
+        self.p3_active.store(p3, Ordering::Relaxed);
+        self.sync_display_flags();
+        if !p3 {
+            // Markers, click-to-tune and the video picture belong to the P3
+            self.active_marker = ActiveMarker::None;
+            self.hover_freq = None;
+            self.drag_anchor = None;
+            self.drag_wanted = None;
+            self.video_texture = None;
+        }
+        // Read the new set of status values (P3 sliders, or the K3 display's annunciators)
+        self.send_cat(if p3 { "#SPN;#SCL;#REF;" } else { "AN;GT;PA;RA;BW;" });
+        self.config.save();
+    }
+
+    /// Tell the serial worker what the screen now needs polled (meters, LCD annunciators).
+    fn sync_display_flags(&self) {
+        self.meter_poll_active
+            .store(self.config.meters_polled(), Ordering::Relaxed);
+        let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
+        if self.config.lcd_shown() && !lcd_was {
+            self.send_cat("AN;GT;PA;RA;BW;");
+        }
+    }
+
+    /// The K3-style LCD (and, when on, larger analog meters) in place of the P3 video.
+    fn draw_k3_display(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        readings: &meters::MeterReadings,
+        live: Live,
+    ) {
+        let area = ui.available_rect_before_wrap().shrink(8.0);
+        let gap = 8.0;
+        // The meters grow with the window, up to what their column width allows; the LCD
+        // takes the rest.
+        let meter_h = if self.config.show_meters {
+            let col_w = (area.width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+            let max_h = meters::METER_HEIGHT * col_w / 170.0;
+            let lcd_natural_h = area.width() * 0.24 + 20.0;
+            (area.height() - lcd_natural_h - gap).clamp(90.0, max_h.max(90.0))
+        } else {
+            0.0
+        };
+        let lcd_h = if self.config.show_meters {
+            (area.height() - meter_h - gap).max(60.0)
+        } else {
+            area.height()
+        };
+
+        let lcd_rect = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), lcd_h));
+        self.lcd_widget(ui, ctx, lcd_rect, live);
+
+        if self.config.show_meters {
+            let meter_rect = egui::Rect::from_min_max(
+                egui::pos2(area.left(), lcd_rect.bottom() + gap),
+                area.max,
+            );
+            let mut meter_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(meter_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            meters::draw_meter_row_sized(
+                &mut meter_ui,
+                self.config.dark_mode,
+                &self.meters,
+                readings,
+                meter_h,
+            );
+        }
+    }
+
+    /// The K3 LCD in `rect`, with mouse-wheel tuning and double-click entry on its digits.
+    fn lcd_widget(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, live: Live) {
+        let Live {
+            freq,
+            freq_b,
+            is_tx,
+            s_bars,
+            pwr_bars,
+        } = live;
+        let (ant, agc_slow, preamp, atten, bw_hz, tx_on_b) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.ant, st.agc_slow, st.preamp, st.atten, st.bw_hz, st.tx_vfo_b)
+        };
+        let mode = comms::mode_name_of(self.vfo_band_mode(TuneTarget::A).1).unwrap_or("");
+
+        let lcd_rect = rect;
+        let resp = ui.allocate_rect(lcd_rect, egui::Sense::click());
+        let hover = lcd::draw_k3_lcd(
+            ui.painter(),
+            lcd_rect,
+            resp.hover_pos(),
+            &lcd::LcdData {
+                freq_a: freq,
+                freq_b,
+                mode,
+                tx_on_b,
+                is_tx,
+                sub_on: self.sub_on,
+                s_bars,
+                pwr_bars,
+                swr: self.meters.smooth_swr,
+                ant,
+                agc_slow,
+                preamp,
+                atten,
+                bw_hz,
+            },
+        );
+
+        // Mouse wheel over a digit tunes that digit; double-click a frequency to type one
+        if let Some(step) = hover.a_step {
+            self.wheel_tune_vfo(ctx, TuneTarget::A, freq, Some(step));
+        } else if let Some(step) = hover.b_step {
+            self.wheel_tune_vfo(ctx, TuneTarget::B, freq_b, Some(step));
+        }
+        if resp.double_clicked() {
+            let target = if hover.a_step.is_some() {
+                Some((TuneTarget::A, freq))
+            } else if hover.b_step.is_some() {
+                Some((TuneTarget::B, freq_b))
+            } else {
+                None
+            };
+            if let Some((t, f)) = target {
+                let (band, mode) = self.vfo_band_mode(t);
+                self.freq_dialog = Some(FreqDialog::new(t, f, band, mode));
+            }
+        }
+        if hover.a_step.is_some() || hover.b_step.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
     }
 
@@ -840,22 +1039,74 @@ impl ElecraftP3App {
         }
     }
 
-    /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
-    /// The P3 is centred on VFO A, so offsets are relative to VFO A either way; only the
-    /// thing being set differs.
-    /// Step a VFO up or down by one K3 tuning step for each mouse-wheel movement this frame
-    /// (UP/DN for VFO A, UPB/DNB for VFO B), then read the new frequency back.
-    fn wheel_tune_vfo(&self, ctx: &egui::Context, target: TuneTarget) {
-        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-        match (target, scroll_y > 0.0, scroll_y < 0.0) {
-            (TuneTarget::A, true, _) => self.send_cat("UP3;FA;"),
-            (TuneTarget::A, _, true) => self.send_cat("DN3;FA;"),
-            (TuneTarget::B, true, _) => self.send_cat("UPB3;FB;"),
-            (TuneTarget::B, _, true) => self.send_cat("DNB3;FB;"),
-            _ => {}
+    /// Mouse wheel over a VFO card.
+    ///
+    /// Over a digit (`step` = that digit's place value in Hz), each wheel notch moves the
+    /// VFO by that step with an exact FA/FB set; elsewhere on the card it falls back to one
+    /// K3 tuning step. Quick notches build on the last frequency sent rather than waiting
+    /// for the rig to report back, so none are lost when spinning fast.
+    fn wheel_tune_vfo(
+        &mut self,
+        ctx: &egui::Context,
+        target: TuneTarget,
+        current: i64,
+        step: Option<i64>,
+    ) {
+        let notches: i64 = ctx.input(|i| {
+            i.events
+                .iter()
+                .map(|e| match e {
+                    egui::Event::MouseWheel { unit, delta, .. } => match unit {
+                        egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
+                            let n = delta.y.round() as i64;
+                            if n == 0 {
+                                delta.y.signum() as i64
+                            } else {
+                                n
+                            }
+                        }
+                        // Touchpads report pixels: one step per event, by direction
+                        egui::MouseWheelUnit::Point => delta.y.signum() as i64,
+                    },
+                    _ => 0,
+                })
+                .sum()
+        });
+        if notches == 0 {
+            return;
+        }
+        let Some(step) = step else {
+            match (target, notches > 0) {
+                (TuneTarget::A, true) => self.send_cat("UP3;FA;"),
+                (TuneTarget::A, false) => self.send_cat("DN3;FA;"),
+                (TuneTarget::B, true) => self.send_cat("UPB3;FB;"),
+                (TuneTarget::B, false) => self.send_cat("DNB3;FB;"),
+            }
+            return;
+        };
+        let base = match self.wheel_pending {
+            Some((t, f, when)) if t == target && when.elapsed() < Duration::from_millis(600) => f,
+            _ => current,
+        };
+        let new = (base + notches * step).clamp(0, 99_999_999);
+        self.wheel_pending = Some((target, new, Instant::now()));
+        // Show the new frequency at once; the FA;/FB; read-back confirms it
+        {
+            let mut st = self.rig_state.lock().unwrap();
+            match target {
+                TuneTarget::A => st.frequency = new,
+                TuneTarget::B => st.frequency_b = new,
+            }
+        }
+        match target {
+            TuneTarget::A => self.send_cat(&format!("FA000{:08};FA;", new)),
+            TuneTarget::B => self.send_cat(&format!("FB000{:08};FB;", new)),
         }
     }
 
+    /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
+    /// The P3 is centred on VFO A, so offsets are relative to VFO A either way; only the
+    /// thing being set differs.
     fn tune_cmd(&self, freq: i64) -> String {
         let freq = if self.active_marker == ActiveMarker::None {
             freq + PANADAPTER_VFO_TUNE_CORRECTION_HZ
@@ -878,7 +1129,7 @@ impl eframe::App for ElecraftP3App {
         // Redraw cadence: the video thread wakes the UI for every new frame by itself.
         // Only the analog meters need smooth animation of their own; otherwise a slow
         // tick is enough to pick up rig state (mouse / keyboard input repaints at once).
-        let tick_ms = if self.config.show_meters { 33 } else { 100 };
+        let tick_ms = if self.config.meters_polled() { 33 } else { 100 };
         ctx.request_repaint_after(Duration::from_millis(tick_ms));
 
         // Capture live window position & size so they persist reliably on exit
@@ -977,6 +1228,13 @@ impl eframe::App for ElecraftP3App {
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         let readings = self.meters.update(is_tx, s_bars, pwr_bars, swr_val);
+        let live = Live {
+            freq,
+            freq_b,
+            is_tx,
+            s_bars,
+            pwr_bars,
+        };
 
         // If TUNE was ended at the radio, un-highlight the button (only once TX has been seen)
         if self.tune_on {
@@ -1019,7 +1277,7 @@ impl eframe::App for ElecraftP3App {
 
                     let a_info = self.vfo_info_text(TuneTarget::A);
                     let b_info = self.vfo_info_text(TuneTarget::B);
-                    let a_resp = widgets::vfo_card(
+                    let (a_resp, a_step) = widgets::vfo_card(
                         ui,
                         dark,
                         "A",
@@ -1037,7 +1295,7 @@ impl eframe::App for ElecraftP3App {
                     }
                     // Mouse wheel over the card tunes VFO A directly
                     if a_resp.hovered() {
-                        self.wheel_tune_vfo(ctx, TuneTarget::A);
+                        self.wheel_tune_vfo(ctx, TuneTarget::A, freq, a_step);
                     }
 
                     // Two rows of buttons between the VFO cards
@@ -1108,7 +1366,7 @@ impl eframe::App for ElecraftP3App {
                         });
                     });
 
-                    let b_resp = widgets::vfo_card(
+                    let (b_resp, b_step) = widgets::vfo_card(
                         ui,
                         dark,
                         "B",
@@ -1126,7 +1384,7 @@ impl eframe::App for ElecraftP3App {
                     }
                     // Mouse wheel over the card tunes VFO B directly
                     if b_resp.hovered() {
-                        self.wheel_tune_vfo(ctx, TuneTarget::B);
+                        self.wheel_tune_vfo(ctx, TuneTarget::B, freq_b, b_step);
                     }
                 },
             );
@@ -1158,23 +1416,26 @@ impl eframe::App for ElecraftP3App {
                         (self.tune_target.label(), self.tune_target.ui_color(dark))
                     }
                 };
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Mouse tunes: {} (click / drag / scroll)",
-                        tgt_label
-                    ))
-                    .small()
-                    .strong()
-                    .color(tgt_color),
-                );
-
-                if let Some(h_freq) = self.hover_freq {
-                    ui.separator();
+                // Click-to-tune is a P3 feature
+                if self.config.p3_present {
                     ui.label(
-                        egui::RichText::new(format!("Cursor: {}", widgets::format_freq(h_freq)))
-                            .monospace()
-                            .weak(),
+                        egui::RichText::new(format!(
+                            "Mouse tunes: {} (click / drag / scroll)",
+                            tgt_label
+                        ))
+                        .small()
+                        .strong()
+                        .color(tgt_color),
                     );
+
+                    if let Some(h_freq) = self.hover_freq {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!("Cursor: {}", widgets::format_freq(h_freq)))
+                                .monospace()
+                                .weak(),
+                        );
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1203,12 +1464,29 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
-                    if ui
+                    if self.config.p3_present {
+                        // With a P3 the bottom deck shows the meters, the K3 LCD, or nothing
+                        let current = self.config.deck_view();
+                        let mut chosen = current;
+                        egui::ComboBox::from_id_salt("deck_combo")
+                            .width(96.0)
+                            .selected_text(current.label())
+                            .show_ui(ui, |ui| {
+                                for v in [DeckView::None, DeckView::Meters, DeckView::Lcd] {
+                                    ui.selectable_value(&mut chosen, v, v.label());
+                                }
+                            });
+                        ui.label("Deck:");
+                        if chosen != current {
+                            self.config.p3_deck = Some(chosen);
+                            self.sync_display_flags();
+                            self.config.save();
+                        }
+                    } else if ui
                         .checkbox(&mut self.config.show_meters, "K3 Meters")
                         .changed()
                     {
-                        self.meter_poll_active
-                            .store(self.config.show_meters, Ordering::Relaxed);
+                        self.sync_display_flags();
                         self.config.save();
                     }
 
@@ -1229,9 +1507,25 @@ impl eframe::App for ElecraftP3App {
             ui.add_space(6.0);
 
             // Optional K3 Triple Analog Meter Row
-            if self.config.show_meters {
-                meters::draw_meter_row(ui, self.config.dark_mode, &self.meters, &readings);
-                ui.add_space(4.0);
+            // With a P3, the deck holds the meters or the K3 LCD (without one, both sit in
+            // the central panel instead)
+            if self.config.p3_present {
+                match self.config.deck_view() {
+                    DeckView::Meters => {
+                        meters::draw_meter_row(ui, self.config.dark_mode, &self.meters, &readings);
+                        ui.add_space(4.0);
+                    }
+                    DeckView::Lcd => {
+                        let r = ui.available_rect_before_wrap();
+                        let rect = egui::Rect::from_min_size(
+                            r.min,
+                            egui::vec2(r.width(), DECK_LCD_H),
+                        );
+                        self.lcd_widget(ui, ctx, rect, live);
+                        ui.add_space(4.0);
+                    }
+                    DeckView::None => {}
+                }
             }
 
             // CW / Data Text Decode Ticker Bar (TB; Command) — strictly bounded inside window width
@@ -1382,123 +1676,139 @@ impl eframe::App for ElecraftP3App {
                     ui.label(egui::RichText::new(&status_msg).small().weak());
                     ui.colored_label(cat_dot, "●");
 
-                    ui.separator();
-
-                    // Video capture status indicator
-                    let vid_dot = if self.video_connected {
-                        egui::Color32::from_rgb(50, 205, 50)
-                    } else {
-                        egui::Color32::from_rgb(230, 150, 40)
-                    };
-                    ui.label(egui::RichText::new(&self.video_status_msg).small().weak());
-                    ui.colored_label(vid_dot, "●");
+                    // Video capture status indicator (P3 only)
+                    if self.config.p3_present {
+                        ui.separator();
+                        let vid_dot = if self.video_connected {
+                            egui::Color32::from_rgb(50, 205, 50)
+                        } else {
+                            egui::Color32::from_rgb(230, 150, 40)
+                        };
+                        ui.label(egui::RichText::new(&self.video_status_msg).small().weak());
+                        ui.colored_label(vid_dot, "●");
+                    }
                 });
             });
 
-            ui.separator();
+            // Rows 2 and 3 (span and markers) drive the P3
+            if self.config.p3_present {
+                ui.separator();
 
-            // Row 2: Span Controls
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("SPAN:").strong());
-                for (label, scale_val, _, cat) in PANADAPTER_SPANS {
-                    let selected = self.active_span_label == label;
+                // Row 2: Span Controls
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("SPAN:").strong());
+                    for (label, scale_val, _, cat) in PANADAPTER_SPANS {
+                        let selected = self.active_span_label == label;
+                        if ui
+                            .selectable_label(selected, format!("  {}  ", label))
+                            .clicked()
+                        {
+                            self.active_span_label = label.to_string();
+                            self.span_hz = scale_val;
+                            self.send_cat(cat);
+                        }
+                    }
+                });
+
+                // Row 3: Marker Controls
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("MKR: ").strong());
                     if ui
-                        .selectable_label(selected, format!("  {}  ", label))
+                        .selectable_label(self.active_marker == ActiveMarker::A, " MKR A ")
                         .clicked()
                     {
-                        self.active_span_label = label.to_string();
-                        self.span_hz = scale_val;
-                        self.send_cat(cat);
+                        self.active_marker = ActiveMarker::A;
+                        self.send_cat("#MKA1;#MKB0;");
                     }
-                }
-            });
-
-            // Row 3: Marker Controls
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("MKR: ").strong());
-                if ui
-                    .selectable_label(self.active_marker == ActiveMarker::A, " MKR A ")
-                    .clicked()
-                {
-                    self.active_marker = ActiveMarker::A;
-                    self.send_cat("#MKA1;#MKB0;");
-                }
-                if ui
-                    .selectable_label(self.active_marker == ActiveMarker::B, " MKR B ")
-                    .clicked()
-                {
-                    self.active_marker = ActiveMarker::B;
-                    self.send_cat("#MKA0;#MKB1;");
-                }
-                if ui.button("  QSY  ").clicked() {
-                    self.send_cat("#QSY1;");
-                }
-                if ui
-                    .selectable_label(self.active_marker == ActiveMarker::None, " MKR OFF ")
-                    .clicked()
-                {
-                    self.active_marker = ActiveMarker::None;
-                    self.send_cat("#MKA0;#MKB0;#QSY0;");
-                }
-            });
+                    if ui
+                        .selectable_label(self.active_marker == ActiveMarker::B, " MKR B ")
+                        .clicked()
+                    {
+                        self.active_marker = ActiveMarker::B;
+                        self.send_cat("#MKA0;#MKB1;");
+                    }
+                    if ui.button("  QSY  ").clicked() {
+                        self.send_cat("#QSY1;");
+                    }
+                    if ui
+                        .selectable_label(self.active_marker == ActiveMarker::None, " MKR OFF ")
+                        .clicked()
+                    {
+                        self.active_marker = ActiveMarker::None;
+                        self.send_cat("#MKA0;#MKB0;#QSY0;");
+                    }
+                });
+            }
 
             ui.add_space(4.0);
         });
 
-        // 6. Left Panel: RF Scale Slider (10 to 80 dB)
-        egui::SidePanel::left("left_slider_panel")
-            .resizable(false)
-            .exact_width(54.0)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("SCALE").small().strong());
-                    ui.label(
-                        egui::RichText::new(format!("{:.0}", self.config.scale_slider)).small(),
-                    );
-                    let slider_height = (ui.available_height() - 16.0).max(80.0);
-                    ui.spacing_mut().slider_width = slider_height;
-                    let resp = ui.add(
-                        egui::Slider::new(&mut self.config.scale_slider, 10.0..=80.0)
-                            .vertical()
-                            .show_value(false),
-                    );
-                    if resp.changed() && self.l_slider_ready {
-                        self.ignore_poll_until = Instant::now() + Duration::from_millis(450);
-                        let val = self.config.scale_slider.round() as i32;
-                        self.send_cat(&format!("#SCL{:03};", val));
-                    }
+        // 6 / 7. Side panels: the P3's SCALE and REF sliders, shown only with a P3
+        if self.config.p3_present {
+            // 6. Left Panel: RF Scale Slider (10 to 80 dB)
+            egui::SidePanel::left("left_slider_panel")
+                .resizable(false)
+                .exact_width(54.0)
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("SCALE").small().strong());
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}", self.config.scale_slider)).small(),
+                        );
+                        let slider_height = (ui.available_height() - 16.0).max(80.0);
+                        ui.spacing_mut().slider_width = slider_height;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.config.scale_slider, 10.0..=80.0)
+                                .vertical()
+                                .show_value(false),
+                        );
+                        if resp.changed() && self.l_slider_ready {
+                            self.ignore_poll_until = Instant::now() + Duration::from_millis(450);
+                            let val = self.config.scale_slider.round() as i32;
+                            self.send_cat(&format!("#SCL{:03};", val));
+                        }
+                    });
                 });
-            });
 
-        // 7. Right Panel: RF Reference Level Slider (-170 to +10 dBm)
-        egui::SidePanel::right("right_slider_panel")
-            .resizable(false)
-            .exact_width(58.0)
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new("REF").small().strong());
-                    ui.label(egui::RichText::new(format!("{:.0}", self.config.ref_slider)).small());
-                    let slider_height = (ui.available_height() - 16.0).max(80.0);
-                    ui.spacing_mut().slider_width = slider_height;
-                    let resp = ui.add(
-                        egui::Slider::new(&mut self.config.ref_slider, -170.0..=10.0)
-                            .vertical()
-                            .show_value(false),
-                    );
-                    if resp.changed() && self.r_slider_ready {
-                        self.ignore_poll_until = Instant::now() + Duration::from_millis(450);
-                        let val = self.config.ref_slider.round() as i32;
-                        self.send_cat(&format!("#REF{:03};", val));
-                    }
+            // 7. Right Panel: RF Reference Level Slider (-170 to +10 dBm)
+            egui::SidePanel::right("right_slider_panel")
+                .resizable(false)
+                .exact_width(58.0)
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("REF").small().strong());
+                        ui.label(egui::RichText::new(format!("{:.0}", self.config.ref_slider)).small());
+                        let slider_height = (ui.available_height() - 16.0).max(80.0);
+                        ui.spacing_mut().slider_width = slider_height;
+                        let resp = ui.add(
+                            egui::Slider::new(&mut self.config.ref_slider, -170.0..=10.0)
+                                .vertical()
+                                .show_value(false),
+                        );
+                        if resp.changed() && self.r_slider_ready {
+                            self.ignore_poll_until = Instant::now() + Duration::from_millis(450);
+                            let val = self.config.ref_slider.round() as i32;
+                            self.send_cat(&format!("#REF{:03};", val));
+                        }
+                    });
                 });
-            });
+        }
 
-        // 8. Central Panel: Interactive P3 Panadapter Display
+        // 8. Central Panel: Interactive P3 Panadapter Display, or with no P3 the K3 display
+        let central_fill = if self.config.p3_present {
+            egui::Color32::BLACK
+        } else {
+            ctx.style().visuals.panel_fill
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::BLACK))
+            .frame(egui::Frame::none().fill(central_fill))
             .show(ctx, |ui| {
+                if !self.config.p3_present {
+                    self.draw_k3_display(ui, ctx, &readings, live);
+                    return;
+                }
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 

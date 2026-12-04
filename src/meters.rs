@@ -125,12 +125,27 @@ impl MeterBallistics {
     }
 }
 
+/// Standard height of a meter card in the bottom deck.
+pub const METER_HEIGHT: f32 = 126.0;
+
 /// Draws the S-meter / Power / SWR triple analog meter row.
 pub fn draw_meter_row(
     ui: &mut egui::Ui,
     dark: bool,
     ballistics: &MeterBallistics,
     readings: &MeterReadings,
+) {
+    draw_meter_row_sized(ui, dark, ballistics, readings, METER_HEIGHT);
+}
+
+/// The meter row at any card height; the dials scale up (or down) with it, limited by
+/// the width of each column.
+pub fn draw_meter_row_sized(
+    ui: &mut egui::Ui,
+    dark: bool,
+    ballistics: &MeterBallistics,
+    readings: &MeterReadings,
+    height: f32,
 ) {
     let normal_readout = if dark {
         egui::Color32::from_rgb(80, 235, 120)
@@ -153,6 +168,7 @@ pub fn draw_meter_row(
             (19.2 / 21.0, "+60", true),
         ];
         draw_analog_meter(
+            height,
             &mut cols[0],
             dark,
             "S-METER",
@@ -171,6 +187,7 @@ pub fn draw_meter_row(
             (120.0 / 120.0, "120", false),
         ];
         draw_analog_meter(
+            height,
             &mut cols[1],
             dark,
             "POWER (PEAK)",
@@ -196,6 +213,7 @@ pub fn draw_meter_row(
             normal_readout
         };
         draw_analog_meter(
+            height,
             &mut cols[2],
             dark,
             "SWR",
@@ -208,7 +226,9 @@ pub fn draw_meter_row(
 }
 
 // --- ANALOG METER RENDERING (Consistent Light/Dark Vector Style) ---
+#[allow(clippy::too_many_arguments)]
 pub fn draw_analog_meter(
+    height: f32,
     ui: &mut egui::Ui,
     dark: bool,
     title: &str,
@@ -217,9 +237,13 @@ pub fn draw_analog_meter(
     ratio: f32,
     ticks: &[(f32, &str, bool)],
 ) {
-    let desired_size = egui::vec2(ui.available_width(), 126.0);
+    let desired_size = egui::vec2(ui.available_width(), height);
     let (rect, _resp) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     let painter = ui.painter();
+    // Geometry is laid out for a 126 px card ~170 px wide; scale it to fit this card,
+    // and centre the dial vertically when the width is what limits it.
+    let sc = (height / METER_HEIGHT).min(rect.width() / 170.0).max(0.3);
+    let y0 = rect.top() + (height - METER_HEIGHT * sc) / 2.0;
 
     // Meter Card Background & Bezel
     let bg = if dark {
@@ -235,8 +259,8 @@ pub fn draw_analog_meter(
     painter.rect(rect, 8.0, bg, egui::Stroke::new(1.0_f32, border));
 
     let cx = rect.center().x;
-    let cy = rect.top() + 88.0;
-    let r = 64.0_f32;
+    let cy = y0 + 88.0 * sc;
+    let r = 64.0_f32 * sc;
 
     let arc_color = if dark {
         egui::Color32::from_rgb(215, 222, 232)
@@ -260,7 +284,7 @@ pub fn draw_analog_meter(
     }
     painter.add(egui::Shape::line(
         arc_pts,
-        egui::Stroke::new(1.5_f32, arc_color),
+        egui::Stroke::new(1.5_f32 * sc.sqrt(), arc_color),
     ));
 
     // Draw Ticks & Labels
@@ -273,25 +297,31 @@ pub fn draw_analog_meter(
             arc_color
         };
         let p_outer = egui::pos2(cx + r * rad.cos(), cy - r * rad.sin());
-        let p_inner = egui::pos2(cx + (r - 6.0) * rad.cos(), cy - (r - 6.0) * rad.sin());
-        painter.line_segment([p_outer, p_inner], egui::Stroke::new(1.5_f32, t_color));
+        let p_inner = egui::pos2(
+            cx + (r - 6.0 * sc) * rad.cos(),
+            cy - (r - 6.0 * sc) * rad.sin(),
+        );
+        painter.line_segment([p_outer, p_inner], egui::Stroke::new(1.5_f32 * sc.sqrt(), t_color));
 
-        let p_text = egui::pos2(cx + (r - 15.0) * rad.cos(), cy - (r - 15.0) * rad.sin());
+        let p_text = egui::pos2(
+            cx + (r - 15.0 * sc) * rad.cos(),
+            cy - (r - 15.0 * sc) * rad.sin(),
+        );
         painter.text(
             p_text,
             egui::Align2::CENTER_CENTER,
             label,
-            egui::FontId::proportional(9.5),
+            egui::FontId::proportional(9.5 * sc),
             if is_alert { t_color } else { label_color },
         );
     }
 
     // Subtle Gauge Title
     painter.text(
-        egui::pos2(cx, cy - 22.0),
+        egui::pos2(cx, cy - 22.0 * sc),
         egui::Align2::CENTER_CENTER,
         title,
-        egui::FontId::proportional(10.0),
+        egui::FontId::proportional(10.0 * sc),
         label_color,
     );
 
@@ -299,19 +329,22 @@ pub fn draw_analog_meter(
     let clamped = ratio.clamp(0.0, 1.0);
     let n_deg = 150.0 - clamped * 120.0;
     let n_rad = n_deg * PI / 180.0;
-    let tip = egui::pos2(cx + (r - 7.0) * n_rad.cos(), cy - (r - 7.0) * n_rad.sin());
+    let tip = egui::pos2(
+        cx + (r - 7.0 * sc) * n_rad.cos(),
+        cy - (r - 7.0 * sc) * n_rad.sin(),
+    );
     painter.line_segment(
         [egui::pos2(cx, cy), tip],
-        egui::Stroke::new(2.2_f32, egui::Color32::from_rgb(235, 55, 55)),
+        egui::Stroke::new(2.2_f32 * sc.sqrt(), egui::Color32::from_rgb(235, 55, 55)),
     );
-    painter.circle_filled(egui::pos2(cx, cy), 3.5, arc_color);
+    painter.circle_filled(egui::pos2(cx, cy), 3.5 * sc.sqrt(), arc_color);
 
     // Digital Readout Pill Below Pivot
     painter.text(
-        egui::pos2(cx, rect.bottom() - 16.0),
+        egui::pos2(cx, y0 + (METER_HEIGHT - 16.0) * sc),
         egui::Align2::CENTER_CENTER,
         readout,
-        egui::FontId::monospace(12.5),
+        egui::FontId::monospace(12.5 * sc),
         readout_color,
     );
 }
