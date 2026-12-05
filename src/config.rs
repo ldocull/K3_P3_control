@@ -54,6 +54,11 @@ pub struct AppConfig {
     pub n3fjp_host: String,
     #[serde(default = "default_n3fjp_port")]
     pub n3fjp_port: u16,
+    // DX spot flags on the panadapter (spots come over the N3FJP link).
+    #[serde(default = "default_true")]
+    pub spots_show: bool,
+    #[serde(default = "default_spot_age_min")]
+    pub spots_max_age_min: u32,
 }
 
 fn default_true() -> bool {
@@ -70,6 +75,10 @@ fn default_n3fjp_host() -> String {
 
 fn default_n3fjp_port() -> u16 {
     1100
+}
+
+fn default_spot_age_min() -> u32 {
+    15
 }
 
 impl Default for AppConfig {
@@ -100,6 +109,8 @@ impl Default for AppConfig {
             n3fjp_enabled: false,
             n3fjp_host: default_n3fjp_host(),
             n3fjp_port: default_n3fjp_port(),
+            spots_show: true,
+            spots_max_age_min: default_spot_age_min(),
         }
     }
 }

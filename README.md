@@ -191,6 +191,18 @@ as N3FJP's rig interface.
 - Clicking a spot in N3FJP tunes the K3.
 - Set N3FJP's own rig interface to **None**.
 
+**DX spot flags**: with the N3FJP link on, N3FJP relays the DX spots that pass its own
+filters (DX Spotting > More Filtering), and they appear as flags across the panadapter.
+
+- Click a flag to tune to the spot.
+- Double-click a flag to also put the call in N3FJP's Call field and tab out of it, so
+  N3FJP looks it up (country, bearing, previous QSOs). Any rotor turn is up to N3FJP's
+  own settings.
+- Spots younger than 2 minutes are bright; spots older than the age limit in Setup
+  (default 15 min) disappear.
+- N3FJP only relays new spots, so the newest 30 are saved to `dx_spots.json` and
+  restored on the next start, minus any that have aged out.
+
 ## Building
 
 Install Rust from [rustup.rs](https://rustup.rs), then from the project folder:
