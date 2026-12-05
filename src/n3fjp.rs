@@ -8,12 +8,15 @@
 //!  * N3FJP -> K3: clicking a DX spot, or typing a frequency in the Call field, makes N3FJP send
 //!    CHANGEFREQ (only once it has seen at least one SENDRIGPOLL); that tunes VFO A.
 //!    CHANGEMODE is honoured too.
+//!  * DX spots: on connect we send RELAYDXSPOTS, and every DXSPOT N3FJP relays is added to
+//!    the spot list that the panadapter draws as flags (see spots.rs).
 //!
 //! Every message is `<CMD>...</CMD>`, upper case; each one we send ends with CR+LF.
 //! Reconnects automatically, so N3FJP can be started before or after this app.
 
 use crate::comms::{RigState, SerialCmd};
 use crate::rigctl::{band_of_hz, push_log};
+use crate::spots::{self, SpotList};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -42,6 +45,9 @@ struct Shared {
     connected: Arc<AtomicBool>,
     status: Arc<Mutex<String>>,
     log: Arc<Mutex<VecDeque<String>>>,
+    spots: SpotList,
+    // Commands from the UI waiting to go to N3FJP (complete `<CMD>..</CMD>` lines).
+    outbox: Arc<Mutex<VecDeque<String>>>,
 }
 
 pub struct N3fjpLink {
@@ -51,6 +57,9 @@ pub struct N3fjpLink {
     // The log outlives start/stop so you can still read why something failed.
     log: Arc<Mutex<VecDeque<String>>>,
     connected: Arc<AtomicBool>,
+    // DX spots relayed by N3FJP; kept across reconnects (old ones age out).
+    spots: SpotList,
+    outbox: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl Default for N3fjpLink {
@@ -67,7 +76,14 @@ impl N3fjpLink {
             status: Arc::new(Mutex::new("Stopped".to_string())),
             log: Arc::new(Mutex::new(VecDeque::new())),
             connected: Arc::new(AtomicBool::new(false)),
+            spots: SpotList::default(),
+            outbox: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    /// The DX spots N3FJP has relayed.
+    pub fn spots(&self) -> &SpotList {
+        &self.spots
     }
 
     /// Enabled (connected, or trying to connect).
@@ -81,6 +97,28 @@ impl N3fjpLink {
 
     pub fn status(&self) -> String {
         self.status.lock().unwrap().clone()
+    }
+
+    /// Put `call` in N3FJP's Call field and tab out of it (CALLTAB), so N3FJP runs its
+    /// lookups (country, bearing, previous QSOs) as if it had been typed. Ignored while
+    /// not connected.
+    pub fn send_call(&self, call: &str) {
+        let call: String = call
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect::<String>()
+            .to_uppercase();
+        if call.is_empty() || !self.is_connected() {
+            return;
+        }
+        let mut q = self.outbox.lock().unwrap();
+        q.push_back(format!(
+            "<CMD><UPDATE><CONTROL>TXTENTRYCALL</CONTROL><VALUE>{}</VALUE></CMD>
+",
+            call
+        ));
+        q.push_back("<CMD><ACTION><VALUE>CALLTAB</VALUE></CMD>
+".to_string());
     }
 
     pub fn log_lines(&self) -> Vec<String> {
@@ -110,6 +148,8 @@ impl N3fjpLink {
             connected: Arc::clone(&self.connected),
             status: Arc::clone(&self.status),
             log: Arc::clone(&self.log),
+            spots: self.spots.clone(),
+            outbox: Arc::clone(&self.outbox),
         };
         *self.status.lock().unwrap() = format!("Connecting to {}", target);
         push_log(&self.log, format!("link started ({})", target));
@@ -200,7 +240,26 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
     let mut last_sent: Option<(i64, u8)> = None;
     let mut last_sent_at = Instant::now();
 
+    // Ask N3FJP to forward DX spots (those that pass its DX Spotting filters).
+    if let Err(e) = stream.write_all(b"<CMD><RELAYDXSPOTS><VALUE>TRUE</VALUE></CMD>\r\n") {
+        return e.to_string();
+    }
+    push_log(&sh.log, "-> RELAYDXSPOTS TRUE".to_string());
+    // Anything queued while disconnected is stale.
+    sh.outbox.lock().unwrap().clear();
+
     while running(sh) {
+        // ---- UI -> N3FJP ----
+        let queued: Vec<String> = sh.outbox.lock().unwrap().drain(..).collect();
+        for line in queued {
+            if let Err(e) = stream.write_all(line.as_bytes()) {
+                return e.to_string();
+            }
+            push_log(&sh.log, format!("-> {}", line.trim_end()));
+            // The API asks for at least 5 ms after an ACTION before the next command.
+            thread::sleep(Duration::from_millis(10));
+        }
+
         // ---- N3FJP -> K3 ----
         match stream.read(&mut tmp) {
             Ok(0) => return "N3FJP closed the connection".to_string(),
@@ -311,6 +370,19 @@ fn handle_message(msg: &str, sh: &Shared) {
                     push_log(&sh.log, format!("<- CHANGEMODE {} : MD{}", v, id));
                 }
                 None => push_log(&sh.log, format!("<- CHANGEMODE {} : ignored (unknown mode)", v)),
+            }
+        }
+        "DXSPOT" => {
+            if let Some(spot) = spots::parse_spot(msg) {
+                push_log(&sh.log, format!("<- DXSPOT {} {} Hz", spot.call, spot.freq_hz));
+                sh.spots.add(spot);
+            }
+        }
+        "CALLTABEVENT" => {
+            let call = tag(msg, "CALL").unwrap_or("?");
+            match tag(msg, "BEARING") {
+                Some(b) => push_log(&sh.log, format!("<- CALLTABEVENT {} bearing {}", call, b)),
+                None => push_log(&sh.log, format!("<- CALLTABEVENT {}", call)),
             }
         }
         // READBMFRESPONSE (sent on every band / mode / frequency change) and the logging

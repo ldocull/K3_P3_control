@@ -12,6 +12,7 @@ mod lcd;
 mod meters;
 mod n3fjp;
 mod rigctl;
+mod spots;
 mod station;
 mod video;
 mod widgets;
@@ -385,6 +386,10 @@ impl ElecraftP3App {
 
     /// (Re)connect the N3FJP API link with the current settings.
     fn start_n3fjp(&mut self) {
+        // N3FJP has no spot backlog: bring back the spots saved last time that are
+        // still within the age limit.
+        let max_age = Duration::from_secs(u64::from(self.config.spots_max_age_min.max(1)) * 60);
+        self.n3fjp.spots().restore(max_age);
         let host = self.config.n3fjp_host.clone();
         self.n3fjp.start(
             &host,
@@ -657,6 +662,41 @@ impl ElecraftP3App {
                 ui.horizontal(|ui| {
                     ui.colored_label(n3_color, "●");
                     ui.label(self.n3fjp.status());
+                });
+
+                // DX spot flags (spots relayed by N3FJP over this link)
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.config.spots_show, "Show DX spots on the panadapter")
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                    ui.label("Keep for");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.spots_max_age_min)
+                                .range(1..=120)
+                                .suffix(" min"),
+                        )
+                        .changed()
+                    {
+                        self.config.save();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} spot(s) received. Filter them in N3FJP: DX Spotting > More Filtering.",
+                            self.n3fjp.spots().len()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    if ui.small_button("Clear spots").clicked() {
+                        self.n3fjp.spots().clear();
+                    }
                 });
 
                 ui.add_space(4.0);
@@ -2080,11 +2120,33 @@ The K3 cannot report its speaker setting, so a change made at                   
                     );
                 }
 
+                // DX spot flags. The video shows the P3 centred on VFO A (the polled
+                // frequency), so the flags use that, not the frozen drag anchor.
+                let hovered_spot = if self.config.spots_show && self.n3fjp.is_running() {
+                    let max_age =
+                        Duration::from_secs(u64::from(self.config.spots_max_age_min.max(1)) * 60);
+                    let list = self.n3fjp.spots().current(max_age);
+                    spots::draw_spots(
+                        ui.painter(),
+                        rect,
+                        freq,
+                        self.span_hz,
+                        &list,
+                        response.hover_pos(),
+                    )
+                } else {
+                    None
+                };
+
                 if response.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    ctx.set_cursor_icon(if hovered_spot.is_some() {
+                        egui::CursorIcon::PointingHand
+                    } else {
+                        egui::CursorIcon::Crosshair
+                    });
                 }
 
-                if let Some(pos) = response.hover_pos() {
+                if let Some(pos) = response.hover_pos().filter(|_| hovered_spot.is_none()) {
                     let widget_width = rect.width().max(1.0);
                     let center_x = rect.center().x;
                     let scale_per_pixel = (self.span_hz as f32) / widget_width;
@@ -2165,6 +2227,17 @@ The K3 cannot report its speaker setting, so a change made at                   
                     if response.clicked() && !self.mouse_target_locked() {
                         let cmd = self.tune_cmd(target_freq);
                         self.send_cat(&cmd);
+                    }
+                } else if let Some(flag) = &hovered_spot {
+                    // Over a spot flag: a click tunes exactly to the spotted frequency;
+                    // a double-click also puts the call into N3FJP's Call field.
+                    self.hover_freq = Some(flag.spot.freq_hz);
+                    if response.clicked() && !self.mouse_target_locked() {
+                        let cmd = self.tune_cmd(flag.spot.freq_hz);
+                        self.send_cat(&cmd);
+                    }
+                    if response.double_clicked() {
+                        self.n3fjp.send_call(&flag.spot.call);
                     }
                 } else {
                     self.hover_freq = None;

@@ -2,4 +2,5 @@
 *.exe
 *.pdb
 p3_config.json
+dx_spots.json
 *.bak
