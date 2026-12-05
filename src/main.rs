@@ -233,6 +233,9 @@ struct ElecraftP3App {
     r_slider_ready: bool,
     ignore_poll_until: Instant,
     hover_freq: Option<i64>,
+    // Last spot flag clicked (call, frequency, when). Its first click tunes and the P3
+    // re-centres, so the flag may have moved away by the second click of a double-click.
+    spot_click: Option<(String, i64, Instant)>,
     // Minimum window height this frame's view wants, and the one last sent to the OS
     min_win_h: f32,
     min_win_h_sent: f32,
@@ -355,6 +358,7 @@ impl ElecraftP3App {
             r_slider_ready: false,
             ignore_poll_until: Instant::now(),
             hover_freq: None,
+            spot_click: None,
             min_win_h: MIN_WIN_H,
             min_win_h_sent: 0.0,
             running,
@@ -2138,6 +2142,24 @@ The K3 cannot report its speaker setting, so a change made at                   
                     None
                 };
 
+                // The second click of a double-click that started on a spot flag belongs to
+                // that flag, wherever it has moved: send the call to N3FJP (making sure the rig
+                // is on the spot) instead of tuning to the pointer.
+                let spot_double = if response.double_clicked() {
+                    self.spot_click
+                        .take()
+                        .filter(|(_, _, t)| t.elapsed() < Duration::from_millis(600))
+                } else {
+                    None
+                };
+                if let Some((call, spot_hz, _)) = &spot_double {
+                    if !self.mouse_target_locked() {
+                        let cmd = self.tune_cmd(*spot_hz);
+                        self.send_cat(&cmd);
+                    }
+                    self.n3fjp.send_call(call);
+                }
+
                 if response.hovered() {
                     ctx.set_cursor_icon(if hovered_spot.is_some() {
                         egui::CursorIcon::PointingHand
@@ -2224,20 +2246,22 @@ The K3 cannot report its speaker setting, so a change made at                   
                     ui.painter()
                         .galley(text_rect.min, galley, egui::Color32::WHITE);
 
-                    if response.clicked() && !self.mouse_target_locked() {
+                    if response.clicked() && spot_double.is_none() && !self.mouse_target_locked()
+                    {
                         let cmd = self.tune_cmd(target_freq);
                         self.send_cat(&cmd);
                     }
                 } else if let Some(flag) = &hovered_spot {
                     // Over a spot flag: a click tunes exactly to the spotted frequency;
-                    // a double-click also puts the call into N3FJP's Call field.
+                    // a double-click (handled above) also puts the call into N3FJP.
                     self.hover_freq = Some(flag.spot.freq_hz);
-                    if response.clicked() && !self.mouse_target_locked() {
-                        let cmd = self.tune_cmd(flag.spot.freq_hz);
-                        self.send_cat(&cmd);
-                    }
-                    if response.double_clicked() {
-                        self.n3fjp.send_call(&flag.spot.call);
+                    if response.clicked() && spot_double.is_none() {
+                        self.spot_click =
+                            Some((flag.spot.call.clone(), flag.spot.freq_hz, Instant::now()));
+                        if !self.mouse_target_locked() {
+                            let cmd = self.tune_cmd(flag.spot.freq_hz);
+                            self.send_cat(&cmd);
+                        }
                     }
                 } else {
                     self.hover_freq = None;
