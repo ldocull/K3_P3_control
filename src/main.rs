@@ -1904,6 +1904,9 @@ impl ElecraftP3App {
     }
 }
 
+/// The CW row's text and buttons, relative to egui's small size.
+const CW_BAR_SCALE: f32 = 1.25;
+
 /// Wait this long for N3FJP's Call field before sending a {CALL} message with the last
 /// call known.
 const CW_CALL_WAIT: Duration = Duration::from_millis(600);
@@ -2070,7 +2073,14 @@ impl ElecraftP3App {
     fn cw_bar(&mut self, ui: &mut egui::Ui) {
         let wpm = self.rig_state.lock().unwrap().keyer_wpm;
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            // This row is drawn larger than egui's small text and buttons
+            let style = ui.style_mut();
+            for font in style.text_styles.values_mut() {
+                font.size *= CW_BAR_SCALE;
+            }
+            style.spacing.button_padding *= CW_BAR_SCALE;
+            style.spacing.interact_size *= CW_BAR_SCALE;
+            style.spacing.item_spacing.x = 4.0 * CW_BAR_SCALE;
             for n in 1..=10 {
                 let label = self
                     .config
@@ -2134,8 +2144,7 @@ impl ElecraftP3App {
                     "Serial number for this QSO. Follows N3FJP's in its contest programs; \
                      otherwise goes up by one for each QSO logged in N3FJP. Drag or type to set.",
                 );
-            if ui
-                .small_button("+")
+            if ui.button(egui::RichText::new("+").small())
                 .on_hover_text("Next serial number")
                 .clicked()
             {
@@ -2148,7 +2157,7 @@ impl ElecraftP3App {
                 self.config.save();
             }
             ui.separator();
-            if ui.small_button("−").on_hover_text("Keyer 1 WPM slower").clicked() {
+            if ui.button(egui::RichText::new("−").small()).on_hover_text("Keyer 1 WPM slower").clicked() {
                 if let Some(w) = wpm {
                     self.send_cat(&format!("KS{:03};KS;", w.saturating_sub(1).max(8)));
                 }
@@ -2160,14 +2169,13 @@ impl ElecraftP3App {
                 })
                 .small(),
             );
-            if ui.small_button("+").on_hover_text("Keyer 1 WPM faster").clicked() {
+            if ui.button(egui::RichText::new("+").small()).on_hover_text("Keyer 1 WPM faster").clicked() {
                 if let Some(w) = wpm {
                     self.send_cat(&format!("KS{:03};KS;", (w + 1).min(50)));
                 }
             }
             ui.separator();
-            if ui
-                .small_button("CW messages…")
+            if ui.button(egui::RichText::new("CW messages…").small())
                 .on_hover_text("Edit the F-key messages")
                 .clicked()
             {
