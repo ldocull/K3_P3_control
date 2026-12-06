@@ -11,6 +11,10 @@ Either way, it also has:
 - the main K3 front-panel buttons
 - analog S / power / SWR meters
 - CW/data text decode
+- CW messages on F1-F10 and a CW keyboard, sent by the K3's own keyer, with contest serial
+  numbers
+- DX spot flags on the panadapter from N3FJP, a DX cluster and POTA; click to tune
+- a lightning warning from NOAA's GOES lightning data
 - a pop-out window for the WR9R antenna switch and KAT500 tuner
 - an optional network link so WSJT-X, N3FJP and other programs can share the radio
 
@@ -189,7 +193,10 @@ as N3FJP's rig interface.
 
 - N3FJP follows VFO A's frequency and mode.
 - Clicking a spot in N3FJP tunes the K3.
-- Set N3FJP's own rig interface to **None**.
+- Set N3FJP's own rig interface to **None**, and turn off N3FJP's own CW keying: this app
+  sends the CW (see **CW messages and keyboard** below).
+- N3FJP relays its DX spots, F-keys pressed in N3FJP send this app's CW messages, and the
+  contest serial number follows N3FJP's.
 
 **DX spot flags**: spots appear as flags across the panadapter. They can come from three
 feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
@@ -202,10 +209,17 @@ right (next to **Deck**). The drop-down's title shows which feeds are on, e.g.
 | DX cluster | blue | A DXSpider, AR-Cluster or CC Cluster node over telnet, logged in with your call |
 | POTA | green | Activator spots from api.pota.app, polled every 60 s. No login |
 
-- Click a flag to tune to the spot.
+![Spot flags from N3FJP, a DX cluster and POTA across 50 kHz of 20 m](docs/spot-flags.jpg)
+
+- Click a flag to tune to the spot: frequency and mode. A spot that names no mode gets
+  the usual one for its frequency (FT8 / FT4 on their calling frequencies, CW in the CW
+  segment, otherwise SSB). Digital spots (FT8, RTTY, ...) go to USB, for an external modem,
+  or to the K3's DATA mode: choose in the spot settings window. With DATA, VFO A also gets
+  the DATA sub-mode (DATA A for FT8 and friends, FSK D for RTTY, PSK D for PSK31). A marker
+  only moves.
 - Double-click a flag to also put the call in N3FJP's Call field and tab out of it, so
-  N3FJP looks it up (country, bearing, previous QSOs). Any rotor turn is up to N3FJP's
-  own settings.
+  N3FJP looks it up (country, bearing, previous QSOs), and to put the spot's mode (e.g.
+  FT8) in N3FJP's Mode field. Any rotor turn is up to N3FJP's own settings.
 - Hover over a flag for the details: frequency, time, mode, continent, the feed, the
   spotter and the comment (park reference and name for POTA).
 - Spots younger than 2 minutes are solid; older ones are dark with coloured text. Spots
@@ -228,6 +242,8 @@ the settings window:
   **NA** if North America is not DX to you). **Apply the continent filter to** chooses
   which feeds it affects: by default N3FJP and the cluster but not POTA.
 - **Hide skimmer / RBN spots**: hides spots whose spotter ends in `-#`.
+- **Digital spots tune to**: USB (external modem, the default) or DATA (the K3's own data
+  modes).
 - **Keep spots for**: the age limit.
 
 Filters apply at once, including to spots already received.
@@ -236,6 +252,48 @@ The continent of a call comes from a built-in prefix table, which is right for n
 all calls. For full accuracy (every DXCC entity and the odd exceptions), download
 `cty.dat` from [country-files.com](https://www.country-files.com) and put it beside the
 program; the settings window shows which one is in use.
+
+**CW messages and keyboard**: in CW (and DATA) mode a row of buttons sits above the CW
+decode bar: **F1** to **F10**, **Type… F12**, **Stop Esc**, the keyer speed with **−** /
+**+**, and **CW messages…** to edit them. The text goes to the K3 with its `KY` command, so
+the K3's own keyer sends it at its keyer speed, and touching the paddle stops it.
+
+- **F1** to **F10**, or the buttons, send the stored messages. They work while this
+  window has focus and, with **F-keys pressed in N3FJP send these messages too** ticked,
+  while N3FJP has focus (over the N3FJP link). Turn off N3FJP's own CW keying.
+- Messages can use `{MYCALL}` (your call, set in **CW messages…**) and `{CALL}` (read
+  from N3FJP's Call field as the key is pressed, or the last spot double-clicked).
+- `{NR}` sends the contest serial number, shown as **NR** in the CW row. It follows
+  N3FJP's own serial in its contest programs (and setting it here sets N3FJP's), and
+  otherwise goes up by one for each QSO logged in N3FJP; **+** steps it by hand. Drag or
+  type to set it; **CW messages…** has **Reset to 1**, the digits to send (`7`, `007` or
+  `0007`) and cut numbers (`T` for 0, `N` for 9).
+- Prosigns: `=` BT, `+` AR, `(` KN, `*` SK, `%` AS, `!` VE.
+- **F12** opens the CW keyboard: type, and each word goes out as you finish it with a
+  space; **Enter** sends the rest. Sent text shows grey, text still to go green.
+- **Esc** or **Stop** stops sending and drops anything not yet sent.
+- In DATA mode the K3 sends the text as RTTY or PSK31.
+
+**Lightning warning**: the **Lightning** drop-down in the top bar turns on a warning for
+lightning near the station, and opens its settings window:
+
+- **Grid square**: your 6-character (or 4-character) Maidenhead locator, e.g. `EM69wx`.
+  Distances are measured from the centre of the square.
+- **Radius**: warn of any flash this close (default 15 miles).
+- **Warn again after**: while lightning keeps coming, the warning repeats this often
+  (default 10 minutes).
+- **Sound**: the PC sounds `QRN` in Morse at 12 WPM with the warning.
+
+The warning shows the distance and direction of the nearest flash and how many flashes
+fell inside the radius. Click **OK**, or it closes itself after 10 seconds. **Test the
+warning** shows a sample one, sound included.
+
+The flashes come from NOAA's GOES Geostationary Lightning Mapper (GOES-19 for most of the
+Americas, GOES-18 for the far west), public-domain data that NOAA posts every 20 seconds
+on AWS. No account or key is needed; the app downloads about 45 MB an hour while the
+warning is on. Flashes arrive 30 to 60 seconds after they happen, positions are good to
+about 5 miles, and GLM misses some lightning. Treat it as a convenience, not a safety
+device.
 
 ## Building
 
@@ -256,8 +314,19 @@ The version in the title bar comes from the git release tags (see `build.rs`):
   `v1.9.1-3-gabc1234`.
 - Without git, it falls back to the version in `Cargo.toml`.
 
-To make a release, push a tag (`git tag v1.9.1` then `git push origin v1.9.1`). The build
-workflow builds it and attaches the `.exe` to a GitHub Release.
+Versions are `vMAJOR.MINOR.PATCH`, always with the `v` and no other suffix: a new
+feature raises MINOR (`v1.11.0` to `v1.12.0`), a fix alone raises PATCH (`v1.12.0` to
+`v1.12.1`). A suffix such as `-8` would make git and GitHub sort the release *before*
+`v1.11.0`, and the build workflow only runs for tags that start with `v`.
+
+To make a release:
+
+1. Set `version` in `Cargo.toml` to the new number (without the `v`), run `cargo build`
+   so `Cargo.lock` follows, and commit that with the release's changes.
+2. Once it is merged, tag the merge on master and push the tag:
+   `git checkout master`, `git pull`, `git tag v1.12.0`, `git push origin v1.12.0`.
+3. The build workflow builds the `.exe` and creates the GitHub Release with it attached,
+   with notes listing the pull requests since the last tag.
 
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
@@ -267,10 +336,11 @@ The app creates these files in the folder it runs from:
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings |
+| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `dx_spots.json` | The newest 100 DX spots, restored at the next start |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500 |
 
-Both are personal to your station, so they are left out of the repo by `.gitignore`.
+They are personal to your station, so they are left out of the repo by `.gitignore`.
 
 Default addresses: antenna switch `192.168.1.201`, KAT500 `192.168.1.67`.
 
@@ -291,6 +361,12 @@ src/
   station.rs    Antenna switch and KAT500 pop-out window
   rigctl.rs     Hamlib-compatible network server
   n3fjp.rs      N3FJP logger link
+  spots.rs      DX spot list, filters and the flags on the panadapter
+  feeds.rs      DX cluster (telnet) and POTA spot feeds
+  spotparse.rs  Spot text parsing, band-plan mode guess
+  dxcc.rs       Callsign -> continent (cty.dat or built-in table)
+  cw.rs         CW messages and keyboard sending (KY)
+  lightning.rs  Lightning warning (NOAA GOES GLM), QRN in Morse
   config.rs     Saved settings (p3_config.json)
 ```
 
@@ -312,6 +388,7 @@ src/
 | LCD annunciators | `AN` antenna, `GT` AGC, `PA` preamp, `RA` attenuator, `NB` noise blanker, `VX` VOX, `IC` (full QSK flag) |
 | Filter | `BW` width (10 Hz units), `IS` shift / centre (`IS 9999;` re-centres), `CW` pitch |
 | Text decode | `TB`, `TT0` |
+| CW sending | `KY` text (`KY;` buffer state), `KS` keyer speed, `DT` DATA sub-mode for digital spots |
 | P3 | `#SPN`, `#SCL`, `#REF`, `#MKA` / `#MKB`, `#MFA` / `#MFB`, `#QSY` |
 
 After a band change, the app waits 500 ms so the K3 can settle before it sends the next

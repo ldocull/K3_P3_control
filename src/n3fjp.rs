@@ -48,7 +48,29 @@ struct Shared {
     spots: SpotList,
     // Commands from the UI waiting to go to N3FJP (complete `<CMD>..</CMD>` lines).
     outbox: Arc<Mutex<VecDeque<String>>>,
+    log_mode: LogMode,
+    n3: N3Input,
 }
+
+/// What N3FJP tells the app about its own window: F-keys pressed in it (when asked for),
+/// and the Call field when read.
+#[derive(Clone, Default)]
+struct N3Input {
+    // Report F-key presses in N3FJP (SETKEYBOARDSTATE 1)
+    fkeys: Arc<AtomicBool>,
+    keys: Arc<Mutex<VecDeque<String>>>,
+    // N3FJP's Call field, and when it was read
+    call_field: Arc<Mutex<Option<(String, Instant)>>>,
+    // QSOs logged in N3FJP (ENTEREVENT) not yet taken by the app
+    logged: Arc<Mutex<u32>>,
+    // N3FJP's next serial number to send (contest programs), and when it said so
+    next_serial: Arc<Mutex<Option<(u32, Instant)>>>,
+}
+
+/// A mode name for N3FJP's log that is more specific than the K3 can say (e.g. "FT8" while
+/// the K3 is in DATA), set by a double-clicked spot: (name, K3 mode id, when set). The rig
+/// poll reports this name while the K3 stays in that mode.
+type LogMode = Arc<Mutex<Option<(String, u8, Instant)>>>;
 
 pub struct N3fjpLink {
     shared: Option<Shared>,
@@ -60,6 +82,8 @@ pub struct N3fjpLink {
     // DX spots relayed by N3FJP; kept across reconnects (old ones age out).
     spots: SpotList,
     outbox: Arc<Mutex<VecDeque<String>>>,
+    log_mode: LogMode,
+    n3: N3Input,
 }
 
 impl N3fjpLink {
@@ -73,6 +97,8 @@ impl N3fjpLink {
             connected: Arc::new(AtomicBool::new(false)),
             spots,
             outbox: Arc::new(Mutex::new(VecDeque::new())),
+            log_mode: Arc::new(Mutex::new(None)),
+            n3: N3Input::default(),
         }
     }
 
@@ -90,9 +116,11 @@ impl N3fjpLink {
     }
 
     /// Put `call` in N3FJP's Call field and tab out of it (CALLTAB), so N3FJP runs its
-    /// lookups (country, bearing, previous QSOs) as if it had been typed. Ignored while
-    /// not connected.
-    pub fn send_call(&self, call: &str) {
+    /// lookups (country, bearing, previous QSOs) as if it had been typed, then put `mode`
+    /// (the spot's mode) in the Mode field. `k3_mode` is the mode the K3 was put in for it
+    /// (e.g. USB or DATA for an FT8 spot); while the K3 stays there, the rig poll reports
+    /// `mode` rather than the K3's own name. Ignored while not connected.
+    pub fn send_call(&self, call: &str, mode: &str, k3_mode: Option<u8>) {
         let call: String = call
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '/')
@@ -101,14 +129,77 @@ impl N3fjpLink {
         if call.is_empty() || !self.is_connected() {
             return;
         }
+        let mode: String = mode
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_uppercase();
         let mut q = self.outbox.lock().unwrap();
         q.push_back(format!(
-            "<CMD><UPDATE><CONTROL>TXTENTRYCALL</CONTROL><VALUE>{}</VALUE></CMD>
-",
+            "<CMD><UPDATE><CONTROL>TXTENTRYCALL</CONTROL><VALUE>{}</VALUE></CMD>\r\n",
             call
         ));
-        q.push_back("<CMD><ACTION><VALUE>CALLTAB</VALUE></CMD>
-".to_string());
+        q.push_back("<CMD><ACTION><VALUE>CALLTAB</VALUE></CMD>\r\n".to_string());
+        // The mode last, so nothing the call lookup fills in can overwrite it.
+        if let Some(k3) = k3_mode.filter(|_| !mode.is_empty()) {
+            q.push_back(format!(
+                "<CMD><UPDATE><CONTROL>TXTENTRYMODE</CONTROL><VALUE>{}</VALUE></CMD>\r\n",
+                mode
+            ));
+            // Keep the rig poll from replacing e.g. "FT8" with the K3's plain "DIG".
+            *self.log_mode.lock().unwrap() = Some((mode, k3, Instant::now()));
+        }
+    }
+
+    /// Have N3FJP report F-key presses made in its window (see `take_keys`).
+    pub fn set_fkeys(&self, on: bool) {
+        self.n3.fkeys.store(on, Ordering::SeqCst);
+        if self.is_connected() {
+            self.outbox
+                .lock()
+                .unwrap()
+                .push_back(keyboard_state_cmd(on));
+        }
+    }
+
+    /// F-keys pressed in N3FJP since the last call ("F1" .. "F12").
+    pub fn take_keys(&self) -> Vec<String> {
+        self.n3.keys.lock().unwrap().drain(..).collect()
+    }
+
+    /// Ask N3FJP for its Call field; the answer shows up in `call_field`.
+    pub fn request_call_field(&self) {
+        if self.is_connected() {
+            self.outbox.lock().unwrap().push_back(
+                "<CMD><READ><CONTROL>TXTENTRYCALL</CONTROL></CMD>\r\n".to_string(),
+            );
+        }
+    }
+
+    /// QSOs logged in N3FJP since the last call.
+    pub fn take_logged(&self) -> u32 {
+        std::mem::take(&mut *self.n3.logged.lock().unwrap())
+    }
+
+    /// N3FJP's next serial number, as it last reported it on this connection (contest
+    /// programs only; None for programs without one, e.g. AC Log).
+    pub fn next_serial(&self) -> Option<(u32, Instant)> {
+        *self.n3.next_serial.lock().unwrap()
+    }
+
+    /// Set N3FJP's next serial number (does nothing in programs without one).
+    pub fn set_serial(&self, nr: u32) {
+        if self.is_connected() {
+            self.outbox.lock().unwrap().push_back(format!(
+                "<CMD><SETSERIALNUMBER><VALUE>{}</VALUE></CMD>\r\n",
+                nr
+            ));
+        }
+    }
+
+    /// N3FJP's Call field as last read, and when.
+    pub fn call_field(&self) -> Option<(String, Instant)> {
+        self.n3.call_field.lock().unwrap().clone()
     }
 
     pub fn log_lines(&self) -> Vec<String> {
@@ -140,6 +231,8 @@ impl N3fjpLink {
             log: Arc::clone(&self.log),
             spots: self.spots.clone(),
             outbox: Arc::clone(&self.outbox),
+            log_mode: Arc::clone(&self.log_mode),
+            n3: self.n3.clone(),
         };
         *self.status.lock().unwrap() = format!("Connecting to {}", target);
         push_log(&self.log, format!("link started ({})", target));
@@ -237,6 +330,18 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
     push_log(&sh.log, "-> RELAYDXSPOTS TRUE".to_string());
     // Anything queued while disconnected is stale.
     sh.outbox.lock().unwrap().clear();
+    // The contest serial number, if this N3FJP program keeps one. Forget the last
+    // program's answer: this one may not keep a serial at all.
+    *sh.n3.next_serial.lock().unwrap() = None;
+    if let Err(e) = stream.write_all(b"<CMD><NEXTSERIALNUMBER></CMD>\r\n") {
+        return e.to_string();
+    }
+    if sh.n3.fkeys.load(Ordering::SeqCst) {
+        if let Err(e) = stream.write_all(keyboard_state_cmd(true).as_bytes()) {
+            return e.to_string();
+        }
+        push_log(&sh.log, "-> SETKEYBOARDSTATE 1 (F-keys)".to_string());
+    }
 
     while running(sh) {
         // ---- UI -> N3FJP ----
@@ -282,7 +387,7 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
                 let line = format!(
                     "<CMD><SENDRIGPOLL><FREQ>{}</FREQ><MODE>{}</MODE></CMD>\r\n",
                     mhz(hz),
-                    n3fjp_mode(mode)
+                    log_mode_name(&sh.log_mode, mode)
                 );
                 if let Err(e) = stream.write_all(line.as_bytes()) {
                     return e.to_string();
@@ -368,6 +473,36 @@ fn handle_message(msg: &str, sh: &Shared) {
                 sh.spots.add(spot);
             }
         }
+        "KEYDOWN" => {
+            // F-key pressed in N3FJP's window (SETKEYBOARDSTATE 1); plain keys only
+            let key = tag(msg, "KEYCODE").unwrap_or("").to_ascii_uppercase();
+            let mods = tag(msg, "MODIFIERKEYS").unwrap_or("None");
+            if key.starts_with('F') && mods.eq_ignore_ascii_case("none") {
+                push_log(&sh.log, format!("<- KEYDOWN {}", key));
+                sh.n3.keys.lock().unwrap().push_back(key);
+            }
+        }
+        "ENTEREVENT" => {
+            // A QSO was logged
+            push_log(
+                &sh.log,
+                format!("<- ENTEREVENT {}", tag(msg, "CALL").unwrap_or("")),
+            );
+            *sh.n3.logged.lock().unwrap() += 1;
+        }
+        "NEXTSERIALNUMBERRESPONSE" => {
+            // Sent on request and after every enter / edit / delete (contest programs)
+            if let Some(nr) = tag(msg, "VALUE").and_then(|v| v.trim().parse::<u32>().ok()) {
+                push_log(&sh.log, format!("<- next serial {}", nr));
+                *sh.n3.next_serial.lock().unwrap() = Some((nr, Instant::now()));
+            }
+        }
+        "READRESPONSE" => {
+            if tag(msg, "CONTROL").is_some_and(|c| c.eq_ignore_ascii_case("TXTENTRYCALL")) {
+                let call = tag(msg, "VALUE").unwrap_or("").trim().to_uppercase();
+                *sh.n3.call_field.lock().unwrap() = Some((call, Instant::now()));
+            }
+        }
         "CALLTABEVENT" => {
             let call = tag(msg, "CALL").unwrap_or("?");
             match tag(msg, "BEARING") {
@@ -412,16 +547,54 @@ fn n3fjp_mode(id: u8) -> &'static str {
     }
 }
 
-/// N3FJP mode name -> K3 mode id. "SSB" / "PH" pick the usual sideband for the frequency.
-fn k3_mode(name: &str, freq_hz: i64) -> Option<u8> {
-    match name.to_ascii_uppercase().as_str() {
+fn keyboard_state_cmd(on: bool) -> String {
+    format!(
+        "<CMD><SETKEYBOARDSTATE><VALUE>{}</VALUE></CMD>\r\n",
+        if on { 1 } else { 0 }
+    )
+}
+
+/// The mode name to report for K3 mode `mode`: a double-clicked spot's own name while the
+/// K3 is still in that mode, else the plain name. The spot's name is dropped once the K3
+/// is in another mode (allowing a few seconds for the K3 to change to it in the first place).
+fn log_mode_name(log_mode: &LogMode, mode: u8) -> String {
+    let mut lm = log_mode.lock().unwrap();
+    if let Some((name, k3, set)) = lm.as_ref() {
+        if *k3 == mode {
+            return name.clone();
+        }
+        if set.elapsed() > Duration::from_secs(5) {
+            *lm = None;
+        }
+    }
+    n3fjp_mode(mode).to_string()
+}
+
+/// Mode name (N3FJP, a spot) -> K3 mode id. "SSB" / "PH" / "SSTV" pick the usual sideband
+/// for the frequency (LSB below 10 MHz, but USB on 60 m).
+pub fn k3_mode(name: &str, freq_hz: i64) -> Option<u8> {
+    let lsb = freq_hz < 10_000_000 && !(5_250_000..=5_450_000).contains(&freq_hz);
+    match name.trim().to_ascii_uppercase().as_str() {
         "LSB" => Some(1),
         "USB" => Some(2),
-        "SSB" | "PH" => Some(if freq_hz < 10_000_000 { 1 } else { 2 }),
+        "SSB" | "PH" | "PHONE" | "SSTV" => Some(if lsb { 1 } else { 2 }),
         "CW" => Some(3),
         "FM" => Some(4),
         "AM" => Some(5),
-        "DIG" | "DATA" | "RTTY" | "FT8" | "FT4" | "PSK" | "PSK31" | "JT65" => Some(6),
+        "DIG" | "DATA" | "DIGI" | "RTTY" | "FT8" | "FT4" | "PSK" | "PSK31" | "JT65" | "JT9"
+        | "JS8" | "OLIVIA" | "MFSK" | "Q65" | "WSPR" | "MSK144" | "FST4" => Some(6),
+        _ => None,
+    }
+}
+
+/// K3 DATA sub-mode (`DTn;`) for a digital mode name: 0 DATA A (sound-card modes such as
+/// FT8), 2 FSK D (RTTY), 3 PSK D (PSK31). None: leave the sub-mode alone.
+pub fn k3_data_submode(name: &str) -> Option<u8> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "FT8" | "FT4" | "JT65" | "JT9" | "JS8" | "Q65" | "WSPR" | "MSK144" | "FST4" | "OLIVIA"
+        | "MFSK" => Some(0),
+        "RTTY" => Some(2),
+        "PSK" | "PSK31" => Some(3),
         _ => None,
     }
 }

@@ -105,6 +105,12 @@ pub struct RigState {
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
     pub center_hz: Option<u32>, // IS; passband centre (audio Hz)
     pub cw_pitch_hz: Option<u32>, // CW; (10 Hz units on the wire)
+    // CW keyer speed in WPM (KS;)
+    pub keyer_wpm: Option<u32>,
+    // KY; reply: the K3's CW text buffer is full. ky_replies counts the replies, so the
+    // keyer can tell a fresh answer from an old one.
+    pub ky_full: bool,
+    pub ky_replies: u64,
 }
 
 /// Everything the K3 LCD's annunciators need, in one burst (sent when an LCD appears).
@@ -146,6 +152,9 @@ impl Default for RigState {
             full_qsk: None,
             center_hz: None,
             cw_pitch_hz: None,
+            keyer_wpm: None,
+            ky_full: false,
+            ky_replies: 0,
         }
     }
 }
@@ -272,6 +281,8 @@ pub fn serial_worker(
     let re_is = Regex::new(r"IS (\d{4});").unwrap();
     // CW pitch, 10 Hz units (anchored: "CW" can turn up inside other text)
     let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
+    let re_ks = Regex::new(r"^KS(\d{3});").unwrap();
+    let re_ky = Regex::new(r"^KY([0-2]);").unwrap();
 
     let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
         let mut p = serialport::new(name, rate)
@@ -288,7 +299,7 @@ pub fn serial_worker(
         if lcd {
             init_cmd.extend_from_slice(LCD_STATUS_QUERY.as_bytes());
         }
-        init_cmd.extend_from_slice(b"FB;FT;FR;LK;LK$;");
+        init_cmd.extend_from_slice(b"FB;FT;FR;LK;LK$;KS;");
         if cw_on {
             init_cmd.extend_from_slice(b"TB;");
         }
@@ -581,6 +592,15 @@ pub fn serial_worker(
                                 changed |= st.full_qsk != Some(v);
                                 st.full_qsk = Some(v);
                             }
+                        } else if let Some(c) = re_ky.captures(&msg) {
+                            // KY0; = room in the CW text buffer, KY1; = full
+                            st.ky_full = &c[1] == "1";
+                            st.ky_replies = st.ky_replies.wrapping_add(1);
+                        } else if let Some(c) = re_ks.captures(&msg) {
+                            if let Ok(v) = c[1].parse::<u32>() {
+                                changed |= st.keyer_wpm != Some(v);
+                                st.keyer_wpm = Some(v);
+                            }
                         } else if let Some(c) = re_cwp.captures(&msg) {
                             if let Ok(v) = c[1].parse::<u32>() {
                                 changed |= st.cw_pitch_hz != Some(v * 10);
@@ -713,12 +733,12 @@ pub fn serial_worker(
                             }
                             c
                         }
-                        4 => b"BN;BN$;FT;LK;LK$;".to_vec(),
+                        4 => b"BN;BN$;FT;LK;LK$;KS;".to_vec(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
                 } else {
                     idle_step = (idle_step + 1) % 2;
-                    let mut c = b"FA;FB;BN;MD;LK;LK$;".to_vec();
+                    let mut c = b"FA;FB;BN;MD;LK;LK$;KS;".to_vec();
                     if !meters_active {
                         c.extend_from_slice(b"TQ;");
                     }

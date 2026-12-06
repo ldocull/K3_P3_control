@@ -8,9 +8,11 @@
 
 mod comms;
 mod config;
+mod cw;
 mod dxcc;
 mod feeds;
 mod lcd;
+mod lightning;
 mod meters;
 mod n3fjp;
 mod rigctl;
@@ -31,7 +33,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use video::{detect_cameras, video_worker, VideoFrame, VideoStatus};
 use widgets::TuneTarget;
@@ -101,6 +103,15 @@ enum DialogAction {
 }
 
 /// Queue one CAT command; if the previous one changed band, wait for the K3 to settle first.
+/// A spot's mode: what the feed said, else the usual mode for its frequency.
+fn spot_mode(spot: &spots::Spot) -> String {
+    if spot.mode.trim().is_empty() {
+        spotparse::mode_from_band_plan(spot.freq_hz).to_string()
+    } else {
+        spot.mode.trim().to_string()
+    }
+}
+
 fn queue_cat(cmds: &mut Vec<SerialCmd>, settle: &mut bool, text: String, changes_band: bool) {
     if *settle {
         cmds.push(SerialCmd::Pause(500));
@@ -227,6 +238,26 @@ struct ElecraftP3App {
     pota: feeds::Feed,
     // "DX spot feeds & filters" window
     spot_settings_open: bool,
+    // Lightning alert (NOAA GOES GLM)
+    lightning: lightning::LightningMonitor,
+    lightning_settings_open: bool,
+    // The warning on screen, and when it opened (it closes itself after 10 s)
+    lightning_popup: Option<(lightning::Alert, Instant)>,
+    // When the last real warning opened, for the repeat interval
+    lightning_last_popup: Option<Instant>,
+    // CW messages and keyboard sending through the K3's keyer (KY)
+    cw: cw::CwKeyer,
+    cw_settings_open: bool,
+    cw_type_open: bool,
+    cw_type_text: String,
+    // A message waiting for N3FJP's Call field: (text, when the field was asked for)
+    cw_waiting_call: Option<(String, Instant)>,
+    // The last call known: N3FJP's Call field or a double-clicked spot
+    cw_last_call: String,
+    // A short note for the CW bar (e.g. why an F-key did nothing), and when it was set
+    cw_note: Option<(String, Instant)>,
+    // When N3FJP's serial number was last taken over (to spot a newer report)
+    cw_serial_seen: Option<Instant>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
     // P3 fitted: video capture and P3 polling run only while this is set
@@ -244,7 +275,7 @@ struct ElecraftP3App {
     hover_freq: Option<i64>,
     // Last spot flag clicked (call, frequency, when). Its first click tunes and the P3
     // re-centres, so the flag may have moved away by the second click of a double-click.
-    spot_click: Option<(String, i64, Instant)>,
+    spot_click: Option<(spots::Spot, Instant)>,
     // Minimum window height this frame's view wants, and the one last sent to the OS
     min_win_h: f32,
     min_win_h_sent: f32,
@@ -368,6 +399,18 @@ impl ElecraftP3App {
             pota: feeds::Feed::new("POTA", spot_list.clone()),
             spots: spot_list,
             spot_settings_open: false,
+            lightning: lightning::LightningMonitor::new(),
+            lightning_settings_open: false,
+            lightning_popup: None,
+            lightning_last_popup: None,
+            cw: cw::CwKeyer::new(),
+            cw_settings_open: false,
+            cw_type_open: false,
+            cw_type_text: String::new(),
+            cw_waiting_call: None,
+            cw_last_call: String::new(),
+            cw_note: None,
+            cw_serial_seen: None,
             cw_decode_active,
             meter_poll_active,
             p3_active,
@@ -394,6 +437,9 @@ impl ElecraftP3App {
         if app.config.pota_enabled {
             app.start_pota();
         }
+        if app.config.lightning_enabled {
+            app.start_lightning();
+        }
         app
     }
 
@@ -415,6 +461,7 @@ impl ElecraftP3App {
 
     /// (Re)connect the N3FJP API link with the current settings.
     fn start_n3fjp(&mut self) {
+        self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
         let host = self.config.n3fjp_host.clone();
         self.n3fjp.start(
             &host,
@@ -809,6 +856,35 @@ impl ElecraftP3App {
                         "Hide skimmer / RBN spots (spotter ends in -#)",
                     )
                     .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Digital spots (FT8, RTTY, ...) tune to");
+                    egui::ComboBox::from_id_salt("digital_mode_combo")
+                        .width(190.0)
+                        .selected_text(if self.config.spot_digital_usb {
+                            "USB (external modem)"
+                        } else {
+                            "DATA (K3 data modes)"
+                        })
+                        .show_ui(ui, |ui| {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.config.spot_digital_usb,
+                                    true,
+                                    "USB (external modem)",
+                                )
+                                .changed();
+                            changed |= ui
+                                .selectable_value(
+                                    &mut self.config.spot_digital_usb,
+                                    false,
+                                    "DATA (K3 data modes)",
+                                )
+                                .on_hover_text(
+                                    "On VFO A also sets the DATA sub-mode: DATA A for FT8 and                                      other sound-card modes, FSK D for RTTY, PSK D for PSK31",
+                                )
+                                .changed();
+                        });
+                });
                 ui.horizontal(|ui| {
                     ui.label("Keep spots for");
                     if ui
@@ -1752,6 +1828,62 @@ impl ElecraftP3App {
         });
     }
 
+    /// A spot's mode name, the K3 mode to use for it and (DATA only) the DATA sub-mode.
+    /// Digital modes go to USB instead of DATA when the user runs an external modem.
+    fn spot_k3_mode(&self, spot: &spots::Spot) -> (String, Option<u8>, Option<u8>) {
+        let mode = spot_mode(spot);
+        let k3 = n3fjp::k3_mode(&mode, spot.freq_hz);
+        if k3 == Some(6) {
+            if self.config.spot_digital_usb {
+                return (mode, Some(2), None);
+            }
+            let sub = n3fjp::k3_data_submode(&mode);
+            return (mode, k3, sub);
+        }
+        (mode, k3, None)
+    }
+
+    /// Tune the mouse target to a spot. A VFO also takes the spot's mode (DATA sub-mode too,
+    /// on VFO A); a marker only moves. Nothing happens if the target VFO is locked.
+    fn tune_to_spot(&self, spot: &spots::Spot) {
+        if self.mouse_target_locked() {
+            return;
+        }
+        let hz = spot.freq_hz;
+        let (_, k3_mode, data_sub) = self.spot_k3_mode(spot);
+        if self.active_marker != ActiveMarker::None || k3_mode.is_none() {
+            let cmd = self.tune_cmd(hz);
+            self.send_cat(&cmd);
+            return;
+        }
+        // Frequency first, then mode. After a band change the K3 recalls the band's last
+        // mode, so give it a moment before setting the spot's.
+        let target = self.tune_target;
+        let old_hz = {
+            let st = self.rig_state.lock().unwrap();
+            match target {
+                TuneTarget::A => st.frequency,
+                TuneTarget::B => st.frequency_b,
+            }
+        };
+        let band_change = rigctl::band_of_hz(old_hz) != rigctl::band_of_hz(hz);
+        let mut cmds: Vec<SerialCmd> = Vec::new();
+        let mut settle = false;
+        queue_cat(&mut cmds, &mut settle, self.tune_cmd(hz), band_change);
+        let m = k3_mode.unwrap_or(2);
+        let mode_cmd = match target {
+            TuneTarget::A => match data_sub {
+                Some(dt) => format!("MD{};DT{};MD;DT;", m, dt),
+                None => format!("MD{};MD;", m),
+            },
+            TuneTarget::B => format!("MD${};MD$;", m),
+        };
+        queue_cat(&mut cmds, &mut settle, mode_cmd, false);
+        for c in cmds {
+            let _ = self.serial_tx.send(c);
+        }
+    }
+
     /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
     /// The P3 is centred on VFO A, so offsets are relative to VFO A either way; only the
     /// thing being set differs.
@@ -1768,6 +1900,904 @@ impl ElecraftP3App {
                 TuneTarget::A => format!("FA000{:08};FA;", freq),
                 TuneTarget::B => format!("FB000{:08};FB;", freq),
             },
+        }
+    }
+}
+
+/// Wait this long for N3FJP's Call field before sending a {CALL} message with the last
+/// call known.
+const CW_CALL_WAIT: Duration = Duration::from_millis(600);
+
+impl ElecraftP3App {
+    /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
+    /// K3 sends the text as RTTY or PSK31 there).
+    fn cw_mode_ok(&self) -> bool {
+        matches!(
+            self.rig_state.lock().unwrap().mode_a,
+            Some(3) | Some(7) | Some(6) | Some(9)
+        )
+    }
+
+    fn cw_set_note(&mut self, note: &str) {
+        self.cw_note = Some((note.to_string(), Instant::now()));
+    }
+
+    /// F1-F10 (`n` = 1..=10): send that message, filling in {MYCALL} and {CALL}. {CALL}
+    /// comes from N3FJP's Call field when the link is up, else the last call known.
+    fn fire_cw_macro(&mut self, n: usize) {
+        let Some(m) = self.config.cw_macros.get(n.wrapping_sub(1)).cloned() else {
+            return;
+        };
+        if m.text.trim().is_empty() {
+            self.cw_set_note(&format!("F{} has no message (CW messages…)", n));
+            return;
+        }
+        if !self.cw_mode_ok() {
+            self.cw_set_note("Messages are sent in CW or DATA mode");
+            return;
+        }
+        if cw::needs_call(&m.text) && self.n3fjp.is_connected() {
+            self.n3fjp.request_call_field();
+            self.cw_waiting_call = Some((m.text, Instant::now()));
+            return;
+        }
+        let call = self.cw_last_call.clone();
+        self.cw_send_text(&m.text, &call);
+    }
+
+    fn cw_send_text(&mut self, template: &str, call: &str) {
+        if cw::needs_call(template) && call.trim().is_empty() {
+            self.cw_set_note("No call to send for {CALL}: put one in N3FJP's Call field");
+        }
+        let nr = cw::format_serial(
+            self.config.cw_serial,
+            self.config.cw_serial_digits,
+            self.config.cw_serial_cut,
+        );
+        let text = cw::expand(template, &self.config.cw_my_call, call, &nr);
+        self.cw.enqueue(&text);
+    }
+
+    fn cw_stop(&mut self) {
+        let cmd = self.cw.stop();
+        self.cw_waiting_call = None;
+        self.send_cat(&cmd);
+    }
+
+    /// Every frame: F-keys (this window and N3FJP's), Esc, the {CALL} wait, and feeding
+    /// queued text to the K3.
+    fn cw_frame(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        const FKEYS: [Key; 10] = [
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+        ];
+        let (pressed, f12, esc) = ctx.input(|i| {
+            let plain = !i.modifiers.any();
+            let pressed: Vec<usize> = FKEYS
+                .iter()
+                .enumerate()
+                .filter(|(_, k)| plain && i.key_pressed(**k))
+                .map(|(n, _)| n + 1)
+                .collect();
+            (
+                pressed,
+                plain && i.key_pressed(Key::F12),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        for n in pressed {
+            self.fire_cw_macro(n);
+        }
+        if f12 {
+            self.cw_type_open = !self.cw_type_open;
+        }
+        if esc && (self.cw.active_within(Duration::from_secs(30)) || self.cw_waiting_call.is_some())
+        {
+            self.cw_stop();
+        }
+
+        // F-keys pressed in N3FJP
+        for key in self.n3fjp.take_keys() {
+            match key.trim_start_matches('F').parse::<usize>() {
+                Ok(12) => self.cw_type_open = !self.cw_type_open,
+                Ok(n) if (1..=10).contains(&n) => self.fire_cw_macro(n),
+                _ => {}
+            }
+        }
+
+        // Serial number: N3FJP's own when it reports one (contest programs), else one up
+        // for each QSO logged in N3FJP. Never both: N3FJP announces its new serial and the
+        // logged QSO separately, in either order, so counting the QSO as well would add one
+        // too many.
+        let logged = self.n3fjp.take_logged();
+        let mut serial_changed = false;
+        if logged > 0 && self.n3fjp.next_serial().is_none() {
+            self.config.cw_serial = self.config.cw_serial.saturating_add(logged);
+            serial_changed = true;
+        }
+        if let Some((nr, at)) = self.n3fjp.next_serial() {
+            if self.cw_serial_seen.is_none_or(|seen| at > seen) {
+                self.cw_serial_seen = Some(at);
+                if self.config.cw_serial != nr {
+                    self.config.cw_serial = nr;
+                    serial_changed = true;
+                }
+            }
+        }
+        if serial_changed {
+            self.config.save();
+        }
+
+        // A {CALL} message waiting for N3FJP's Call field
+        if let Some((template, asked)) = self.cw_waiting_call.clone() {
+            let fresh = self.n3fjp.call_field().filter(|(_, t)| *t >= asked);
+            if let Some((call, _)) = fresh {
+                if !call.is_empty() {
+                    self.cw_last_call = call.clone();
+                }
+                self.cw_waiting_call = None;
+                self.cw_send_text(&template, &call);
+            } else if asked.elapsed() >= CW_CALL_WAIT {
+                self.cw_waiting_call = None;
+                let call = self.cw_last_call.clone();
+                self.cw_send_text(&template, &call);
+            }
+        }
+
+        // Feed the K3
+        let (replies, full) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.ky_replies, st.ky_full)
+        };
+        if let Some(cmd) = self.cw.pump(replies, full) {
+            self.send_cat(&cmd);
+        }
+        if self.cw.active_within(Duration::from_secs(2)) || self.cw_waiting_call.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// The CW row above the decode bar: F1-F10, keyboard, stop, keyer speed, settings.
+    fn cw_bar(&mut self, ui: &mut egui::Ui) {
+        let wpm = self.rig_state.lock().unwrap().keyer_wpm;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for n in 1..=10 {
+                let label = self
+                    .config
+                    .cw_macros
+                    .get(n - 1)
+                    .map(|m| m.label.clone())
+                    .unwrap_or_default();
+                let text = self
+                    .config
+                    .cw_macros
+                    .get(n - 1)
+                    .map(|m| m.text.clone())
+                    .unwrap_or_default();
+                let caption = if label.trim().is_empty() {
+                    format!("F{}", n)
+                } else {
+                    format!("F{} {}", n, label.trim())
+                };
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(caption).small()))
+                    .on_hover_text(if text.trim().is_empty() {
+                        "No message set".to_string()
+                    } else {
+                        text
+                    })
+                    .clicked()
+                {
+                    self.fire_cw_macro(n);
+                }
+            }
+            ui.separator();
+            if ui
+                .selectable_label(self.cw_type_open, egui::RichText::new("Type… F12").small())
+                .on_hover_text("Type CW to send (F12 opens and closes)")
+                .clicked()
+            {
+                self.cw_type_open = !self.cw_type_open;
+            }
+            let busy = self.cw.active_within(Duration::from_secs(30));
+            if ui
+                .add_enabled(
+                    busy || self.cw_waiting_call.is_some(),
+                    egui::Button::new(egui::RichText::new("Stop Esc").small()),
+                )
+                .on_hover_text("Stop sending (touching the paddle stops it too)")
+                .clicked()
+            {
+                self.cw_stop();
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("NR").small())
+                .on_hover_text("Contest serial number, sent for {NR}");
+            let before = self.config.cw_serial;
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut self.config.cw_serial)
+                        .range(1..=99_999)
+                        .speed(0.2),
+                )
+                .on_hover_text(
+                    "Serial number for this QSO. Follows N3FJP's in its contest programs; \
+                     otherwise goes up by one for each QSO logged in N3FJP. Drag or type to set.",
+                );
+            if ui
+                .small_button("+")
+                .on_hover_text("Next serial number")
+                .clicked()
+            {
+                self.config.cw_serial = self.config.cw_serial.saturating_add(1);
+            }
+            // Tell N3FJP once the number is settled (the + button, or the end of a drag / edit)
+            let settled = self.config.cw_serial != before && !r.dragged() && !r.has_focus();
+            if settled || r.drag_stopped() || r.lost_focus() {
+                self.n3fjp.set_serial(self.config.cw_serial);
+                self.config.save();
+            }
+            ui.separator();
+            if ui.small_button("−").on_hover_text("Keyer 1 WPM slower").clicked() {
+                if let Some(w) = wpm {
+                    self.send_cat(&format!("KS{:03};KS;", w.saturating_sub(1).max(8)));
+                }
+            }
+            ui.label(
+                egui::RichText::new(match wpm {
+                    Some(w) => format!("{} WPM", w),
+                    None => "-- WPM".to_string(),
+                })
+                .small(),
+            );
+            if ui.small_button("+").on_hover_text("Keyer 1 WPM faster").clicked() {
+                if let Some(w) = wpm {
+                    self.send_cat(&format!("KS{:03};KS;", (w + 1).min(50)));
+                }
+            }
+            ui.separator();
+            if ui
+                .small_button("CW messages…")
+                .on_hover_text("Edit the F-key messages")
+                .clicked()
+            {
+                self.cw_settings_open = true;
+            }
+            let note = self
+                .cw_note
+                .as_ref()
+                .filter(|(_, t)| t.elapsed() < Duration::from_secs(5))
+                .map(|(n, _)| n.clone());
+            if let Some(n) = note {
+                ui.label(
+                    egui::RichText::new(n)
+                        .small()
+                        .color(egui::Color32::from_rgb(230, 160, 40)),
+                );
+            } else if !self.cw.pending().is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("sending… {} to go", self.cw.pending().len()))
+                        .small()
+                        .weak(),
+                );
+            }
+        });
+    }
+
+    /// "CW messages" window: the station call and the F1-F10 messages.
+    fn show_cw_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.cw_settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        egui::Window::new("CW messages")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("My call:");
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.config.cw_my_call)
+                                .desired_width(90.0)
+                                .hint_text("WR9R"),
+                        )
+                        .changed();
+                    ui.label(
+                        egui::RichText::new("(sent for {MYCALL})")
+                            .small()
+                            .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+                while self.config.cw_macros.len() < 10 {
+                    self.config.cw_macros.push(cw::CwMacro {
+                        label: String::new(),
+                        text: String::new(),
+                    });
+                }
+                egui::Grid::new("cw_macro_grid")
+                    .num_columns(3)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Key").small().strong());
+                        ui.label(egui::RichText::new("Label").small().strong());
+                        ui.label(egui::RichText::new("Message").small().strong());
+                        ui.end_row();
+                        for (i, m) in self.config.cw_macros.iter_mut().take(10).enumerate() {
+                            ui.label(format!("F{}", i + 1));
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut m.label)
+                                        .desired_width(70.0)
+                                        .char_limit(8),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut m.text)
+                                        .desired_width(400.0)
+                                        .font(egui::TextStyle::Monospace),
+                                )
+                                .changed();
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.config.cw_n3fjp_fkeys,
+                        "F-keys pressed in N3FJP send these messages too",
+                    )
+                    .on_hover_text(
+                        "Needs the N3FJP link (Setup). Turn off N3FJP's own CW keying so it \
+                         does not try to send as well.",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                    self.n3fjp.set_fkeys(self.config.cw_n3fjp_fkeys);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Serial number {NR}:");
+                    let r = ui.add(
+                        egui::DragValue::new(&mut self.config.cw_serial)
+                            .range(1..=99_999)
+                            .speed(0.2),
+                    );
+                    if r.changed() {
+                        changed = true;
+                    }
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.n3fjp.set_serial(self.config.cw_serial);
+                    }
+                    if ui.small_button("Reset to 1").clicked() {
+                        self.config.cw_serial = 1;
+                        self.n3fjp.set_serial(1);
+                        changed = true;
+                    }
+                    changed |= ui
+                        .checkbox(&mut self.config.cw_serial_cut, "Cut numbers (T = 0, N = 9)")
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Send it as");
+                    egui::ComboBox::from_id_salt("serial_digits")
+                        .width(110.0)
+                        .selected_text(match self.config.cw_serial_digits {
+                            0 => "as is (7)".to_string(),
+                            d => format!("{} digits ({})", d, cw::format_serial(7, d, false)),
+                        })
+                        .show_ui(ui, |ui| {
+                            for (d, l) in [(0u8, "as is (7)"), (3, "3 digits (007)"), (4, "4 digits (0007)")] {
+                                changed |= ui
+                                    .selectable_value(&mut self.config.cw_serial_digits, d, l)
+                                    .changed();
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "now sends {}",
+                            cw::format_serial(
+                                self.config.cw_serial,
+                                self.config.cw_serial_digits,
+                                self.config.cw_serial_cut
+                            )
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+                ui.add_space(4.0);
+                if ui.small_button("Restore the default messages").clicked() {
+                    self.config.cw_macros = cw::default_macros();
+                    changed = true;
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "{MYCALL} = your call, {CALL} = the call in N3FJP's Call field (or the \
+                         last spot double-clicked), {NR} = the serial number. Prosigns: = BT, + AR, ( KN, * SK, % AS, \
+                         ! VE. The K3 sends at its keyer speed; touching the paddle or Esc \
+                         stops it. Messages go out in CW mode, and in DATA mode as RTTY / \
+                         PSK31 text.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        if !open {
+            self.cw_settings_open = false;
+        }
+        if changed {
+            self.config.save();
+        }
+    }
+
+    /// Keyboard sending (F12): each word goes to the K3 when it is finished with a space,
+    /// the rest on Enter.
+    fn show_cw_type_window(&mut self, ctx: &egui::Context) {
+        if !self.cw_type_open {
+            return;
+        }
+        let mut open = true;
+        let mut send_all = false;
+        let mut opened_now = false;
+        let id = egui::Id::new("cw_type_edit");
+        egui::Window::new("CW keyboard")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                let sent = self.cw.sent().to_string();
+                let pending = self.cw.pending().to_string();
+                egui::Frame::none()
+                    .fill(if self.config.dark_mode {
+                        egui::Color32::from_rgb(16, 18, 22)
+                    } else {
+                        egui::Color32::from_rgb(230, 234, 240)
+                    })
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.set_min_height(60.0);
+                        ui.set_width(ui.available_width());
+                        let mut job = egui::text::LayoutJob::default();
+                        let font = egui::FontId::monospace(13.0);
+                        job.append(
+                            &sent,
+                            0.0,
+                            egui::TextFormat::simple(font.clone(), egui::Color32::GRAY),
+                        );
+                        job.append(
+                            &pending,
+                            0.0,
+                            egui::TextFormat::simple(
+                                font,
+                                egui::Color32::from_rgb(110, 235, 150),
+                            ),
+                        );
+                        job.wrap.max_width = ui.available_width();
+                        ui.label(job);
+                    });
+                ui.add_space(6.0);
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.cw_type_text)
+                        .id(id)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("Type here: words go out as you finish them"),
+                );
+                if !r.has_focus() && !r.lost_focus() && ctx.memory(|m| m.focused().is_none()) {
+                    opened_now = true;
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    send_all = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Send").clicked() {
+                        send_all = true;
+                    }
+                    if ui.button("Stop (Esc)").clicked() {
+                        self.cw_stop();
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.cw_type_text.clear();
+                    }
+                    if !self.cw_mode_ok() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 160, 40),
+                            "Not in CW or DATA mode",
+                        );
+                    }
+                });
+            });
+        if opened_now {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        // Finished words (up to the last space) go now; Enter / Send sends the rest
+        let cut = if send_all {
+            Some(self.cw_type_text.len())
+        } else {
+            self.cw_type_text.rfind(' ').map(|i| i + 1)
+        };
+        if let Some(cut) = cut {
+            let words: String = self.cw_type_text.drain(..cut).collect();
+            if !words.trim().is_empty() {
+                if self.cw_mode_ok() {
+                    self.cw.enqueue(&words);
+                } else {
+                    self.cw_set_note("Not in CW or DATA mode: nothing sent");
+                }
+            }
+            if send_all {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        if !open {
+            self.cw_type_open = false;
+        }
+    }
+}
+
+/// How long the lightning warning stays up unless OK is clicked.
+const LIGHTNING_POPUP_SECS: u64 = 10;
+/// The warning sounds "QRN" at this speed and pitch.
+const QRN_WPM: u32 = 12;
+const QRN_TONE_HZ: u32 = 700;
+
+impl ElecraftP3App {
+    /// (Re)start the lightning watch with the current grid square and radius. Without a
+    /// valid grid square it stays off and says why.
+    fn start_lightning(&mut self) {
+        match lightning::grid_to_latlon(&self.config.lightning_grid) {
+            Some((lat, lon)) => self.lightning.start(
+                lat,
+                lon,
+                f64::from(self.config.lightning_radius_mi.max(1.0)),
+                Arc::clone(&self.running),
+            ),
+            None => self.lightning.stop(),
+        }
+    }
+
+    fn set_lightning(&mut self, on: bool) {
+        self.config.lightning_enabled = on;
+        self.config.save();
+        if on {
+            self.start_lightning();
+        } else {
+            self.lightning.stop();
+        }
+    }
+
+    /// The "Lightning" drop-down in the top bar.
+    fn lightning_menu(&mut self, ui: &mut egui::Ui) {
+        let on = self.config.lightning_enabled;
+        let recent = self
+            .lightning_last_popup
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60));
+        let title = if !on {
+            egui::RichText::new("Lightning: off ⏷")
+        } else if recent {
+            egui::RichText::new("⚡ Lightning ⏷").color(egui::Color32::from_rgb(255, 80, 60))
+        } else {
+            egui::RichText::new("Lightning: on ⏷")
+        };
+        ui.menu_button(title, |ui| {
+            ui.set_min_width(240.0);
+            let mut enabled = on;
+            if ui
+                .checkbox(&mut enabled, "Warn of lightning nearby")
+                .changed()
+            {
+                self.set_lightning(enabled);
+            }
+            ui.label(egui::RichText::new(self.lightning_status_text()).small().weak());
+            ui.separator();
+            if ui.button("Lightning settings…").clicked() {
+                self.lightning_settings_open = true;
+                ui.close_menu();
+            }
+            if ui.button("Test the warning").clicked() {
+                self.open_lightning_test();
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn lightning_status_text(&self) -> String {
+        if !self.config.lightning_enabled {
+            "Off".to_string()
+        } else if lightning::grid_to_latlon(&self.config.lightning_grid).is_none() {
+            "Set your grid square in Lightning settings".to_string()
+        } else {
+            self.lightning.status()
+        }
+    }
+
+    /// Show a sample warning (sound included) without waiting for a storm.
+    fn open_lightning_test(&mut self) {
+        let alert = lightning::Alert {
+            distance_mi: 8.2,
+            bearing_deg: 225.0,
+            flashes: 3,
+            unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        if self.config.lightning_sound {
+            lightning::play_morse("QRN", QRN_WPM, QRN_TONE_HZ);
+        }
+        self.lightning_popup = Some((alert, Instant::now()));
+    }
+
+    /// Turn a new alert from the watcher into a warning, at most once per repeat interval.
+    fn poll_lightning(&mut self, ctx: &egui::Context) {
+        let Some(alert) = self.lightning.take_alert() else {
+            return;
+        };
+        if let Some((shown, _)) = &mut self.lightning_popup {
+            // Already on screen: just show the latest
+            *shown = alert;
+            return;
+        }
+        let repeat = Duration::from_secs(u64::from(self.config.lightning_repeat_min.max(1)) * 60);
+        if self.lightning_last_popup.is_some_and(|t| t.elapsed() < repeat) {
+            return;
+        }
+        self.lightning_last_popup = Some(Instant::now());
+        self.lightning_popup = Some((alert, Instant::now()));
+        if self.config.lightning_sound {
+            lightning::play_morse("QRN", QRN_WPM, QRN_TONE_HZ);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+            egui::UserAttentionType::Critical,
+        ));
+    }
+
+    /// The warning: closes on OK or by itself after LIGHTNING_POPUP_SECS.
+    fn show_lightning_popup(&mut self, ctx: &egui::Context) {
+        let Some((alert, opened)) = self.lightning_popup.clone() else {
+            return;
+        };
+        let left = LIGHTNING_POPUP_SECS.saturating_sub(opened.elapsed().as_secs());
+        if left == 0 {
+            self.lightning_popup = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let red = egui::Color32::from_rgb(255, 70, 50);
+        let mut close = false;
+        egui::Window::new("Lightning warning")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .stroke(egui::Stroke::new(3.0_f32, red)),
+            )
+            .show(ctx, |ui| {
+                ui.set_min_width(320.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚡ LIGHTNING within {:.0} miles",
+                            self.config.lightning_radius_mi
+                        ))
+                        .size(22.0)
+                        .strong()
+                        .color(red),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Nearest flash {:.1} mi {} of {} at {}Z",
+                            alert.distance_mi,
+                            lightning::compass(alert.bearing_deg),
+                            self.config.lightning_grid.trim(),
+                            lightning::hhmm_utc(alert.unix)
+                        ))
+                        .size(15.0),
+                    );
+                    ui.label(format!(
+                        "{} flash{} inside the radius",
+                        alert.flashes,
+                        if alert.flashes == 1 { "" } else { "es" }
+                    ));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Consider disconnecting antennas.")
+                            .small()
+                            .weak(),
+                    );
+                    ui.add_space(8.0);
+                    if ui
+                        .add(egui::Button::new(
+                            egui::RichText::new("   OK   ").size(16.0),
+                        ))
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("Closes in {} s", left))
+                            .small()
+                            .weak(),
+                    );
+                });
+            });
+        if close {
+            self.lightning_popup = None;
+        }
+    }
+
+    /// Lightning settings: grid square, radius, repeat interval, sound, and the watcher's
+    /// status and log.
+    fn show_lightning_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.lightning_settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut restart = false;
+        egui::Window::new("Lightning alert")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                let mut on = self.config.lightning_enabled;
+                if ui
+                    .checkbox(&mut on, "Warn when lightning is detected nearby")
+                    .changed()
+                {
+                    self.set_lightning(on);
+                }
+                ui.add_space(4.0);
+                egui::Grid::new("lightning_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Grid square:");
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.config.lightning_grid)
+                                    .desired_width(80.0)
+                                    .char_limit(6)
+                                    .hint_text("EM69wx"),
+                            );
+                            if r.changed() {
+                                changed = true;
+                            }
+                            if r.lost_focus() {
+                                restart = true;
+                            }
+                            match lightning::grid_to_latlon(&self.config.lightning_grid) {
+                                Some((lat, lon)) if lightning::in_coverage(lat, lon) => {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:.3}, {:.3}", lat, lon))
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                                Some(_) => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(230, 160, 40),
+                                        "Outside GLM coverage (the Americas)",
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        egui::RichText::new("4 or 6 characters, e.g. EM69wx")
+                                            .small()
+                                            .weak(),
+                                    );
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Radius:");
+                        ui.horizontal(|ui| {
+                            let r = ui.add(
+                                egui::DragValue::new(&mut self.config.lightning_radius_mi)
+                                    .range(1.0..=100.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(0)
+                                    .suffix(" mi"),
+                            );
+                            if r.changed() {
+                                changed = true;
+                            }
+                            if r.drag_stopped() || r.lost_focus() {
+                                restart = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Warn again after:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.lightning_repeat_min)
+                                    .range(1..=120)
+                                    .suffix(" min"),
+                            )
+                            .on_hover_text(
+                                "While lightning keeps coming, the warning repeats this often",
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Sound:");
+                        changed |= ui
+                            .checkbox(
+                                &mut self.config.lightning_sound,
+                                format!("QRN in Morse, {} WPM", QRN_WPM),
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Test the warning").clicked() {
+                        self.open_lightning_test();
+                    }
+                    ui.label(egui::RichText::new(self.lightning_status_text()).small());
+                });
+
+                ui.add_space(6.0);
+                egui::CollapsingHeader::new("Activity log")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(120.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in self.lightning.log_lines() {
+                                    ui.label(egui::RichText::new(line).small().monospace());
+                                }
+                            });
+                    });
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Data: NOAA GOES-19 / GOES-18 Geostationary Lightning Mapper (public \
+                         domain), from NOAA's open data on AWS, about 45 MB an hour while on. \
+                         Flashes arrive 30-60 s after they happen, positions are good to \
+                         about 5 miles, and some lightning is missed. A convenience, not a \
+                         safety device.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            });
+        if !open {
+            self.lightning_settings_open = false;
+            restart = true;
+        }
+        if changed {
+            self.config.save();
+        }
+        if restart && self.config.lightning_enabled {
+            self.start_lightning();
         }
     }
 }
@@ -2205,6 +3235,7 @@ The K3 cannot report its speaker setting, so a change made at                   
                     if self.config.p3_present {
                         self.spots_menu(ui);
                     }
+                    self.lightning_menu(ui);
 
                     if ui
                         .selectable_label(self.station.is_open(), " Antennas ")
@@ -2242,6 +3273,12 @@ The K3 cannot report its speaker setting, so a change made at                   
                     }
                     DeckView::None => {}
                 }
+            }
+
+            // CW messages (F1-F10), keyboard sending and keyer speed, in CW / DATA modes
+            if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
+                self.cw_bar(ui);
+                ui.add_space(2.0);
             }
 
             // CW / Data Text Decode Ticker Bar (TB; Command) — strictly bounded inside window width
@@ -2582,16 +3619,15 @@ The K3 cannot report its speaker setting, so a change made at                   
                 let spot_double = if response.double_clicked() {
                     self.spot_click
                         .take()
-                        .filter(|(_, _, t)| t.elapsed() < Duration::from_millis(600))
+                        .filter(|(_, t)| t.elapsed() < Duration::from_millis(600))
                 } else {
                     None
                 };
-                if let Some((call, spot_hz, _)) = &spot_double {
-                    if !self.mouse_target_locked() {
-                        let cmd = self.tune_cmd(*spot_hz);
-                        self.send_cat(&cmd);
-                    }
-                    self.n3fjp.send_call(call);
+                if let Some((spot, _)) = &spot_double {
+                    self.tune_to_spot(spot);
+                    let (mode, k3_mode, _) = self.spot_k3_mode(spot);
+                    self.n3fjp.send_call(&spot.call, &mode, k3_mode);
+                    self.cw_last_call = spot.call.clone();
                 }
 
                 if response.hovered() {
@@ -2686,16 +3722,13 @@ The K3 cannot report its speaker setting, so a change made at                   
                         self.send_cat(&cmd);
                     }
                 } else if let Some(flag) = &hovered_spot {
-                    // Over a spot flag: a click tunes exactly to the spotted frequency;
-                    // a double-click (handled above) also puts the call into N3FJP.
+                    // Over a spot flag: a click tunes exactly to the spotted frequency and
+                    // mode; a double-click (handled above) also puts the call and mode into
+                    // N3FJP.
                     self.hover_freq = Some(flag.spot.freq_hz);
                     if response.clicked() && spot_double.is_none() {
-                        self.spot_click =
-                            Some((flag.spot.call.clone(), flag.spot.freq_hz, Instant::now()));
-                        if !self.mouse_target_locked() {
-                            let cmd = self.tune_cmd(flag.spot.freq_hz);
-                            self.send_cat(&cmd);
-                        }
+                        self.spot_click = Some((flag.spot.clone(), Instant::now()));
+                        self.tune_to_spot(&flag.spot);
                     }
                 } else {
                     self.hover_freq = None;
@@ -2765,6 +3798,12 @@ The K3 cannot report its speaker setting, so a change made at                   
         // 9b. Setup window (serial / video settings, Hamlib server)
         self.show_setup_window(ctx);
         self.show_spot_settings_window(ctx);
+        self.show_lightning_settings_window(ctx);
+        self.poll_lightning(ctx);
+        self.show_lightning_popup(ctx);
+        self.cw_frame(ctx);
+        self.show_cw_settings_window(ctx);
+        self.show_cw_type_window(ctx);
 
         // 9c. Frequency entry pop-up (drawn last so it sits on top of the panels)
         if self.freq_dialog.is_some() {
@@ -2780,6 +3819,7 @@ The K3 cannot report its speaker setting, so a change made at                   
         self.shutdown_n3fjp();
         self.cluster.stop();
         self.pota.stop();
+        self.lightning.stop();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
     }
