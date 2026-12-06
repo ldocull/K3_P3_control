@@ -8,10 +8,13 @@
 
 mod comms;
 mod config;
+mod dxcc;
+mod feeds;
 mod lcd;
 mod meters;
 mod n3fjp;
 mod rigctl;
+mod spotparse;
 mod spots;
 mod station;
 mod video;
@@ -218,6 +221,12 @@ struct ElecraftP3App {
     rigctl: rigctl::RigctlServer,
     // Optional client link to N3FJP's TCP API
     n3fjp: n3fjp::N3fjpLink,
+    // DX spots from every feed (N3FJP, DX cluster, POTA), drawn as flags on the panadapter
+    spots: spots::SpotList,
+    cluster: feeds::Feed,
+    pota: feeds::Feed,
+    // "DX spot feeds & filters" window
+    spot_settings_open: bool,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
     // P3 fitted: video capture and P3 polling run only while this is set
@@ -314,6 +323,12 @@ impl ElecraftP3App {
                 egui::WindowLevel::Normal
             }));
 
+        // One spot list for all feeds. The feeds have no backlog of their own (except
+        // the cluster's sh/dx), so bring back the spots saved last time that are still
+        // within the age limit.
+        let spot_list = spots::SpotList::default();
+        spot_list.restore(config.spot_max_age());
+
         let mut app = Self {
             config,
             rig_state,
@@ -348,7 +363,11 @@ impl ElecraftP3App {
             station: station::StationPanel::new(Arc::clone(&running)),
             setup_open: false,
             rigctl: rigctl::RigctlServer::new(),
-            n3fjp: n3fjp::N3fjpLink::new(),
+            n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
+            cluster: feeds::Feed::new("DX cluster", spot_list.clone()),
+            pota: feeds::Feed::new("POTA", spot_list.clone()),
+            spots: spot_list,
+            spot_settings_open: false,
             cw_decode_active,
             meter_poll_active,
             p3_active,
@@ -368,6 +387,12 @@ impl ElecraftP3App {
         }
         if app.config.n3fjp_enabled {
             app.start_n3fjp();
+        }
+        if app.config.cluster_enabled {
+            app.start_cluster();
+        }
+        if app.config.pota_enabled {
+            app.start_pota();
         }
         app
     }
@@ -390,10 +415,6 @@ impl ElecraftP3App {
 
     /// (Re)connect the N3FJP API link with the current settings.
     fn start_n3fjp(&mut self) {
-        // N3FJP has no spot backlog: bring back the spots saved last time that are
-        // still within the age limit.
-        let max_age = Duration::from_secs(u64::from(self.config.spots_max_age_min.max(1)) * 60);
-        self.n3fjp.spots().restore(max_age);
         let host = self.config.n3fjp_host.clone();
         self.n3fjp.start(
             &host,
@@ -406,6 +427,423 @@ impl ElecraftP3App {
 
     fn shutdown_n3fjp(&mut self) {
         self.n3fjp.stop();
+    }
+
+    /// (Re)connect to the DX cluster node with the current settings.
+    fn start_cluster(&mut self) {
+        let cfg = feeds::ClusterSettings {
+            host: self.config.cluster_host.trim().to_string(),
+            port: self.config.cluster_port,
+            call: self.config.cluster_call.trim().to_uppercase(),
+            password: self.config.cluster_password.clone(),
+            login_cmds: self.config.cluster_login_cmds.clone(),
+        };
+        self.cluster.start_cluster(cfg, Arc::clone(&self.running));
+    }
+
+    /// (Re)start polling POTA with the current settings.
+    fn start_pota(&mut self) {
+        self.pota.start_pota(
+            self.config.pota_poll_secs,
+            self.config.spot_max_age(),
+            Arc::clone(&self.running),
+        );
+    }
+
+    /// Turn a spot feed on or off (from the Spots menu or the settings window).
+    /// N3FJP only shows / hides its spots: the link itself is set up in Setup.
+    fn set_feed(&mut self, source: spots::SpotSource, on: bool) {
+        match source {
+            spots::SpotSource::N3fjp => self.config.spots_show = on,
+            spots::SpotSource::Cluster => {
+                self.config.cluster_enabled = on;
+                if on {
+                    self.start_cluster();
+                } else {
+                    self.cluster.stop();
+                    self.spots.clear_source(source);
+                }
+            }
+            spots::SpotSource::Pota => {
+                self.config.pota_enabled = on;
+                if on {
+                    self.start_pota();
+                } else {
+                    self.pota.stop();
+                    self.spots.clear_source(source);
+                }
+            }
+        }
+        self.config.save();
+    }
+
+    fn feed_on(&self, source: spots::SpotSource) -> bool {
+        match source {
+            spots::SpotSource::N3fjp => self.config.spots_show,
+            spots::SpotSource::Cluster => self.config.cluster_enabled,
+            spots::SpotSource::Pota => self.config.pota_enabled,
+        }
+    }
+
+    /// Status dot colour and text for a feed.
+    fn feed_status(&self, source: spots::SpotSource) -> (egui::Color32, String) {
+        let green = egui::Color32::from_rgb(60, 190, 110);
+        let amber = egui::Color32::from_rgb(230, 170, 40);
+        let (running, connected, status) = match source {
+            spots::SpotSource::N3fjp => (
+                self.n3fjp.is_running(),
+                self.n3fjp.is_connected(),
+                if self.n3fjp.is_running() {
+                    self.n3fjp.status()
+                } else {
+                    "N3FJP link is off (turn it on in Setup)".to_string()
+                },
+            ),
+            spots::SpotSource::Cluster => (
+                self.cluster.is_running(),
+                self.cluster.is_connected(),
+                self.cluster.status(),
+            ),
+            spots::SpotSource::Pota => (
+                self.pota.is_running(),
+                self.pota.is_connected(),
+                self.pota.status(),
+            ),
+        };
+        let color = if connected {
+            green
+        } else if running {
+            amber
+        } else {
+            egui::Color32::GRAY
+        };
+        (color, status)
+    }
+
+    /// The "Spots" drop-down in the top bar: a checkbox per feed, and the settings window.
+    fn spots_menu(&mut self, ui: &mut egui::Ui) {
+        let on: Vec<&str> = spots::SpotSource::ALL
+            .into_iter()
+            .filter(|&s| self.feed_on(s))
+            .map(|s| s.short())
+            .collect();
+        let title = if on.is_empty() {
+            "Spots: off ⏷".to_string()
+        } else {
+            format!("Spots: {} ⏷", on.join("+"))
+        };
+        ui.menu_button(title, |ui| {
+            ui.set_min_width(230.0);
+            ui.label(egui::RichText::new("Show spots from").strong());
+            let counts = self.spots.counts();
+            for (i, src) in spots::SpotSource::ALL.into_iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let (dot, status) = self.feed_status(src);
+                    ui.colored_label(dot, "●").on_hover_text(&status);
+                    let mut on = self.feed_on(src);
+                    let label = egui::RichText::new(src.label()).color(src.color());
+                    if ui.checkbox(&mut on, label).on_hover_text(&status).changed() {
+                        self.set_feed(src, on);
+                    }
+                    if counts[i] > 0 {
+                        ui.label(egui::RichText::new(format!("{}", counts[i])).small().weak());
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Filters, logins & settings…").clicked() {
+                self.spot_settings_open = true;
+                ui.close_menu();
+            }
+            if ui.button("Clear all spots").clicked() {
+                self.spots.clear();
+                ui.close_menu();
+            }
+        });
+    }
+
+    /// "DX spot feeds & filters" window: logins / hosts for each feed, and the band and
+    /// continent filters.
+    fn show_spot_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.spot_settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut restart_cluster = false;
+        let mut restart_pota = false;
+        egui::Window::new("DX spot feeds & filters")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                // ---- Feeds ----
+                ui.label(egui::RichText::new("Feeds").strong());
+
+                // N3FJP
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let src = spots::SpotSource::N3fjp;
+                    let mut on = self.feed_on(src);
+                    if ui
+                        .checkbox(&mut on, egui::RichText::new("N3FJP").color(src.color()))
+                        .changed()
+                    {
+                        self.set_feed(src, on);
+                    }
+                    let (dot, status) = self.feed_status(src);
+                    ui.colored_label(dot, "●");
+                    ui.label(egui::RichText::new(status).small());
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Spots relayed by N3FJP over the N3FJP link (host / port in Setup).                          N3FJP's own DX Spotting filters apply first.",
+                    )
+                    .small()
+                    .weak(),
+                );
+
+                // DX cluster
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let src = spots::SpotSource::Cluster;
+                    let mut on = self.feed_on(src);
+                    if ui
+                        .checkbox(
+                            &mut on,
+                            egui::RichText::new("DX cluster (DXSpider / AR-Cluster / CC)")
+                                .color(src.color()),
+                        )
+                        .changed()
+                    {
+                        self.set_feed(src, on);
+                    }
+                    let (dot, _) = self.feed_status(src);
+                    ui.colored_label(dot, "●");
+                });
+                egui::Grid::new("cluster_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Node:");
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.cluster_host)
+                                        .hint_text("host name or IP")
+                                        .desired_width(180.0),
+                                )
+                                .changed();
+                            ui.label("Port:");
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.config.cluster_port)
+                                        .range(1..=65535),
+                                )
+                                .changed();
+                        });
+                        ui.end_row();
+                        ui.label("Login call:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.cluster_call)
+                                    .hint_text("your callsign")
+                                    .desired_width(110.0),
+                            )
+                            .changed();
+                        ui.end_row();
+                        ui.label("Password:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.cluster_password)
+                                    .password(true)
+                                    .hint_text("only if the node asks")
+                                    .desired_width(110.0),
+                            )
+                            .on_hover_text("Saved in p3_config.json as plain text")
+                            .changed();
+                        ui.end_row();
+                        ui.label("After login:");
+                        changed |= ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.config.cluster_login_cmds)
+                                    .desired_rows(2)
+                                    .desired_width(180.0),
+                            )
+                            .on_hover_text(
+                                "Commands sent once logged in, one per line. \
+                                 \"sh/dx 30\" fetches the last 30 spots so the panadapter \
+                                 does not start empty.",
+                            )
+                            .changed();
+                        ui.end_row();
+                    });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if self.cluster.is_running() {
+                            "Apply (reconnects)"
+                        } else {
+                            "Connect"
+                        })
+                        .clicked()
+                    {
+                        self.config.cluster_enabled = true;
+                        restart_cluster = true;
+                        changed = true;
+                    }
+                    let (dot, status) = self.feed_status(spots::SpotSource::Cluster);
+                    ui.colored_label(dot, "●");
+                    ui.label(egui::RichText::new(status).small());
+                });
+                egui::CollapsingHeader::new("Cluster activity log")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.cluster.clear_log();
+                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt("cluster_log_scroll")
+                            .max_height(120.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in self.cluster.log_lines() {
+                                    ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                }
+                            });
+                    });
+
+                // POTA
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let src = spots::SpotSource::Pota;
+                    let mut on = self.feed_on(src);
+                    if ui
+                        .checkbox(
+                            &mut on,
+                            egui::RichText::new("POTA activators").color(src.color()),
+                        )
+                        .changed()
+                    {
+                        self.set_feed(src, on);
+                    }
+                    ui.label("every");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.pota_poll_secs)
+                                .range(30..=600)
+                                .suffix(" s"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                        restart_pota = self.pota.is_running();
+                    }
+                    let (dot, status) = self.feed_status(spots::SpotSource::Pota);
+                    ui.colored_label(dot, "●");
+                    ui.label(egui::RichText::new(status).small());
+                });
+                ui.label(
+                    egui::RichText::new("From api.pota.app, no login needed.")
+                        .small()
+                        .weak(),
+                );
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // ---- Filters ----
+                ui.label(egui::RichText::new("Filters (what the panadapter shows)").strong());
+                ui.add_space(2.0);
+                ui.label("Bands (untick to hide):");
+                ui.horizontal_wrapped(|ui| {
+                    for &(name, id) in comms::band_list() {
+                        let mut shown = !self.config.spot_hidden_bands.contains(&id);
+                        if ui.checkbox(&mut shown, name.trim_end_matches(" M")).changed() {
+                            self.config.spot_hidden_bands.retain(|&b| b != id);
+                            if !shown {
+                                self.config.spot_hidden_bands.push(id);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.label("Continents of the spotted station (untick to hide):");
+                ui.horizontal_wrapped(|ui| {
+                    for c in dxcc::Continent::ALL {
+                        let code = c.code().to_string();
+                        let mut shown = !self.config.spot_hidden_continents.contains(&code);
+                        if ui
+                            .checkbox(&mut shown, c.code())
+                            .on_hover_text(c.name())
+                            .changed()
+                        {
+                            self.config.spot_hidden_continents.retain(|x| *x != code);
+                            if !shown {
+                                self.config.spot_hidden_continents.push(code);
+                            }
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Apply the continent filter to:");
+                    for (i, src) in spots::SpotSource::ALL.into_iter().enumerate() {
+                        changed |= ui
+                            .checkbox(&mut self.config.spot_continent_filter_feeds[i], src.short())
+                            .changed();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!("Continents from {}.", dxcc::source_description()))
+                        .small()
+                        .weak(),
+                );
+
+                ui.add_space(4.0);
+                changed |= ui
+                    .checkbox(
+                        &mut self.config.spot_hide_skimmers,
+                        "Hide skimmer / RBN spots (spotter ends in -#)",
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Keep spots for");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.spots_max_age_min)
+                                .range(1..=120)
+                                .suffix(" min"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                        restart_pota = self.pota.is_running();
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("({} held)", self.spots.len()))
+                            .small()
+                            .weak(),
+                    );
+                    if ui.small_button("Clear spots").clicked() {
+                        self.spots.clear();
+                    }
+                });
+            });
+        if !open {
+            self.spot_settings_open = false;
+        }
+        if changed {
+            self.config.save();
+        }
+        if restart_cluster {
+            self.start_cluster();
+        }
+        if restart_pota {
+            self.start_pota();
+        }
     }
 
     /// Setup window: radio serial port, video source and the optional Hamlib server.
@@ -668,39 +1106,17 @@ impl ElecraftP3App {
                     ui.label(self.n3fjp.status());
                 });
 
-                // DX spot flags (spots relayed by N3FJP over this link)
+                // DX spots: N3FJP is one of several feeds, set up in their own window
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .checkbox(&mut self.config.spots_show, "Show DX spots on the panadapter")
-                        .changed()
-                    {
-                        self.config.save();
+                    if ui.button("DX spot feeds & filters…").clicked() {
+                        self.spot_settings_open = true;
                     }
-                    ui.label("Keep for");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.config.spots_max_age_min)
-                                .range(1..=120)
-                                .suffix(" min"),
-                        )
-                        .changed()
-                    {
-                        self.config.save();
-                    }
-                });
-                ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} spot(s) received. Filter them in N3FJP: DX Spotting > More Filtering.",
-                            self.n3fjp.spots().len()
-                        ))
-                        .small()
-                        .weak(),
+                        egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
+                            .small()
+                            .weak(),
                     );
-                    if ui.small_button("Clear spots").clicked() {
-                        self.n3fjp.spots().clear();
-                    }
                 });
 
                 ui.add_space(4.0);
@@ -1785,6 +2201,11 @@ The K3 cannot report its speaker setting, so a change made at                   
                         self.config.save();
                     }
 
+                    // DX spot feeds (N3FJP / cluster / POTA) for the panadapter flags
+                    if self.config.p3_present {
+                        self.spots_menu(ui);
+                    }
+
                     if ui
                         .selectable_label(self.station.is_open(), " Antennas ")
                         .on_hover_text("WR9R antenna selector and KAT500 tuner (pop-out window)")
@@ -1951,6 +2372,18 @@ The K3 cannot report its speaker setting, so a change made at                   
                     ui.label(egui::RichText::new(text).small().color(color))
                         .on_hover_text(self.n3fjp.status());
                 }
+                for (feed, name) in [(&self.cluster, "DXC"), (&self.pota, "POTA")] {
+                    if feed.is_running() {
+                        ui.separator();
+                        let (text, color) = if feed.is_connected() {
+                            (format!("{} on", name), egui::Color32::from_rgb(60, 190, 110))
+                        } else {
+                            (format!("{} waiting", name), egui::Color32::from_rgb(230, 170, 40))
+                        };
+                        ui.label(egui::RichText::new(text).small().color(color))
+                            .on_hover_text(feed.status());
+                    }
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Exit").clicked() {
@@ -1958,6 +2391,8 @@ The K3 cannot report its speaker setting, so a change made at                   
                         self.stop_tune_if_active();
                         self.shutdown_rigctl();
                         self.shutdown_n3fjp();
+                        self.cluster.stop();
+                        self.pota.stop();
                         self.running.store(false, Ordering::SeqCst);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -2126,10 +2561,9 @@ The K3 cannot report its speaker setting, so a change made at                   
 
                 // DX spot flags. The video shows the P3 centred on VFO A (the polled
                 // frequency), so the flags use that, not the frozen drag anchor.
-                let hovered_spot = if self.config.spots_show && self.n3fjp.is_running() {
-                    let max_age =
-                        Duration::from_secs(u64::from(self.config.spots_max_age_min.max(1)) * 60);
-                    let list = self.n3fjp.spots().current(max_age);
+                let spot_filter = self.config.spot_filter();
+                let hovered_spot = if spot_filter.any_shown() {
+                    let list = self.spots.visible(self.config.spot_max_age(), &spot_filter);
                     spots::draw_spots(
                         ui.painter(),
                         rect,
@@ -2330,6 +2764,7 @@ The K3 cannot report its speaker setting, so a change made at                   
 
         // 9b. Setup window (serial / video settings, Hamlib server)
         self.show_setup_window(ctx);
+        self.show_spot_settings_window(ctx);
 
         // 9c. Frequency entry pop-up (drawn last so it sits on top of the panels)
         if self.freq_dialog.is_some() {
@@ -2343,6 +2778,8 @@ The K3 cannot report its speaker setting, so a change made at                   
         self.stop_tune_if_active();
         self.shutdown_rigctl();
         self.shutdown_n3fjp();
+        self.cluster.stop();
+        self.pota.stop();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
     }

@@ -54,11 +54,61 @@ pub struct AppConfig {
     pub n3fjp_host: String,
     #[serde(default = "default_n3fjp_port")]
     pub n3fjp_port: u16,
-    // DX spot flags on the panadapter (spots come over the N3FJP link).
+    // DX spot flags on the panadapter. `spots_show` is the N3FJP feed (its spots come
+    // over the N3FJP link); the cluster and POTA feeds have their own switches below.
     #[serde(default = "default_true")]
     pub spots_show: bool,
     #[serde(default = "default_spot_age_min")]
     pub spots_max_age_min: u32,
+    // DX cluster node (DXSpider / AR-Cluster / CC Cluster) over telnet.
+    #[serde(default)]
+    pub cluster_enabled: bool,
+    #[serde(default)]
+    pub cluster_host: String,
+    #[serde(default = "default_cluster_port")]
+    pub cluster_port: u16,
+    #[serde(default)]
+    pub cluster_call: String,
+    // Only for nodes that ask for one. Kept in p3_config.json as plain text.
+    #[serde(default)]
+    pub cluster_password: String,
+    // Sent after login, one per line.
+    #[serde(default = "default_cluster_cmds")]
+    pub cluster_login_cmds: String,
+    // POTA activator spots from api.pota.app.
+    #[serde(default)]
+    pub pota_enabled: bool,
+    #[serde(default = "default_pota_poll")]
+    pub pota_poll_secs: u32,
+    // Spot filters (applied to the flags on the panadapter).
+    // Bands to hide (band ids, see comms::band_list).
+    #[serde(default)]
+    pub spot_hidden_bands: Vec<u8>,
+    // Continents of the spotted station to hide ("NA", "EU", ...).
+    #[serde(default)]
+    pub spot_hidden_continents: Vec<String>,
+    // Which feeds the continent filter applies to (N3FJP, cluster, POTA).
+    #[serde(default = "default_cont_filter_feeds")]
+    pub spot_continent_filter_feeds: [bool; 3],
+    #[serde(default)]
+    pub spot_hide_skimmers: bool,
+}
+
+fn default_cluster_port() -> u16 {
+    7300
+}
+
+fn default_cluster_cmds() -> String {
+    "sh/dx 30".to_string()
+}
+
+fn default_pota_poll() -> u32 {
+    60
+}
+
+fn default_cont_filter_feeds() -> [bool; 3] {
+    // DX feeds yes; POTA (often in-country activators you want) no
+    [true, true, false]
 }
 
 fn default_true() -> bool {
@@ -111,6 +161,18 @@ impl Default for AppConfig {
             n3fjp_port: default_n3fjp_port(),
             spots_show: true,
             spots_max_age_min: default_spot_age_min(),
+            cluster_enabled: false,
+            cluster_host: String::new(),
+            cluster_port: default_cluster_port(),
+            cluster_call: String::new(),
+            cluster_password: String::new(),
+            cluster_login_cmds: default_cluster_cmds(),
+            pota_enabled: false,
+            pota_poll_secs: default_pota_poll(),
+            spot_hidden_bands: Vec::new(),
+            spot_hidden_continents: Vec::new(),
+            spot_continent_filter_feeds: default_cont_filter_feeds(),
+            spot_hide_skimmers: false,
         }
     }
 }
@@ -155,6 +217,25 @@ impl AppConfig {
         } else {
             true
         }
+    }
+
+    /// The panadapter spot filter from these settings.
+    pub fn spot_filter(&self) -> crate::spots::SpotFilter {
+        crate::spots::SpotFilter {
+            show: [self.spots_show, self.cluster_enabled, self.pota_enabled],
+            hidden_bands: self.spot_hidden_bands.clone(),
+            hidden_continents: self
+                .spot_hidden_continents
+                .iter()
+                .filter_map(|c| crate::dxcc::Continent::from_code(c))
+                .collect(),
+            continent_filter_on: self.spot_continent_filter_feeds,
+            hide_skimmers: self.spot_hide_skimmers,
+        }
+    }
+
+    pub fn spot_max_age(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.spots_max_age_min.max(1)) * 60)
     }
 
     pub fn load() -> Self {

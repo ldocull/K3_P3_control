@@ -191,17 +191,51 @@ as N3FJP's rig interface.
 - Clicking a spot in N3FJP tunes the K3.
 - Set N3FJP's own rig interface to **None**.
 
-**DX spot flags**: with the N3FJP link on, N3FJP relays the DX spots that pass its own
-filters (DX Spotting > More Filtering), and they appear as flags across the panadapter.
+**DX spot flags**: spots appear as flags across the panadapter. They can come from three
+feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
+right (next to **Deck**). The drop-down's title shows which feeds are on, e.g.
+**Spots: N3FJP+DXC**.
+
+| Feed | Flag colour | Where the spots come from |
+|---|---|---|
+| N3FJP | amber | Relayed by N3FJP over the N3FJP link, after N3FJP's own filters (DX Spotting > More Filtering) |
+| DX cluster | blue | A DXSpider, AR-Cluster or CC Cluster node over telnet, logged in with your call |
+| POTA | green | Activator spots from api.pota.app, polled every 60 s. No login |
 
 - Click a flag to tune to the spot.
 - Double-click a flag to also put the call in N3FJP's Call field and tab out of it, so
   N3FJP looks it up (country, bearing, previous QSOs). Any rotor turn is up to N3FJP's
   own settings.
-- Spots younger than 2 minutes are bright; spots older than the age limit in Setup
-  (default 15 min) disappear.
-- N3FJP only relays new spots, so the newest 30 are saved to `dx_spots.json` and
-  restored on the next start, minus any that have aged out.
+- Hover over a flag for the details: frequency, time, mode, continent, the feed, the
+  spotter and the comment (park reference and name for POTA).
+- Spots younger than 2 minutes are solid; older ones are dark with coloured text. Spots
+  older than the age limit (default 15 min) disappear.
+- When two feeds spot the same call on the same band, only the newest flag is drawn.
+- The newest 100 spots are saved to `dx_spots.json` and restored on the next start,
+  minus any that have aged out.
+
+**Spots > Filters, logins & settings…** (also **DX spot feeds & filters…** in Setup) opens
+the settings window:
+
+- **DX cluster**: node host and port, your login callsign, a password (only if the node
+  asks for one; saved as plain text in `p3_config.json`), and commands to send after
+  login. The default, `sh/dx 30`, fetches the last 30 spots so the panadapter does not
+  start empty. **Connect** / **Apply** (re)connects; the activity log shows the node's
+  greeting if the login goes wrong. The link reconnects by itself if the node drops it.
+- **POTA**: how often to poll (30–600 s).
+- **Bands**: untick a band to hide its spots.
+- **Continents**: untick a continent to hide spots of stations there (for example, untick
+  **NA** if North America is not DX to you). **Apply the continent filter to** chooses
+  which feeds it affects: by default N3FJP and the cluster but not POTA.
+- **Hide skimmer / RBN spots**: hides spots whose spotter ends in `-#`.
+- **Keep spots for**: the age limit.
+
+Filters apply at once, including to spots already received.
+
+The continent of a call comes from a built-in prefix table, which is right for nearly
+all calls. For full accuracy (every DXCC entity and the odd exceptions), download
+`cty.dat` from [country-files.com](https://www.country-files.com) and put it beside the
+program; the settings window shows which one is in use.
 
 ## Building
 
