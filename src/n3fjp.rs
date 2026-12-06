@@ -62,28 +62,18 @@ pub struct N3fjpLink {
     outbox: Arc<Mutex<VecDeque<String>>>,
 }
 
-impl Default for N3fjpLink {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl N3fjpLink {
-    pub fn new() -> Self {
+    /// `spots` is the app's shared spot list; relayed DXSPOTs are added to it.
+    pub fn new(spots: SpotList) -> Self {
         Self {
             shared: None,
             worker: None,
             status: Arc::new(Mutex::new("Stopped".to_string())),
             log: Arc::new(Mutex::new(VecDeque::new())),
             connected: Arc::new(AtomicBool::new(false)),
-            spots: SpotList::default(),
+            spots,
             outbox: Arc::new(Mutex::new(VecDeque::new())),
         }
-    }
-
-    /// The DX spots N3FJP has relayed.
-    pub fn spots(&self) -> &SpotList {
-        &self.spots
     }
 
     /// Enabled (connected, or trying to connect).

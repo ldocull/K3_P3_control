@@ -1,6 +1,13 @@
-//! DX cluster spots shown as flags on the panadapter.
+//! DX spots shown as flags on the panadapter.
 //!
-//! The spots come over the existing N3FJP link (n3fjp.rs): after connecting it sends
+//! Spots come from up to three feeds, each of which can be turned on and off on its own
+//! (the "Spots" menu in the top bar): the N3FJP link, a DX cluster node over telnet
+//! (DXSpider / AR-Cluster / CC Cluster, see feeds.rs) and POTA activator spots from
+//! api.pota.app (feeds.rs). Every spot is tagged with its source and the continent of the
+//! spotted call (dxcc.rs); the band / continent filters are applied when drawing, so
+//! changing a filter takes effect at once, including on spots already received.
+//!
+//! N3FJP: after connecting, the link (n3fjp.rs) sends
 //! `<CMD><RELAYDXSPOTS><VALUE>TRUE</VALUE></CMD>` and N3FJP then forwards every spot that
 //! passes its DX Spotting "More Filtering" settings as
 //! `<CMD><DXSPOT><CALL>..</CALL><FREQ>14.0143</FREQ><TIME>14:32</TIME>...</CMD>` (FREQ in MHz).
@@ -8,6 +15,8 @@
 //! for that, the newest spots are saved to dx_spots.json and restored on the next start
 //! (any older than the age limit by then are dropped).
 
+use crate::dxcc::{self, Continent};
+use crate::rigctl::band_of_hz;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,7 +30,7 @@ const MAX_SPOTS: usize = 400;
 const SAME_BAND_HZ: i64 = 300_000;
 /// The newest spots are kept here between runs.
 const SAVE_FILE: &str = "dx_spots.json";
-const SAVE_COUNT: usize = 30;
+const SAVE_COUNT: usize = 100;
 
 /// Flag layout on the panadapter.
 const FLAG_ROWS: usize = 4;
@@ -31,6 +40,52 @@ const FLAG_ROW_H: f32 = 17.0;
 /// Spots younger than this are drawn brighter.
 const FRESH_SECS: u64 = 120;
 
+/// Where a spot came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpotSource {
+    #[default]
+    N3fjp,
+    Cluster,
+    Pota,
+}
+
+impl SpotSource {
+    pub const ALL: [SpotSource; 3] = [SpotSource::N3fjp, SpotSource::Cluster, SpotSource::Pota];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SpotSource::N3fjp => "N3FJP",
+            SpotSource::Cluster => "DX cluster",
+            SpotSource::Pota => "POTA",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            SpotSource::N3fjp => "N3FJP",
+            SpotSource::Cluster => "DXC",
+            SpotSource::Pota => "POTA",
+        }
+    }
+
+    /// Flag colour: amber for N3FJP (as before), sky blue for the cluster, green for POTA.
+    pub fn color(self) -> egui::Color32 {
+        match self {
+            SpotSource::N3fjp => egui::Color32::from_rgb(255, 170, 40),
+            SpotSource::Cluster => egui::Color32::from_rgb(70, 180, 255),
+            SpotSource::Pota => egui::Color32::from_rgb(80, 210, 110),
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            SpotSource::N3fjp => 0,
+            SpotSource::Cluster => 1,
+            SpotSource::Pota => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Spot {
     pub call: String,
@@ -39,6 +94,76 @@ pub struct Spot {
     pub mode: String,
     pub country: String,
     pub received: Instant,
+    pub source: SpotSource,
+    /// Who spotted it ("W3LPL", "K1TTT-#" for a skimmer), if the feed says.
+    pub spotter: String,
+    /// Cluster comment, or the park reference and name for POTA.
+    pub comment: String,
+    /// Continent of the spotted call (None: maritime mobile or not recognised).
+    pub continent: Option<Continent>,
+}
+
+impl Spot {
+    /// A spot with the continent looked up from the call.
+    pub fn new(source: SpotSource, call: String, freq_hz: i64, received: Instant) -> Self {
+        let continent = dxcc::continent_of(&call);
+        Spot {
+            call,
+            freq_hz,
+            time: String::new(),
+            mode: String::new(),
+            country: String::new(),
+            received,
+            source,
+            spotter: String::new(),
+            comment: String::new(),
+            continent,
+        }
+    }
+
+    pub fn is_skimmer(&self) -> bool {
+        self.spotter.contains("-#")
+    }
+}
+
+/// What the panadapter shows. Built from the config each frame (see main.rs).
+#[derive(Clone, Debug, Default)]
+pub struct SpotFilter {
+    /// Per source (SpotSource order): shown at all.
+    pub show: [bool; 3],
+    /// Bands (rigctl::band_of_hz ids) to hide.
+    pub hidden_bands: Vec<u8>,
+    /// Continents (of the spotted call) to hide...
+    pub hidden_continents: Vec<Continent>,
+    /// ...for these sources only (SpotSource order).
+    pub continent_filter_on: [bool; 3],
+    pub hide_skimmers: bool,
+}
+
+impl SpotFilter {
+    pub fn passes(&self, s: &Spot) -> bool {
+        let i = s.source.index();
+        if !self.show[i] {
+            return false;
+        }
+        if let Some(b) = band_of_hz(s.freq_hz) {
+            if self.hidden_bands.contains(&b) {
+                return false;
+            }
+        }
+        if self.continent_filter_on[i] {
+            if let Some(c) = s.continent {
+                if self.hidden_continents.contains(&c) {
+                    return false;
+                }
+            }
+        }
+        !(self.hide_skimmers && s.is_skimmer())
+    }
+
+    pub fn any_shown(&self) -> bool {
+        self.show.iter().any(|&b| b)
+    }
 }
 
 /// A spot as saved to disk: `received` becomes a wall-clock time (Unix seconds).
@@ -50,6 +175,12 @@ struct SavedSpot {
     mode: String,
     country: String,
     received_unix: u64,
+    #[serde(default)]
+    source: SpotSource,
+    #[serde(default)]
+    spotter: String,
+    #[serde(default)]
+    comment: String,
 }
 
 fn unix_now() -> u64 {
@@ -64,11 +195,27 @@ fn unix_now() -> u64 {
 pub struct SpotList(Arc<Mutex<Vec<Spot>>>);
 
 impl SpotList {
-    /// Add a spot; an older spot of the same call on the same band is replaced.
+    /// Add a spot; an older spot of the same call on the same band from the same feed is
+    /// replaced.
     pub fn add(&self, spot: Spot) {
+        self.add_many(vec![spot]);
+    }
+
+    /// Add several spots and save once (POTA delivers its whole list every poll).
+    pub fn add_many(&self, spots: Vec<Spot>) {
+        if spots.is_empty() {
+            return;
+        }
         let mut v = self.0.lock().unwrap();
-        v.retain(|s| !(s.call == spot.call && (s.freq_hz - spot.freq_hz).abs() < SAME_BAND_HZ));
-        v.push(spot);
+        for spot in spots {
+            v.retain(|s| {
+                !(s.source == spot.source
+                    && s.call == spot.call
+                    && (s.freq_hz - spot.freq_hz).abs() < SAME_BAND_HZ)
+            });
+            v.push(spot);
+        }
+        v.sort_by_key(|s| s.received);
         if v.len() > MAX_SPOTS {
             let extra = v.len() - MAX_SPOTS;
             v.drain(..extra);
@@ -98,14 +245,13 @@ impl SpotList {
             let Some(received) = Instant::now().checked_sub(age) else {
                 continue;
             };
-            v.push(Spot {
-                call: s.call,
-                freq_hz: s.freq_hz,
-                time: s.time,
-                mode: s.mode,
-                country: s.country,
-                received,
-            });
+            let mut spot = Spot::new(s.source, s.call, s.freq_hz, received);
+            spot.time = s.time;
+            spot.mode = s.mode;
+            spot.country = s.country;
+            spot.spotter = s.spotter;
+            spot.comment = s.comment;
+            v.push(spot);
         }
         v.sort_by_key(|s| s.received);
         save(&v);
@@ -118,13 +264,49 @@ impl SpotList {
         v.clone()
     }
 
+    /// Current spots that pass `filter`. Where two feeds spot the same call on the same
+    /// band, only the newest is kept, so one station does not get two flags.
+    pub fn visible(&self, max_age: Duration, filter: &SpotFilter) -> Vec<Spot> {
+        let mut out: Vec<Spot> = Vec::new();
+        // Newest first, so the first of each call/band wins
+        for s in self.current(max_age).into_iter().rev() {
+            if !filter.passes(&s) {
+                continue;
+            }
+            if out
+                .iter()
+                .any(|o| o.call == s.call && (o.freq_hz - s.freq_hz).abs() < SAME_BAND_HZ)
+            {
+                continue;
+            }
+            out.push(s);
+        }
+        out
+    }
+
     pub fn len(&self) -> usize {
         self.0.lock().unwrap().len()
+    }
+
+    /// Spots held from each feed (SpotSource order).
+    pub fn counts(&self) -> [usize; 3] {
+        let mut n = [0; 3];
+        for s in self.0.lock().unwrap().iter() {
+            n[s.source.index()] += 1;
+        }
+        n
     }
 
     pub fn clear(&self) {
         let mut v = self.0.lock().unwrap();
         v.clear();
+        save(&v);
+    }
+
+    /// Drop the spots of one feed (when it is turned off).
+    pub fn clear_source(&self, source: SpotSource) {
+        let mut v = self.0.lock().unwrap();
+        v.retain(|s| s.source != source);
         save(&v);
     }
 }
@@ -142,6 +324,9 @@ fn save(spots: &[Spot]) {
             mode: s.mode.clone(),
             country: s.country.clone(),
             received_unix: now.saturating_sub(s.received.elapsed().as_secs()),
+            source: s.source,
+            spotter: s.spotter.clone(),
+            comment: s.comment.clone(),
         })
         .collect();
     if let Ok(json) = serde_json::to_string_pretty(&saved) {
@@ -164,14 +349,13 @@ pub fn parse_spot(record: &str) -> Option<Spot> {
     }
     let freq_hz = parse_freq_hz(tag(record, "FREQ")?)?;
     let text = |name: &str| tag(record, name).unwrap_or("").trim().to_string();
-    Some(Spot {
-        call,
-        freq_hz,
-        time: text("TIME"),
-        mode: text("MODE"),
-        country: text("COUNTRY"),
-        received: Instant::now(),
-    })
+    let mut spot = Spot::new(SpotSource::N3fjp, call, freq_hz, Instant::now());
+    spot.time = text("TIME");
+    spot.mode = text("MODE");
+    spot.country = text("COUNTRY");
+    spot.spotter = text("SPOTTER");
+    spot.comment = text("COMMENT");
+    Some(spot)
 }
 
 fn tag<'a>(record: &'a str, name: &str) -> Option<&'a str> {
@@ -240,18 +424,20 @@ pub fn draw_spots(
     let mut hovered: Option<SpotFlag> = None;
 
     for (x, spot) in visible {
+        // Fresh spots: solid flag in the feed's colour. Older: dark flag, coloured text.
         let fresh = spot.received.elapsed() < Duration::from_secs(FRESH_SECS);
+        let c = spot.source.color();
         let (fill, text_col, pole_col) = if fresh {
             (
-                egui::Color32::from_rgba_unmultiplied(235, 140, 20, 230),
+                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 230),
                 egui::Color32::BLACK,
-                egui::Color32::from_rgba_unmultiplied(255, 170, 40, 150),
+                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150),
             )
         } else {
             (
                 egui::Color32::from_rgba_unmultiplied(20, 22, 28, 210),
-                egui::Color32::from_rgb(255, 190, 70),
-                egui::Color32::from_rgba_unmultiplied(255, 190, 70, 90),
+                c,
+                egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 90),
             )
         };
 
@@ -304,8 +490,22 @@ pub fn draw_spots(
         if !s.country.is_empty() {
             text.push_str(&format!("  {}", s.country));
         }
+        if let Some(c) = s.continent {
+            text.push_str(&format!("  {}", c.code()));
+        }
+        text.push_str(&format!("\n{}", s.source.label()));
+        if !s.spotter.is_empty() {
+            text.push_str(&format!(" de {}", s.spotter));
+        }
+        if !s.comment.is_empty() {
+            let mut c: String = s.comment.chars().take(60).collect();
+            if s.comment.chars().count() > 60 {
+                c.push('…');
+            }
+            text.push_str(&format!(": {}", c));
+        }
         text.push_str(&format!(
-            "  ({} min ago)  click: tune, double-click: to N3FJP",
+            "\n{} min ago.  Click: tune.  Double-click: tune and send the call to N3FJP.",
             s.received.elapsed().as_secs() / 60
         ));
 
@@ -322,11 +522,7 @@ pub fn draw_spots(
             3.0,
             egui::Color32::from_rgba_unmultiplied(15, 17, 22, 235),
         );
-        painter.rect_stroke(
-            bg,
-            3.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(255, 190, 70)),
-        );
+        painter.rect_stroke(bg, 3.0, egui::Stroke::new(1.0_f32, s.source.color()));
         painter.galley(min + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
     }
 
@@ -346,6 +542,29 @@ mod tests {
         assert_eq!(s.freq_hz, 14_014_300);
         assert_eq!(s.time, "14:32");
         assert_eq!(s.mode, "CW");
+        assert_eq!(s.source, SpotSource::N3fjp);
+        assert_eq!(s.continent, Some(Continent::NA));
+    }
+
+    fn spot(source: SpotSource, call: &str, hz: i64) -> Spot {
+        Spot::new(source, call.to_string(), hz, Instant::now())
+    }
+
+    #[test]
+    fn filter_bands_continents_sources() {
+        let f = SpotFilter {
+            show: [true, true, false],
+            hidden_bands: vec![9], // 10 m
+            hidden_continents: vec![Continent::NA],
+            continent_filter_on: [false, true, false],
+            hide_skimmers: false,
+        };
+        assert!(f.passes(&spot(SpotSource::Cluster, "JA1ABC", 14_025_000)));
+        assert!(!f.passes(&spot(SpotSource::Cluster, "K1ABC", 14_025_000)));
+        // NA filter is off for N3FJP
+        assert!(f.passes(&spot(SpotSource::N3fjp, "K1ABC", 14_025_000)));
+        assert!(!f.passes(&spot(SpotSource::Cluster, "JA1ABC", 28_025_000)));
+        assert!(!f.passes(&spot(SpotSource::Pota, "DL1ABC", 14_025_000)));
     }
 
     #[test]
