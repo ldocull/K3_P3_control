@@ -30,8 +30,34 @@ const ACTIVE_STATE_STEP: Duration = Duration::from_millis(250);
 const IDLE_STATE_STEP: Duration = Duration::from_millis(1000);
 /// TX query cadence while active (meters off): keeps TUNE / PTT feeling immediate.
 const ACTIVE_TX_STEP: Duration = Duration::from_millis(250);
-/// Meter cadence when the meters are shown.
+/// Meter cadence when the meters are shown: fast while transmitting, slower while receiving.
 const METER_STEP: Duration = Duration::from_millis(45);
+const METER_STEP_RX: Duration = Duration::from_millis(100);
+/// After a band change the K3 switches relays and reloads per-band DSP settings with its
+/// audio muted. CAT traffic during that window can leave the audio stuck muted (only
+/// plugging / unplugging headphones brought it back), so the worker sends nothing at all --
+/// no polls and no queued commands -- for this long.
+const BAND_SETTLE: Duration = Duration::from_millis(700);
+
+/// True if this CAT write sets a band (BNnn;) or jumps a VFO by more than 1 MHz
+/// (which on the K3 usually means a band change).
+fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
+    cmd.split(';').any(|c| {
+        if let Some(d) = c.strip_prefix("BN") {
+            // a set (BN05), not a BN; or BN$; query
+            return !d.is_empty() && !d.starts_with('$');
+        }
+        let (rest, cur) = if let Some(d) = c.strip_prefix("FA") {
+            (d, fa_hz)
+        } else if let Some(d) = c.strip_prefix("FB") {
+            (d, fb_hz)
+        } else {
+            return false;
+        };
+        rest.parse::<i64>()
+            .map_or(false, |f| (f - cur).abs() > 1_000_000)
+    })
+}
 
 pub struct RigState {
     pub frequency: i64,
@@ -303,14 +329,26 @@ pub fn serial_worker(
     let mut last_reconnect_try = Instant::now();
     // Start in fast mode so the UI fills in quickly after launch.
     let mut active_until = Instant::now() + ACTIVE_HOLD;
+    // Send nothing until this time: the K3 is settling after a band change
+    let mut quiet_until = Instant::now();
 
     while running.load(Ordering::SeqCst) {
-        while let Ok(cmd) = rx.try_recv() {
+        // Queued commands wait while the K3 settles after a band change
+        while Instant::now() >= quiet_until {
+            let Ok(cmd) = rx.try_recv() else { break };
             match cmd {
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
+                    let (fa, fb) = {
+                        let st = rig_state.lock().unwrap();
+                        (st.frequency, st.frequency_b)
+                    };
                     if let Some(p) = port.as_mut() {
                         let _ = p.write_all(s.as_bytes());
+                    }
+                    if is_band_change(&s, fa, fb) {
+                        // the rest stays queued until the radio has settled
+                        quiet_until = Instant::now() + BAND_SETTLE;
                     }
                 }
                 SerialCmd::Pause(ms) => {
@@ -471,6 +509,10 @@ pub fn serial_worker(
                                 if let Ok(b) = s[2..s.len() - 1].parse::<u8>() {
                                     // band_id is take()n by the UI, so track the last value here
                                     changed |= last_band != Some(b);
+                                    // Band changed at the radio (front panel, etc.): go quiet
+                                    if last_band.is_some() && last_band != Some(b) {
+                                        quiet_until = Instant::now() + BAND_SETTLE;
+                                    }
                                     last_band = Some(b);
                                     st.band_a = Some(b);
                                     st.band_id = Some(b);
@@ -585,6 +627,8 @@ pub fn serial_worker(
             let is_tx = rig_state.lock().unwrap().is_tx;
             // Fast while something is changing (our commands, rig-side changes) or transmitting.
             let active = is_tx || Instant::now() < active_until;
+            // While the K3 settles after a band change, send no polls at all
+            let quiet = Instant::now() < quiet_until;
 
             // 1. TX / meter poll.
             //    Meters shown: BG; (S-meter / power) at 45 ms, plus SW; while transmitting.
@@ -597,14 +641,18 @@ pub fn serial_worker(
             prev_tx = is_tx;
 
             let tx_poll: Option<(Duration, &[u8])> = if meters_active {
-                Some((METER_STEP, if is_tx { b"BG;SW;" as &[u8] } else { b"BG;" }))
+                if is_tx {
+                    Some((METER_STEP, b"BG;SW;" as &[u8]))
+                } else {
+                    Some((METER_STEP_RX, b"BG;" as &[u8]))
+                }
             } else if active {
                 Some((ACTIVE_TX_STEP, b"TQ;" as &[u8]))
             } else {
                 None
             };
             if let Some((interval, cmd)) = tx_poll {
-                if last_fast_poll.elapsed() >= interval {
+                if !quiet && last_fast_poll.elapsed() >= interval {
                     last_fast_poll = Instant::now();
                     // The power and SWR meters read BG;, which gives RF power only in the K3's
                     // SWR/RF meter mode (in CMP/ALC mode it gives ALC). Select SWR/RF (TM0;)
@@ -627,7 +675,7 @@ pub fn serial_worker(
             }
 
             // 2. Dedicated Fast CW/Data Text Decode Poll (110ms) — strictly gated by CW Decode button
-            if last_cw_poll.elapsed() >= Duration::from_millis(110) {
+            if !quiet && last_cw_poll.elapsed() >= Duration::from_millis(110) {
                 last_cw_poll = Instant::now();
                 if cw_decode_active.load(Ordering::Relaxed) {
                     if p.write_all(b"TB;").is_err() {
@@ -645,7 +693,7 @@ pub fn serial_worker(
             //    Idle:   one burst per second -- VFO A/B, band, mode (+ TX when meters are off),
             //            alternating VFO B band/mode with split/sub status. No #REF / #SCL.
             let state_step = if active { ACTIVE_STATE_STEP } else { IDLE_STATE_STEP };
-            if last_slow_poll.elapsed() >= state_step {
+            if !quiet && last_slow_poll.elapsed() >= state_step {
                 last_slow_poll = Instant::now();
                 let state_cmd: Vec<u8> = if active {
                     slow_step = (slow_step + 1) % 6;
