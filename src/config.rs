@@ -92,6 +92,57 @@ pub struct AppConfig {
     pub spot_continent_filter_feeds: [bool; 3],
     #[serde(default)]
     pub spot_hide_skimmers: bool,
+    // Clicking a digital-mode spot (FT8, RTTY, ...) puts the K3 in USB, for an external
+    // modem / sound card, instead of the K3's DATA mode.
+    #[serde(default = "default_true")]
+    pub spot_digital_usb: bool,
+    // Lightning alert (NOAA GOES GLM flashes near the station).
+    #[serde(default)]
+    pub lightning_enabled: bool,
+    // 4- or 6-character Maidenhead grid square of the station, e.g. "EM69wx".
+    #[serde(default)]
+    pub lightning_grid: String,
+    #[serde(default = "default_lightning_radius")]
+    pub lightning_radius_mi: f32,
+    // While lightning keeps coming, warn again after this many minutes.
+    #[serde(default = "default_lightning_repeat")]
+    pub lightning_repeat_min: u32,
+    // Sound "QRN" in Morse with the warning.
+    #[serde(default = "default_true")]
+    pub lightning_sound: bool,
+    // CW messages sent with the K3's keyer (KY): F1-F10, and the station call for {MYCALL}.
+    #[serde(default)]
+    pub cw_my_call: String,
+    #[serde(default = "crate::cw::default_macros")]
+    pub cw_macros: Vec<crate::cw::CwMacro>,
+    // F-keys pressed in N3FJP's window send these messages too.
+    #[serde(default = "default_true")]
+    pub cw_n3fjp_fkeys: bool,
+    // Contest serial number sent for {NR}: the number for the current QSO. Follows N3FJP's
+    // own when it reports one, else goes up by one per QSO logged in N3FJP.
+    #[serde(default = "default_serial")]
+    pub cw_serial: u32,
+    // Pad {NR} to this many digits (0 = as is), and send cut numbers (T = 0, N = 9).
+    #[serde(default = "default_serial_digits")]
+    pub cw_serial_digits: u8,
+    #[serde(default)]
+    pub cw_serial_cut: bool,
+}
+
+fn default_serial() -> u32 {
+    1
+}
+
+fn default_serial_digits() -> u8 {
+    3
+}
+
+fn default_lightning_radius() -> f32 {
+    15.0
+}
+
+fn default_lightning_repeat() -> u32 {
+    10
 }
 
 fn default_cluster_port() -> u16 {
@@ -173,6 +224,18 @@ impl Default for AppConfig {
             spot_hidden_continents: Vec::new(),
             spot_continent_filter_feeds: default_cont_filter_feeds(),
             spot_hide_skimmers: false,
+            spot_digital_usb: true,
+            lightning_enabled: false,
+            lightning_grid: String::new(),
+            lightning_radius_mi: default_lightning_radius(),
+            lightning_repeat_min: default_lightning_repeat(),
+            lightning_sound: true,
+            cw_my_call: String::new(),
+            cw_macros: crate::cw::default_macros(),
+            cw_n3fjp_fkeys: true,
+            cw_serial: default_serial(),
+            cw_serial_digits: default_serial_digits(),
+            cw_serial_cut: false,
         }
     }
 }

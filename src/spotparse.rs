@@ -135,6 +135,52 @@ pub fn mode_from_text(comment: &str, freq_hz: i64) -> String {
     String::new()
 }
 
+/// FT8 / FT4 dial frequencies (kHz). A spot on one of these, or up to 3 kHz above it
+/// (dial + audio offset), is taken as that mode.
+const FT8_DIALS_KHZ: [i64; 11] = [
+    1840, 3573, 5357, 7074, 10136, 14074, 18100, 21074, 24915, 28074, 50313,
+];
+const FT4_DIALS_KHZ: [i64; 9] = [3575, 7047, 10140, 14080, 18104, 21140, 24919, 28180, 50318];
+/// Top of the CW segment of each band (Hz): (band start, band end, CW below this).
+const CW_SEGMENTS: [(i64, i64, i64); 10] = [
+    (1_800_000, 2_000_000, 1_840_000),
+    (3_500_000, 4_000_000, 3_600_000),
+    (7_000_000, 7_300_000, 7_125_000),
+    (10_100_000, 10_150_000, 10_150_000),
+    (14_000_000, 14_350_000, 14_150_000),
+    (18_068_000, 18_168_000, 18_110_000),
+    (21_000_000, 21_450_000, 21_200_000),
+    (24_890_000, 24_990_000, 24_930_000),
+    (28_000_000, 29_700_000, 28_300_000),
+    (50_000_000, 54_000_000, 50_100_000),
+];
+
+/// The usual mode at a frequency, for spots that do not say: FT8 / FT4 at their calling
+/// frequencies, CW in the CW segment, otherwise SSB (USB on 60 m). Empty outside the
+/// amateur bands.
+pub fn mode_from_band_plan(freq_hz: i64) -> &'static str {
+    let near = |dials: &[i64]| {
+        dials
+            .iter()
+            .any(|&k| (0..=3_000).contains(&(freq_hz - k * 1_000)))
+    };
+    if near(&FT8_DIALS_KHZ) {
+        return "FT8";
+    }
+    if near(&FT4_DIALS_KHZ) {
+        return "FT4";
+    }
+    if (5_250_000..=5_450_000).contains(&freq_hz) {
+        return "USB";
+    }
+    for (lo, hi, cw_top) in CW_SEGMENTS {
+        if (lo..=hi).contains(&freq_hz) {
+            return if freq_hz < cw_top { "CW" } else { "SSB" };
+        }
+    }
+    ""
+}
+
 /// POTA `spotTime` ("2026-12-06T11:15:48", UTC) -> Unix seconds.
 pub fn iso_utc_to_unix(s: &str) -> Option<u64> {
     let s = s.trim().trim_end_matches('Z');
@@ -151,7 +197,7 @@ pub fn iso_utc_to_unix(s: &str) -> Option<u64> {
 }
 
 /// Days since 1970-01-01 (Howard Hinnant's algorithm).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -185,6 +231,18 @@ mod tests {
         assert_eq!(s.mode, "FT8");
         assert!(parse_dx_de("WWV de VE7CC <18>:   SFI=120").is_none());
         assert!(parse_dx_de("Hello there").is_none());
+    }
+
+    #[test]
+    fn band_plan_guess() {
+        assert_eq!(mode_from_band_plan(14_075_600), "FT8");
+        assert_eq!(mode_from_band_plan(7_048_900), "FT4");
+        assert_eq!(mode_from_band_plan(14_025_000), "CW");
+        assert_eq!(mode_from_band_plan(14_250_000), "SSB");
+        assert_eq!(mode_from_band_plan(10_120_000), "CW");
+        assert_eq!(mode_from_band_plan(5_357_000), "FT8");
+        assert_eq!(mode_from_band_plan(5_330_500), "USB");
+        assert_eq!(mode_from_band_plan(9_000_000), "");
     }
 
     #[test]
