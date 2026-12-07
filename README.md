@@ -1,14 +1,18 @@
 # K3_P3 Control
 
-A Windows desktop app for the **Elecraft K3**, with or without a **P3 panadapter**.
+A Windows desktop app for the **Elecraft K3 / K3S** and **KX3**, with or without a
+panadapter.
 
-- **With a P3**, it shows the P3's SVGA video on your PC screen, and you tune the K3 by
+- **K3 with a P3**: it shows the P3's SVGA video on your PC screen, and you tune the K3 by
   clicking, dragging or scrolling right on the panadapter.
-- **Without a P3**, it shows a K3-style amber LCD in its place.
+- **I/Q panadapter (KX3, or a K3 without a P3)**: it draws its own spectrum and waterfall
+  from the radio's I/Q output through a PC sound card, with the same click-to-tune, spot
+  flags and markers. On the KX3 this is the RX I/Q jack, or the PX3's RX I/Q PC jack.
+- **No panadapter**: it shows a K3-style amber LCD in its place.
 
-Either way, it also has:
+Every way, it also has:
 
-- the main K3 front-panel buttons
+- the main front-panel buttons (each radio's own switch codes)
 - analog S / power / SWR meters
 - CW/data text decode
 - CW messages on F1-F10 and a CW keyboard, sent by the K3's own keyer, with contest serial
@@ -36,10 +40,13 @@ lit.*
 - **Elecraft K3** connected to the PC by a serial (CAT) port. The default is COM4 at
   38400 baud. You can change this in **Setup**. An **Elecraft KX3** works too: choose
   **Radio: KX3** in Setup (see [KX3](#kx3)).
-- *(Optional)* **Elecraft P3 with the SVGA option**. Its video output goes into a
-  **USB video capture device**, which Windows sees as a camera. No P3? Choose
-  **Panadapter: None** in Setup and the app shows the K3 LCD instead, or use a radio's
-  I/Q output through a sound card (**Panadapter: I/Q**).
+- *(Optional)* a panadapter source, one of:
+  - **Elecraft P3 with the SVGA option** (K3). Its video output goes into a **USB video
+    capture device**, which Windows sees as a camera.
+  - the radio's **I/Q output** into a **stereo line input** on the PC (**Panadapter:
+    I/Q**). On the KX3: the RX I/Q jack, or the PX3's RX I/Q PC jack. On a K3 without a
+    P3, an I/Q converter on the K3's IF output should work the same way (not yet tested).
+  - none: choose **Panadapter: None** and the app shows the LCD instead.
 - *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
   tuner on the network (TCP port 4627).
 
@@ -49,7 +56,9 @@ lit.*
 2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
 3. Under **Panadapter**, pick **P3 (video)**, **I/Q (sound card)** (see
    [I/Q panadapter](#iq-panadapter-sound-card)) or **None (radio display)**.
-4. With a P3, pick the **video source** the P3 is connected to.
+4. With a P3, pick the **video source** the P3 is connected to. With I/Q, pick the
+   **I/Q input** and **sample rate**, then calibrate it as described under
+   [I/Q panadapter](#iq-panadapter-sound-card).
 5. Click **Apply & Save**.
 
 Settings are saved as you change them and restored the next time the app starts.
@@ -130,7 +139,7 @@ you pick **Deck: K3 LCD**. It looks like the K3's own display:
 
 ![The K3 LCD filling the window with no P3, during TUNE](docs/no-p3-lcd.jpg)
 
-*No P3 (**P3 panadapter: None**), transmitting with TUNE. The bargraph shows SWR on the
+*No P3 (**Panadapter: None**), transmitting with TUNE. The bargraph shows SWR on the
 left and RF power on the right, and the filter is 1.05 kHz wide.*
 
 - **VFO A** in large digits to 1 Hz, and **VFO B** below it to 10 Hz.
@@ -186,7 +195,9 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 
 With no P3, the app can draw its own spectrum and waterfall from the radio's **I/Q
 output**. On the KX3 that is the RX I/Q jack, or the PX3's **RX I/Q PC** jack (the same
-signals, passed through, so the PX3 keeps working).
+signals, passed through, so the PX3 keeps working). It works the same with Radio set to
+K3 or KX3; only the I/Q source differs. The steps below are for the KX3; with a K3, skip
+step 1 and connect the I/Q converter's output instead.
 
 1. Set the KX3's **MENU: RX I/Q** to **ON**.
 2. Connect the I/Q jack (2.5 mm stereo) to a **stereo line input** on the PC. Most mic
@@ -247,7 +258,8 @@ Expect a small dip and spike right at the centre; this happens with any I/Q pana
 - **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
   the KAT500 tuner remote.
 - **Stay on Top**, and a **Light / Dark** theme.
-- The status bar shows TX/RX, the CAT connection and (with a P3) the video connection.
+- The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
+  connection.
 
 ## Sharing the radio with other programs
 
@@ -416,7 +428,7 @@ The app creates these files in the folder it runs from:
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | COM port, baud rate, video source, P3 / no-P3, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `p3_config.json` | Radio (K3 / KX3), COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500 |
 
@@ -476,7 +488,8 @@ src/
 After a band change, the app waits 500 ms so the K3 can settle before it sends the next
 command. Polling speeds up while something is changing (or while transmitting) and drops
 to one status burst a second when the radio is idle. Without a P3, no P3 commands are
-sent.
+sent: on the I/Q panadapter the app keeps the span and markers itself, and QSY sends
+`FA` / `FB`.
 
 ---
 
