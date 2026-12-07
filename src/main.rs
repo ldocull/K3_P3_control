@@ -4282,7 +4282,7 @@ impl eframe::App for ElecraftP3App {
                         };
                         let pos = egui::pos2(
                             if near_right { x - 3.0 } else { x + 3.0 },
-                            rect.top() + 4.0 + 18.0 * idx as f32,
+                            rect.top() + 22.0 + 18.0 * idx as f32,
                         );
                         let r = anchor.anchor_size(pos, galley.size());
                         ui.painter().rect_filled(r.expand2(egui::vec2(3.0, 1.0)), 3.0, col);

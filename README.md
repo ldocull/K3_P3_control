@@ -212,7 +212,12 @@ step 1 and connect the I/Q converter's output instead.
 
 The display is centred on VFO A, like the P3. Spot flags, click and drag tuning, and the
 wheel work the same way, and the **SPAN** buttons change the view. The kHz scale runs
-along the bottom of the spectrum.
+along the top of the spectrum.
+
+![The I/Q panadapter on a KX3: spectrum and waterfall across 50 kHz of 20 m CW, with spot flags and the KX3 meters](docs/iq-panadapter.jpg)
+
+*A KX3 with the PX3's RX I/Q output into a sound card at 192 kHz: a 50 kHz span of 20 m
+CW, with spot flags on their signals and the KX3 meters (0-15 W) in the deck.*
 
 Getting it right, in this order:
 

@@ -1133,30 +1133,11 @@ impl IqView {
             );
             db -= 10.0;
         }
-        // Frequency grid: a line every tenth of the span, labelled in kHz along the bottom of
-        // the spectrum (every other line, with one decimal on narrow spans)
+        // Frequency grid: a line every tenth of the span (labelled after the trace)
         let step_hz = 2.0 * p.half_span_hz / 10.0;
         for k in 1..10 {
             let x = rect.left() + rect.width() * k as f32 / 10.0;
             painter.line_segment([egui::pos2(x, spec_rect.top()), egui::pos2(x, spec_rect.bottom())], (1.0, grid));
-            if k % 2 == 0 {
-                let f = p.center_hz as f64 + (k as f64 - 5.0) * step_hz;
-                let text = if step_hz < 2_000.0 {
-                    format!("{:.1}", f / 1_000.0)
-                } else {
-                    format!("{:.0}", f / 1_000.0)
-                };
-                // On a dark backing so the label reads over the noise fill
-                let galley = painter.layout_no_wrap(
-                    text,
-                    egui::FontId::monospace(11.0),
-                    egui::Color32::from_gray(210),
-                );
-                let r = egui::Align2::CENTER_BOTTOM
-                    .anchor_size(egui::pos2(x, spec_rect.bottom() - 2.0), galley.size());
-                painter.rect_filled(r.expand2(egui::vec2(3.0, 1.0)), 2.0, egui::Color32::from_black_alpha(190));
-                painter.galley(r.min, galley, egui::Color32::from_gray(210));
-            }
         }
 
         // Spectrum trace with a filled area beneath it
@@ -1181,6 +1162,23 @@ impl IqView {
             }
             painter.add(egui::Shape::mesh(mesh));
             painter.add(egui::Shape::line(line, (1.2, egui::Color32::from_rgb(120, 200, 255))));
+        }
+
+        // kHz labels along the top edge, clear of the noise (every other grid line, with one
+        // decimal on narrow spans), on a dark backing so a tall peak does not hide them
+        for k in (2..10).step_by(2) {
+            let x = rect.left() + rect.width() * k as f32 / 10.0;
+            let f = p.center_hz as f64 + (k as f64 - 5.0) * step_hz;
+            let text = if step_hz < 2_000.0 {
+                format!("{:.1}", f / 1_000.0)
+            } else {
+                format!("{:.0}", f / 1_000.0)
+            };
+            let galley =
+                painter.layout_no_wrap(text, egui::FontId::monospace(11.0), egui::Color32::from_gray(210));
+            let r = egui::Align2::CENTER_TOP.anchor_size(egui::pos2(x, spec_rect.top() + 2.0), galley.size());
+            painter.rect_filled(r.expand2(egui::vec2(3.0, 1.0)), 2.0, egui::Color32::from_black_alpha(190));
+            painter.galley(r.min, galley, egui::Color32::from_gray(210));
         }
 
         // VFO A at the centre
