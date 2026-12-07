@@ -4,7 +4,9 @@ use eframe::egui;
 use std::{f32::consts::PI, time::Instant};
 
 // Calibration & Meter Constants (matching K3 Triple Meter script)
-pub const POWER_PER_BAR: f32 = 10.0;
+/// Power meter full scale: K3 (with KPA3) and KX3.
+pub const K3_FULL_SCALE_W: f32 = 120.0;
+pub const KX3_FULL_SCALE_W: f32 = 15.0;
 pub const PEAK_HOLD_TIME: f32 = 1.2;
 pub const DECAY_RATE: f32 = 1.0;
 pub const TX_DEBOUNCE_TIME: f32 = 0.250;
@@ -26,7 +28,10 @@ pub struct MeterBallistics {
     pub peak_power_watts: f32,
     pub peak_time_updated: Instant,
     pub smooth_swr: f32,
-    pub smooth_pwr_bars: f32,
+    /// Smoothed transmit power in watts
+    pub smooth_pwr_watts: f32,
+    /// Power meter full scale in watts (K3_FULL_SCALE_W / KX3_FULL_SCALE_W)
+    pub full_scale_w: f32,
     /// Time of the previous update; the ballistics are tuned in 60 fps "frames",
     /// scaled by real elapsed time so they behave the same at any redraw rate.
     last_update: Instant,
@@ -45,7 +50,8 @@ impl MeterBallistics {
             peak_power_watts: 0.0,
             peak_time_updated: Instant::now(),
             smooth_swr: 1.0,
-            smooth_pwr_bars: 0.0,
+            smooth_pwr_watts: 0.0,
+            full_scale_w: K3_FULL_SCALE_W,
             last_update: Instant::now(),
         }
     }
@@ -56,7 +62,7 @@ impl MeterBallistics {
         &mut self,
         is_tx: bool,
         s_bars: f32,
-        pwr_bars: f32,
+        pwr_watts: f32,
         swr_val: f32,
     ) -> MeterReadings {
         let now = Instant::now();
@@ -68,11 +74,11 @@ impl MeterBallistics {
         let alpha_swr = 1.0 - (1.0 - FILTER_ALPHA_SWR).powf(k);
         if is_tx {
             self.last_tx_time = Some(now);
-            self.smooth_pwr_bars =
-                (alpha_pwr * pwr_bars) + ((1.0 - alpha_pwr) * self.smooth_pwr_bars);
+            self.smooth_pwr_watts =
+                (alpha_pwr * pwr_watts) + ((1.0 - alpha_pwr) * self.smooth_pwr_watts);
             self.smooth_swr = (alpha_swr * swr_val) + ((1.0 - alpha_swr) * self.smooth_swr);
         } else {
-            self.smooth_pwr_bars = 0.0;
+            self.smooth_pwr_watts = 0.0;
         }
 
         let in_tx_window = is_tx
@@ -91,7 +97,7 @@ impl MeterBallistics {
             self.peak_power_watts = (self.peak_power_watts - (DECAY_RATE * 0.4 * k)).max(0.0);
             (sr, st)
         } else {
-            let instant_watts = self.smooth_pwr_bars * POWER_PER_BAR;
+            let instant_watts = self.smooth_pwr_watts;
             if instant_watts > self.peak_power_watts {
                 self.peak_power_watts = instant_watts;
                 self.peak_time_updated = now;
@@ -101,7 +107,7 @@ impl MeterBallistics {
             (0.0, "S0".to_string())
         };
 
-        let pwr_ratio = self.peak_power_watts / 120.0;
+        let pwr_ratio = self.peak_power_watts / self.full_scale_w;
 
         let swr_c = self.smooth_swr.clamp(1.0, 5.0);
         let swr_ratio = if swr_c > 1.0 {
@@ -179,13 +185,16 @@ pub fn draw_meter_row_sized(
         );
 
         // Power Meter
-        let p_ticks = [
-            (0.0 / 120.0, "0", false),
-            (30.0 / 120.0, "30", false),
-            (60.0 / 120.0, "60", false),
-            (90.0 / 120.0, "90", false),
-            (120.0 / 120.0, "120", false),
-        ];
+        // Ticks at quarters of full scale (0-30-60-90-120 W on the K3, 0-5-10-15 W on the KX3)
+        let fs = ballistics.full_scale_w;
+        let step = if fs <= KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
+        let p_labels: Vec<(f32, String)> = (0..)
+            .map(|i| i as f32 * step)
+            .take_while(|w| *w <= fs + 0.01)
+            .map(|w| (w / fs, format!("{}", w.round() as i32)))
+            .collect();
+        let p_ticks: Vec<(f32, &str, bool)> =
+            p_labels.iter().map(|(r, t)| (*r, t.as_str(), false)).collect();
         draw_analog_meter(
             height,
             &mut cols[1],

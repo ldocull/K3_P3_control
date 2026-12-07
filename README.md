@@ -34,7 +34,8 @@ lit.*
 ## What you need
 
 - **Elecraft K3** connected to the PC by a serial (CAT) port. The default is COM4 at
-  38400 baud. You can change this in **Setup**.
+  38400 baud. You can change this in **Setup**. An **Elecraft KX3** works too: choose
+  **Radio: KX3** in Setup (see [KX3](#kx3)).
 - *(Optional)* **Elecraft P3 with the SVGA option**. Its video output goes into a
   **USB video capture device**, which Windows sees as a camera. No P3? Choose
   **P3 panadapter: None** in Setup and the app shows the K3 LCD instead.
@@ -44,7 +45,7 @@ lit.*
 ## First run
 
 1. Click **Setup...** at the bottom left.
-2. Pick the K3's **COM port** and **baud rate**.
+2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
 3. Under **P3 panadapter**, pick **P3 (video)** or **None (K3 display)**.
 4. With a P3, pick the **video source** the P3 is connected to.
 5. Click **Apply & Save**.
@@ -165,6 +166,19 @@ With the meters or the LCD on screen, the app keeps the K3's meter in **SWR/RF**
 (`TM0;`), so the power reading is real RF output rather than ALC. It sends this when the
 meters are turned on, when the radio connects, and at the start of each transmission.
 With the meters off, the radio's METER button works as normal.
+
+### KX3
+
+With **Radio: KX3** in Setup, the app talks to a KX3 instead:
+
+- The A/B, A=B, SPLIT and SPOT buttons send the KX3's own switch codes (TUNE is the same).
+- **SUB** becomes **DUAL** (dual watch).
+- The **MIC/LINE** and **SPKRS** buttons are hidden. The KX3 has no such menu entries.
+- **Meters:** the S-meter comes from `BG`, transmit state from `TQ`, power from `PO`
+  (tenths of a watt) on a 0-15 W scale, and SWR from `SW` (KX3 firmware 2.93 or later).
+  `TM0` is not sent.
+- The **PX3** has no video output, so set **P3 panadapter: None**. The app then shows
+  the LCD display in its place.
 
 ### Other
 
@@ -385,12 +399,13 @@ src/
 | Mode | `MD` / `MD$` (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM, 6 DATA, 7 CW-R, 9 DATA-R) |
 | Split | `FT` / `FR` |
 | Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE |
-| Sub receiver | `SB0` / `SB1` |
+| Buttons (KX3) | `SWT24` A/B, `SWT25` A=B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE |
+| Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
 | Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
-| Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode) |
+| Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode); KX3: `PO` (power), no `TM0` |
 | LCD annunciators | `AN` antenna, `GT` AGC, `PA` preamp, `RA` attenuator, `NB` noise blanker, `VX` VOX, `IC` (full QSK flag) |
 | Filter | `BW` width (10 Hz units), `IS` shift / centre (`IS 9999;` re-centres), `CW` pitch |
 | Text decode | `TB`, `TT0` |

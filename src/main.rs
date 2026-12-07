@@ -23,7 +23,7 @@ mod video;
 mod widgets;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, DeckView, VERSION};
+use config::{AppConfig, DeckView, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -266,6 +266,8 @@ struct ElecraftP3App {
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: the serial worker polls its annunciators
     lcd_active: Arc<AtomicBool>,
+    // The radio is a KX3 (different meter reads; see comms::serial_worker)
+    kx3_active: Arc<AtomicBool>,
 
     // Meter Smoothing & Peak-Hold Ballistics
     meters: MeterBallistics,
@@ -294,6 +296,7 @@ impl ElecraftP3App {
         let meter_poll_active = Arc::new(AtomicBool::new(config.meters_polled()));
         let p3_active = Arc::new(AtomicBool::new(config.p3_present));
         let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
+        let kx3_active = Arc::new(AtomicBool::new(config.radio == Radio::KX3));
         let rig_state = Arc::new(Mutex::new(RigState::default()));
         let (serial_tx, serial_rx) = mpsc::channel::<SerialCmd>();
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>();
@@ -315,6 +318,7 @@ impl ElecraftP3App {
         let meter_poll_clone = Arc::clone(&meter_poll_active);
         let p3_serial = Arc::clone(&p3_active);
         let lcd_serial = Arc::clone(&lcd_active);
+        let kx3_serial = Arc::clone(&kx3_active);
         let init_port = config.comm_port.clone();
         let init_rate = config.comm_rate;
 
@@ -328,6 +332,7 @@ impl ElecraftP3App {
                 meter_poll_clone,
                 p3_serial,
                 lcd_serial,
+                kx3_serial,
                 run_serial,
             );
         });
@@ -418,6 +423,7 @@ impl ElecraftP3App {
             meter_poll_active,
             p3_active,
             lcd_active,
+            kx3_active,
             meters: MeterBallistics::new(),
             l_slider_ready: false,
             r_slider_ready: false,
@@ -934,6 +940,7 @@ impl ElecraftP3App {
         }
         let mut open = true;
         let mut p3_changed = false;
+        let mut radio_changed = false;
         egui::Window::new("Setup")
             .open(&mut open)
             .collapsible(false)
@@ -946,6 +953,26 @@ impl ElecraftP3App {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
+                        ui.label("Radio:");
+                        let before = self.config.radio;
+                        egui::ComboBox::from_id_salt("radio_combo")
+                            .width(90.0)
+                            .selected_text(self.config.radio.label())
+                            .show_ui(ui, |ui| {
+                                for r in [Radio::K3, Radio::KX3] {
+                                    ui.selectable_value(&mut self.config.radio, r, r.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "KX3: its own switch codes, power from PO (0-15 W meter), \
+                                 dual watch in place of SUB, and no MIC/LINE or SPKRS buttons.",
+                            );
+                        if self.config.radio != before {
+                            radio_changed = true;
+                        }
+                        ui.end_row();
+
                         ui.label("Video source:");
                         egui::ComboBox::from_id_salt("vid_combo")
                             .width(70.0)
@@ -1224,6 +1251,11 @@ impl ElecraftP3App {
         if p3_changed {
             self.apply_p3_present();
         }
+        if radio_changed {
+            // Takes effect at once: meter reads, switch codes and buttons follow the setting
+            self.sync_display_flags();
+            self.config.save();
+        }
     }
 
     /// Switch between the P3 panadapter and the K3 display (no P3) right away.
@@ -1248,6 +1280,8 @@ impl ElecraftP3App {
     fn sync_display_flags(&self) {
         self.meter_poll_active
             .store(self.config.meters_polled(), Ordering::Relaxed);
+        self.kx3_active
+            .store(self.config.radio == Radio::KX3, Ordering::Relaxed);
         let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
         if self.config.lcd_shown() && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
@@ -2936,7 +2970,7 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 2. Sync polled rig state into UI controls
-        let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, swr_val, cw_text) = {
+        let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, pwr_watts, swr_val, cw_text) = {
             let mut state = self.rig_state.lock().unwrap();
             if Instant::now() >= self.ignore_poll_until {
                 if let Some(bid) = state.band_id.take() {
@@ -2988,13 +3022,18 @@ impl eframe::App for ElecraftP3App {
                 state.is_tx,
                 state.s_meter_bars,
                 state.pwr_bars,
+                state.pwr_watts,
                 state.swr_val,
                 state.cw_text.clone(),
             )
         };
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
-        let readings = self.meters.update(is_tx, s_bars, pwr_bars, swr_val);
+        self.meters.full_scale_w = match self.config.radio {
+            Radio::K3 => meters::K3_FULL_SCALE_W,
+            Radio::KX3 => meters::KX3_FULL_SCALE_W,
+        };
+        let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
         let live = Live {
             freq,
             freq_b,
@@ -3028,12 +3067,18 @@ impl eframe::App for ElecraftP3App {
                     // Centre the whole group: MIC button, 2 cards, a 3-button-wide column,
                     // SPKR button, and the gaps between them
                     let gap = ui.spacing().item_spacing.x;
-                    let group_w = 2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap;
+                    // (The KX3 has no MIC/LINE or SPKRS menu entries, so those two go.)
+                    let k3 = self.config.radio == Radio::K3;
+                    let group_w = if k3 {
+                        2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
+                    } else {
+                        2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap
+                    };
                     ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
-                    if widgets::pill_button(
+                    if k3 && widgets::pill_button(
                         ui,
                         match line_in {
                             Some(true) => "LINE",
@@ -3042,8 +3087,7 @@ impl eframe::App for ElecraftP3App {
                         },
                         line_in == Some(true),
                         &format!(
-                            "{}
-The K3 cannot report its mic input, so a change made at the                              radio is not shown here.",
+                            "{}\nThe K3 cannot report its mic input, so a change made at the radio is not shown here.",
                             match line_in {
                                 Some(true) => "Last set from this app: LINE IN. Click for the mic.",
                                 Some(false) => "Last set from this app: MIC. Click for LINE IN.",
@@ -3097,6 +3141,8 @@ The K3 cannot report its mic input, so a change made at the                     
                     }
 
                     // Two rows of buttons between the VFO cards
+                    let sw = self.config.radio.switches();
+                    let kx3 = self.config.radio == Radio::KX3;
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
@@ -3105,12 +3151,12 @@ The K3 cannot report its mic input, so a change made at the                     
                             if widgets::pill_button(ui, "A/B", false, "Swap VFO A and VFO B")
                                 .clicked()
                             {
-                                self.send_cat("SWT11;FA;FB;");
+                                self.send_cat(&format!("SWT{};FA;FB;", sw.swap_ab));
                             }
                             if widgets::pill_button(ui, "A=B", false, "Copy VFO A to VFO B")
                                 .clicked()
                             {
-                                self.send_cat("SWT13;FA;FB;");
+                                self.send_cat(&format!("SWT{};FA;FB;", sw.copy_ab));
                             }
                             if widgets::pill_button(
                                 ui,
@@ -3120,7 +3166,7 @@ The K3 cannot report its mic input, so a change made at the                     
                             )
                             .clicked()
                             {
-                                self.send_cat("SWH13;FT;FR;");
+                                self.send_cat(&format!("SWH{};FT;FR;", sw.split));
                             }
                         });
 
@@ -3128,7 +3174,7 @@ The K3 cannot report its mic input, so a change made at the                     
                         ui.horizontal(|ui| {
                             if widgets::pill_button(ui, "SPOT", false, "Spot tone (SPOT)").clicked()
                             {
-                                self.send_cat("SWT42;");
+                                self.send_cat(&format!("SWT{};", sw.spot));
                             }
                             // TUNE is press-and-hold on the K3; here it is click-on / click-off.
                             // It transmits a carrier at the PWR-knob level while on.
@@ -3145,17 +3191,22 @@ The K3 cannot report its mic input, so a change made at the                     
                                     self.send_cat("RX;");
                                     self.tune_on = false;
                                 } else {
-                                    self.send_cat("SWH16;");
+                                    self.send_cat(&format!("SWH{};", sw.tune));
                                     self.tune_on = true;
                                 }
                                 self.tune_seen_tx = false;
                             }
-                            // Sub receiver on/off (needs the KRX3 sub receiver in the K3)
+                            // Sub receiver on/off (needs the KRX3 sub receiver in the K3);
+                            // on the KX3 the same SB command is dual watch
                             if widgets::pill_button(
                                 ui,
-                                "SUB",
+                                if kx3 { "DUAL" } else { "SUB" },
                                 self.sub_on,
-                                "Sub receiver on/off (requires the K3 sub receiver)",
+                                if kx3 {
+                                    "Dual watch on/off"
+                                } else {
+                                    "Sub receiver on/off (requires the K3 sub receiver)"
+                                },
                             )
                             .clicked()
                             {
@@ -3193,13 +3244,12 @@ The K3 cannot report its mic input, so a change made at the                     
                     // Speakers: 1 or 2. Not highlighted: the K3 cannot report the setting, so
                     // the app only knows what it last sent.
                     let two = self.config.two_speakers;
-                    if widgets::pill_button(
+                    if k3 && widgets::pill_button(
                         ui,
                         "SPKRS",
                         false,
                         &format!(
-                            "{}
-The K3 cannot report its speaker setting, so a change made at                              the radio is not shown here.",
+                            "{}\nThe K3 cannot report its speaker setting, so a change made at the radio is not shown here.",
                             match two {
                                 Some(true) => "Last set from this app: 2 speakers. Click for 1.",
                                 Some(false) => "Last set from this app: 1 speaker. Click for 2.",
@@ -3309,7 +3359,10 @@ The K3 cannot report its speaker setting, so a change made at                   
                             self.config.save();
                         }
                     } else if ui
-                        .checkbox(&mut self.config.show_meters, "K3 Meters")
+                        .checkbox(
+                            &mut self.config.show_meters,
+                            format!("{} Meters", self.config.radio.name()),
+                        )
                         .changed()
                     {
                         self.sync_display_flags();

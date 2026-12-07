@@ -130,6 +130,10 @@ pub struct AppConfig {
     // Enter (with no text box focused) logs the QSO in N3FJP, in any mode.
     #[serde(default, alias = "cw_enter_logs")]
     pub enter_logs: bool,
+    // Which Elecraft radio is on the COM port: the KX3 takes the same CAT commands as the
+    // K3 but has different switch codes, menus and meter readings.
+    #[serde(default)]
+    pub radio: Radio,
 }
 
 fn default_serial() -> u32 {
@@ -240,8 +244,57 @@ impl Default for AppConfig {
             cw_serial_digits: default_serial_digits(),
             cw_serial_cut: false,
             enter_logs: false,
+            radio: Radio::K3,
         }
     }
+}
+
+/// The radio on the COM port.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Radio {
+    #[default]
+    K3,
+    KX3,
+}
+
+impl Radio {
+    pub fn label(self) -> &'static str {
+        match self {
+            Radio::K3 => "K3 / K3S",
+            Radio::KX3 => "KX3",
+        }
+    }
+
+    /// Short name for labels ("K3 LCD", "KX3 Meters").
+    pub fn name(self) -> &'static str {
+        match self {
+            Radio::K3 => "K3",
+            Radio::KX3 => "KX3",
+        }
+    }
+
+    /// Switch codes for SWT / SWH (K3 Table 7, KX3 Table 8 of the programmer's reference).
+    pub fn switches(self) -> Switches {
+        match self {
+            Radio::K3 => Switches { swap_ab: 11, copy_ab: 13, split: 13, spot: 42, tune: 16 },
+            Radio::KX3 => Switches { swap_ab: 24, copy_ab: 25, split: 25, spot: 28, tune: 16 },
+        }
+    }
+}
+
+/// SWT (tap) / SWH (hold) codes for the buttons this app presses.
+#[derive(Clone, Copy, Debug)]
+pub struct Switches {
+    /// A/B (tap)
+    pub swap_ab: u8,
+    /// A->B (tap)
+    pub copy_ab: u8,
+    /// SPLIT (hold)
+    pub split: u8,
+    /// SPOT (tap)
+    pub spot: u8,
+    /// TUNE (hold)
+    pub tune: u8,
 }
 
 /// What the bottom deck shows when a P3 is fitted.
@@ -256,7 +309,7 @@ impl DeckView {
     pub fn label(self) -> &'static str {
         match self {
             DeckView::None => "None",
-            DeckView::Meters => "K3 Meters",
+            DeckView::Meters => "Meters",
             DeckView::Lcd => "K3 LCD",
         }
     }
