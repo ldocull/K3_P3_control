@@ -258,6 +258,8 @@ struct ElecraftP3App {
     cw_note: Option<(String, Instant)>,
     // When N3FJP's serial number was last taken over (to spot a newer report)
     cw_serial_seen: Option<Instant>,
+    // Outcome of the last Enter-to-log (text, logged?, when), shown in the top bar
+    log_note: Option<(String, bool, Instant)>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
     // P3 fitted: video capture and P3 polling run only while this is set
@@ -411,6 +413,7 @@ impl ElecraftP3App {
             cw_last_call: String::new(),
             cw_note: None,
             cw_serial_seen: None,
+            log_note: None,
             cw_decode_active,
             meter_poll_active,
             p3_active,
@@ -645,7 +648,8 @@ impl ElecraftP3App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "Spots relayed by N3FJP over the N3FJP link (host / port in Setup).                          N3FJP's own DX Spotting filters apply first.",
+                        "Spots relayed by N3FJP over the N3FJP link (host / port in Setup). \
+                         N3FJP's own DX Spotting filters apply first.",
                     )
                     .small()
                     .weak(),
@@ -880,7 +884,8 @@ impl ElecraftP3App {
                                     "DATA (K3 data modes)",
                                 )
                                 .on_hover_text(
-                                    "On VFO A also sets the DATA sub-mode: DATA A for FT8 and                                      other sound-card modes, FSK D for RTTY, PSK D for PSK31",
+                                    "On VFO A also sets the DATA sub-mode: DATA A for FT8 and \
+                                     other sound-card modes, FSK D for RTTY, PSK D for PSK31",
                                 )
                                 .changed();
                         });
@@ -1904,6 +1909,10 @@ impl ElecraftP3App {
     }
 }
 
+/// N3FJP's Call box and (received) Name box, read for {CALL} and {NAME}.
+const N3_CALL_BOX: &str = "TXTENTRYCALL";
+const N3_NAME_BOX: &str = "TXTENTRYNAMER";
+
 /// The CW row's text and buttons, relative to egui's small size.
 const CW_BAR_SCALE: f32 = 1.25;
 
@@ -1919,6 +1928,56 @@ impl ElecraftP3App {
             self.rig_state.lock().unwrap().mode_a,
             Some(3) | Some(7) | Some(6) | Some(9)
         )
+    }
+
+    /// Enter logs the QSO in N3FJP: when turned on, the link is up and no text box or
+    /// dialog is taking the key. Any mode.
+    fn enter_log_frame(&mut self, ctx: &egui::Context) {
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+        if enter
+            && self.config.enter_logs
+            && self.n3fjp.is_connected()
+            && self.freq_dialog.is_none()
+            && ctx.memory(|m| m.focused().is_none())
+            && self.n3fjp.enter_qso()
+        {
+            self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
+        }
+        if let Some(n) = self.n3fjp.take_enter_result() {
+            self.log_note = Some(if n > 0 {
+                ("✔ Logged".to_string(), true, Instant::now())
+            } else {
+                ("Not logged: see N3FJP".to_string(), false, Instant::now())
+            });
+        }
+    }
+
+    /// "Enter logs QSO" in the top bar, with the outcome of the last Enter beside it.
+    fn enter_log_toggle(&mut self, ui: &mut egui::Ui) {
+        let connected = self.n3fjp.is_connected();
+        if let Some((note, ok, at)) = &self.log_note {
+            if at.elapsed() < Duration::from_secs(4) {
+                let col = if *ok {
+                    egui::Color32::from_rgb(90, 200, 120)
+                } else {
+                    egui::Color32::from_rgb(230, 160, 40)
+                };
+                ui.label(egui::RichText::new(note.as_str()).small().color(col));
+            }
+        }
+        let r = ui
+            .add_enabled(
+                connected,
+                egui::Checkbox::new(&mut self.config.enter_logs, "Enter logs QSO"),
+            )
+            .on_hover_text(
+                "Enter in this window (when no text box is being typed in) logs the contact \
+                 in N3FJP, as if Enter were pressed there. Any mode.",
+            )
+            .on_disabled_hover_text("Needs the N3FJP link (Setup)");
+        if r.changed() {
+            self.config.save();
+        }
     }
 
     fn cw_set_note(&mut self, note: &str) {
@@ -1939,16 +1998,16 @@ impl ElecraftP3App {
             self.cw_set_note("Messages are sent in CW or DATA mode");
             return;
         }
-        if cw::needs_call(&m.text) && self.n3fjp.is_connected() {
-            self.n3fjp.request_call_field();
+        if (cw::needs_call(&m.text) || cw::needs_name(&m.text)) && self.n3fjp.is_connected() {
+            self.n3fjp.request_fields(&[N3_CALL_BOX, N3_NAME_BOX]);
             self.cw_waiting_call = Some((m.text, Instant::now()));
             return;
         }
         let call = self.cw_last_call.clone();
-        self.cw_send_text(&m.text, &call);
+        self.cw_send_text(&m.text, &call, "");
     }
 
-    fn cw_send_text(&mut self, template: &str, call: &str) {
+    fn cw_send_text(&mut self, template: &str, call: &str, name: &str) {
         if cw::needs_call(template) && call.trim().is_empty() {
             self.cw_set_note("No call to send for {CALL}: put one in N3FJP's Call field");
         }
@@ -1957,7 +2016,14 @@ impl ElecraftP3App {
             self.config.cw_serial_digits,
             self.config.cw_serial_cut,
         );
-        let text = cw::expand(template, &self.config.cw_my_call, call, &nr);
+        let name = cw::first_name(name);
+        let tokens = cw::Tokens {
+            my_call: &self.config.cw_my_call,
+            call,
+            nr: &nr,
+            name: &name,
+        };
+        let text = cw::expand(template, &tokens);
         self.cw.enqueue(&text);
     }
 
@@ -2040,21 +2106,31 @@ impl ElecraftP3App {
             self.config.save();
         }
 
-        // A {CALL} message waiting for N3FJP's Call field
+        // A {CALL} / {NAME} message waiting for N3FJP's Call and Name boxes
         if let Some((template, asked)) = self.cw_waiting_call.clone() {
-            let fresh = self.n3fjp.call_field().filter(|(_, t)| *t >= asked);
-            if let Some((call, _)) = fresh {
-                if !call.is_empty() {
-                    self.cw_last_call = call.clone();
-                }
+            let fresh = |box_name: &str| {
+                self.n3fjp
+                    .field(box_name)
+                    .filter(|(_, t)| *t >= asked)
+                    .map(|(v, _)| v)
+            };
+            let call = fresh(N3_CALL_BOX);
+            let name = fresh(N3_NAME_BOX);
+            let have_all = call.is_some() && (name.is_some() || !cw::needs_name(&template));
+            if have_all || asked.elapsed() >= CW_CALL_WAIT {
                 self.cw_waiting_call = None;
-                self.cw_send_text(&template, &call);
-            } else if asked.elapsed() >= CW_CALL_WAIT {
-                self.cw_waiting_call = None;
-                let call = self.cw_last_call.clone();
-                self.cw_send_text(&template, &call);
+                let call = match call.map(|c| c.to_uppercase()) {
+                    Some(c) if !c.is_empty() => {
+                        self.cw_last_call = c.clone();
+                        c
+                    }
+                    _ => self.cw_last_call.clone(),
+                };
+                // An empty or unanswered Name box sends nothing for {NAME}
+                self.cw_send_text(&template, &call, &name.unwrap_or_default());
             }
         }
+
 
         // Feed the K3
         let (replies, full) = {
@@ -2338,7 +2414,8 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new(
                         "{MYCALL} = your call, {CALL} = the call in N3FJP's Call field (or the \
-                         last spot double-clicked), {NR} = the serial number. Prosigns: = BT, + AR, ( KN, * SK, % AS, \
+                         last spot double-clicked), {NR} = the serial number, {NAME} or {OP} = the \
+                         first word of N3FJP's Name box (nothing if it is empty). Prosigns: = BT, + AR, ( KN, * SK, % AS, \
                          ! VE. The K3 sends at its keyer speed; touching the paddle or Esc \
                          stops it. Messages go out in CW mode, and in DATA mode as RTTY / \
                          PSK31 text.",
@@ -3244,6 +3321,7 @@ The K3 cannot report its speaker setting, so a change made at                   
                         self.spots_menu(ui);
                     }
                     self.lightning_menu(ui);
+                    self.enter_log_toggle(ui);
 
                     if ui
                         .selectable_label(self.station.is_open(), " Antennas ")
@@ -3810,6 +3888,7 @@ The K3 cannot report its speaker setting, so a change made at                   
         self.poll_lightning(ctx);
         self.show_lightning_popup(ctx);
         self.cw_frame(ctx);
+        self.enter_log_frame(ctx);
         self.show_cw_settings_window(ctx);
         self.show_cw_type_window(ctx);
 

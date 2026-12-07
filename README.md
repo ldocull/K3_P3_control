@@ -197,6 +197,9 @@ as N3FJP's rig interface.
   sends the CW (see **CW messages and keyboard** below).
 - N3FJP relays its DX spots, F-keys pressed in N3FJP send this app's CW messages, and the
   contest serial number follows N3FJP's.
+- **Enter logs QSO** (top bar, needs the link): Enter in this window logs the contact in
+  N3FJP, as if Enter were pressed there, in any mode. It is ignored while a text box is
+  being typed in, and `✔ Logged` or `Not logged` shows briefly beside the checkbox.
 
 **DX spot flags**: spots appear as flags across the panadapter. They can come from three
 feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
@@ -268,6 +271,9 @@ the K3's own keyer sends it at its keyer speed, and touching the paddle stops it
   otherwise goes up by one for each QSO logged in N3FJP; **+** steps it by hand. Drag or
   type to set it; **CW messages…** has **Reset to 1**, the digits to send (`7`, `007` or
   `0007`) and cut numbers (`T` for 0, `N` for 9).
+- `{NAME}` (or `{OP}`) sends the first word of N3FJP's Name box, read as the key is
+  pressed (so the name N3FJP looked up on QRZ.com for a double-clicked spot), or nothing
+  if the box is empty.
 - Prosigns: `=` BT, `+` AR, `(` KN, `*` SK, `%` AS, `!` VE.
 - **F12** opens the CW keyboard: type, and each word goes out as you finish it with a
   space; **Enter** sends the rest. Sent text shows grey, text still to go green.

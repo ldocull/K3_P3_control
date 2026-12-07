@@ -127,6 +127,9 @@ pub struct AppConfig {
     pub cw_serial_digits: u8,
     #[serde(default)]
     pub cw_serial_cut: bool,
+    // Enter (with no text box focused) logs the QSO in N3FJP, in any mode.
+    #[serde(default, alias = "cw_enter_logs")]
+    pub enter_logs: bool,
 }
 
 fn default_serial() -> u32 {
@@ -236,6 +239,7 @@ impl Default for AppConfig {
             cw_serial: default_serial(),
             cw_serial_digits: default_serial_digits(),
             cw_serial_cut: false,
+            enter_logs: false,
         }
     }
 }
