@@ -49,10 +49,25 @@ pub fn default_macros() -> Vec<CwMacro> {
     .collect()
 }
 
-/// Fill in `{MYCALL}`, `{CALL}` and `{NR}` (either case).
-pub fn expand(template: &str, my_call: &str, call: &str, nr: &str) -> String {
+/// Values for the tokens in a message.
+pub struct Tokens<'a> {
+    pub my_call: &'a str,
+    pub call: &'a str,
+    pub nr: &'a str,
+    /// The other operator's name ({NAME} or {OP}).
+    pub name: &'a str,
+}
+
+/// Fill in `{MYCALL}`, `{CALL}`, `{NR}` and `{NAME}` / `{OP}` (either case).
+pub fn expand(template: &str, t: &Tokens) -> String {
     let mut out = template.to_string();
-    for (token, value) in [("{MYCALL}", my_call), ("{CALL}", call), ("{NR}", nr)] {
+    for (token, value) in [
+        ("{MYCALL}", t.my_call),
+        ("{CALL}", t.call),
+        ("{NR}", t.nr),
+        ("{NAME}", t.name),
+        ("{OP}", t.name),
+    ] {
         while let Some(i) = out.to_ascii_uppercase().find(token) {
             out.replace_range(i..i + token.len(), value.trim());
         }
@@ -79,6 +94,16 @@ pub fn format_serial(nr: u32, digits: u8, cut: bool) -> String {
 
 pub fn needs_call(template: &str) -> bool {
     template.to_ascii_uppercase().contains("{CALL}")
+}
+
+pub fn needs_name(template: &str) -> bool {
+    let u = template.to_ascii_uppercase();
+    u.contains("{NAME}") || u.contains("{OP}")
+}
+
+/// The name as sent on CW: its first word ("Larry O'Cull" -> "Larry"), or empty.
+pub fn first_name(full: &str) -> String {
+    full.split_whitespace().next().unwrap_or("").to_string()
 }
 
 /// Text as the K3 should get it: upper case, single spaces, only characters that are safe
@@ -242,8 +267,24 @@ mod tests {
     fn cleaning_and_tokens() {
         assert_eq!(clean("cq  de wr9r; <test> @ k\n"), "CQ DE WR9R TEST K ");
         assert_eq!(clean("tu = 73 *"), "TU = 73 *");
-        let t = expand("{CALL} de {mycall} k {nr}", "WR9R", " k1abc ", "007");
-        assert_eq!(t, "k1abc de WR9R k 007");
+        let tokens = Tokens {
+            my_call: "WR9R",
+            call: " k1abc ",
+            nr: "007",
+            name: "Bob",
+        };
+        let t = expand("{CALL} de {mycall} k {nr} {name} {op}", &tokens);
+        assert_eq!(t, "k1abc de WR9R k 007 Bob Bob");
+        assert!(needs_name("tnx {Name}") && needs_name("GM {OP}") && !needs_name("CQ"));
+        assert_eq!(first_name("Larry O'Cull"), "Larry");
+        assert_eq!(first_name("  "), "");
+        let empty = Tokens {
+            my_call: "WR9R",
+            call: "K1ABC",
+            nr: "1",
+            name: "",
+        };
+        assert_eq!(clean(&expand("GM {NAME} UR 599", &empty)), "GM UR 599");
         assert_eq!(format_serial(7, 3, false), "007");
         assert_eq!(format_serial(1234, 3, false), "1234");
         assert_eq!(format_serial(90, 3, true), "TNT");

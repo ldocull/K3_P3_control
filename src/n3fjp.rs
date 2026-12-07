@@ -18,7 +18,7 @@ use crate::comms::{RigState, SerialCmd};
 use crate::rigctl::{band_of_hz, push_log};
 use crate::spots::{self, SpotList};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     sync::{
@@ -59,8 +59,10 @@ struct N3Input {
     // Report F-key presses in N3FJP (SETKEYBOARDSTATE 1)
     fkeys: Arc<AtomicBool>,
     keys: Arc<Mutex<VecDeque<String>>>,
-    // N3FJP's Call field, and when it was read
-    call_field: Arc<Mutex<Option<(String, Instant)>>>,
+    // N3FJP's text boxes as last read (control name in upper case -> value, when read)
+    fields: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    // Answer to the last ENTER (records added: 1 logged, 0 not), and when
+    enter_result: Arc<Mutex<Option<(u32, Instant)>>>,
     // QSOs logged in N3FJP (ENTEREVENT) not yet taken by the app
     logged: Arc<Mutex<u32>>,
     // N3FJP's next serial number to send (contest programs), and when it said so
@@ -167,13 +169,46 @@ impl N3fjpLink {
         self.n3.keys.lock().unwrap().drain(..).collect()
     }
 
-    /// Ask N3FJP for its Call field; the answer shows up in `call_field`.
-    pub fn request_call_field(&self) {
+    /// Ask N3FJP for the contents of these text boxes (e.g. "TXTENTRYCALL"); the answers
+    /// show up in `field`.
+    pub fn request_fields(&self, controls: &[&str]) {
         if self.is_connected() {
-            self.outbox.lock().unwrap().push_back(
-                "<CMD><READ><CONTROL>TXTENTRYCALL</CONTROL></CMD>\r\n".to_string(),
-            );
+            let mut q = self.outbox.lock().unwrap();
+            for c in controls {
+                q.push_back(format!(
+                    "<CMD><READ><CONTROL>{}</CONTROL></CMD>\r\n",
+                    c.to_ascii_uppercase()
+                ));
+            }
         }
+    }
+
+    /// A text box as last read, and when.
+    pub fn field(&self, control: &str) -> Option<(String, Instant)> {
+        self.n3
+            .fields
+            .lock()
+            .unwrap()
+            .get(&control.to_ascii_uppercase())
+            .cloned()
+    }
+
+    /// Log the QSO in N3FJP, as if Enter were pressed there. The outcome comes back
+    /// through `take_enter_result`.
+    pub fn enter_qso(&self) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        self.outbox
+            .lock()
+            .unwrap()
+            .push_back("<CMD><ACTION><VALUE>ENTER</VALUE></CMD>\r\n".to_string());
+        true
+    }
+
+    /// N3FJP's answer to the last ENTER, once: records added (1 logged, 0 not).
+    pub fn take_enter_result(&self) -> Option<u32> {
+        self.n3.enter_result.lock().unwrap().take().map(|(n, _)| n)
     }
 
     /// QSOs logged in N3FJP since the last call.
@@ -195,11 +230,6 @@ impl N3fjpLink {
                 nr
             ));
         }
-    }
-
-    /// N3FJP's Call field as last read, and when.
-    pub fn call_field(&self) -> Option<(String, Instant)> {
-        self.n3.call_field.lock().unwrap().clone()
     }
 
     pub fn log_lines(&self) -> Vec<String> {
@@ -498,10 +528,21 @@ fn handle_message(msg: &str, sh: &Shared) {
             }
         }
         "READRESPONSE" => {
-            if tag(msg, "CONTROL").is_some_and(|c| c.eq_ignore_ascii_case("TXTENTRYCALL")) {
-                let call = tag(msg, "VALUE").unwrap_or("").trim().to_uppercase();
-                *sh.n3.call_field.lock().unwrap() = Some((call, Instant::now()));
+            if let Some(control) = tag(msg, "CONTROL") {
+                let value = tag(msg, "VALUE").unwrap_or("").trim().to_string();
+                sh.n3
+                    .fields
+                    .lock()
+                    .unwrap()
+                    .insert(control.to_ascii_uppercase(), (value, Instant::now()));
             }
+        }
+        "ENTERRESPONSE" => {
+            let n = tag(msg, "VALUE")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            push_log(&sh.log, format!("<- ENTERRESPONSE {}", n));
+            *sh.n3.enter_result.lock().unwrap() = Some((n, Instant::now()));
         }
         "CALLTABEVENT" => {
             let call = tag(msg, "CALL").unwrap_or("?");

@@ -89,6 +89,8 @@ pub struct RigState {
     pub is_tx: bool,
     pub s_meter_bars: f32,
     pub pwr_bars: f32,
+    // Transmit power in watts (K3: BG bars x 10; KX3: PO; in tenths of a watt)
+    pub pwr_watts: f32,
     pub swr_val: f32,
 
     // CW / Data Text Decode buffer (TB;)
@@ -140,6 +142,7 @@ impl Default for RigState {
             is_tx: false,
             s_meter_bars: 0.0,
             pwr_bars: 0.0,
+            pwr_watts: 0.0,
             swr_val: 1.0,
             cw_text: String::new(),
             ant: None,
@@ -249,6 +252,8 @@ pub fn serial_worker(
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: poll its front-panel annunciators (AN / GT / PA / RA / BW)
     lcd_active: Arc<AtomicBool>,
+    // The radio is a KX3: no TM, no R/T flag in BG (TX from TQ), power from PO
+    kx3_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 ) {
     let re_fa = Regex::new(r"FA0[^;]*;").unwrap();
@@ -283,6 +288,8 @@ pub fn serial_worker(
     let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
     let re_ks = Regex::new(r"^KS(\d{3});").unwrap();
     let re_ky = Regex::new(r"^KY([0-2]);").unwrap();
+    // KX3 power output, tenths of a watt
+    let re_po = Regex::new(r"^PO(\d{3});").unwrap();
 
     let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
         let mut p = serialport::new(name, rate)
@@ -431,21 +438,40 @@ pub fn serial_worker(
                             st.is_tx = tx;
                             if !tx {
                                 st.pwr_bars = 0.0;
+                                st.pwr_watts = 0.0;
                                 st.swr_val = 1.0;
                             }
                         } else if let Some(m) = re_bg.find(&msg) {
                             let s = m.as_str();
-                            let tx = s.contains('T');
                             let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
                             let val = digits.parse::<f32>().unwrap_or(0.0);
-                            changed |= st.is_tx != tx;
-                            st.is_tx = tx;
-                            if tx {
-                                st.pwr_bars = val;
+                            if kx3_active.load(Ordering::Relaxed) {
+                                // KX3: BGnn; with no R/T flag. TX comes from TQ; power from PO.
+                                if !st.is_tx {
+                                    st.s_meter_bars = val;
+                                }
                             } else {
-                                st.s_meter_bars = val;
-                                st.pwr_bars = 0.0;
-                                st.swr_val = 1.0;
+                                let tx = s.contains('T');
+                                changed |= st.is_tx != tx;
+                                st.is_tx = tx;
+                                if tx {
+                                    st.pwr_bars = val;
+                                    st.pwr_watts = val * 10.0;
+                                } else {
+                                    st.s_meter_bars = val;
+                                    st.pwr_bars = 0.0;
+                                    st.pwr_watts = 0.0;
+                                    st.swr_val = 1.0;
+                                }
+                            }
+                        } else if let Some(c) = re_po.captures(&msg) {
+                            // POnnn; = KX3 output power in tenths of a watt
+                            if let Ok(v) = c[1].parse::<f32>() {
+                                if st.is_tx {
+                                    st.pwr_watts = v / 10.0;
+                                    // The LCD's RF bargraph: about one bar per watt
+                                    st.pwr_bars = v / 10.0;
+                                }
                             }
                         } else if let Some(m) = re_sw.find(&msg) {
                             let s = m.as_str();
@@ -660,11 +686,14 @@ pub fn serial_worker(
             port_was_open = true;
             prev_tx = is_tx;
 
+            let kx3 = kx3_active.load(Ordering::Relaxed);
             let tx_poll: Option<(Duration, &[u8])> = if meters_active {
-                if is_tx {
-                    Some((METER_STEP, b"BG;SW;" as &[u8]))
-                } else {
-                    Some((METER_STEP_RX, b"BG;" as &[u8]))
+                match (kx3, is_tx) {
+                    (false, true) => Some((METER_STEP, b"BG;SW;" as &[u8])),
+                    (false, false) => Some((METER_STEP_RX, b"BG;" as &[u8])),
+                    // KX3: BG carries no TX flag, so TQ goes with every meter read
+                    (true, true) => Some((METER_STEP, b"TQ;PO;SW;" as &[u8])),
+                    (true, false) => Some((METER_STEP_RX, b"TQ;BG;" as &[u8])),
                 }
             } else if active {
                 Some((ACTIVE_TX_STEP, b"TQ;" as &[u8]))
@@ -678,7 +707,8 @@ pub fn serial_worker(
                     // SWR/RF meter mode (in CMP/ALC mode it gives ALC). Select SWR/RF (TM0;)
                     // ahead of the first read after the meters go on, the port opens, or TX
                     // starts. TM0; is a SET, so the rig sends no reply.
-                    let tm0: &[u8] = if meters_active && !tm0_sent {
+                    // (The KX3 has no TM; its meter reads come from PO / SW instead.)
+                    let tm0: &[u8] = if meters_active && !tm0_sent && !kx3 {
                         tm0_sent = true;
                         b"TM0;"
                     } else {

@@ -23,7 +23,7 @@ mod video;
 mod widgets;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, DeckView, VERSION};
+use config::{AppConfig, DeckView, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -258,12 +258,16 @@ struct ElecraftP3App {
     cw_note: Option<(String, Instant)>,
     // When N3FJP's serial number was last taken over (to spot a newer report)
     cw_serial_seen: Option<Instant>,
+    // Outcome of the last Enter-to-log (text, logged?, when), shown in the top bar
+    log_note: Option<(String, bool, Instant)>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
     // P3 fitted: video capture and P3 polling run only while this is set
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: the serial worker polls its annunciators
     lcd_active: Arc<AtomicBool>,
+    // The radio is a KX3 (different meter reads; see comms::serial_worker)
+    kx3_active: Arc<AtomicBool>,
 
     // Meter Smoothing & Peak-Hold Ballistics
     meters: MeterBallistics,
@@ -292,6 +296,7 @@ impl ElecraftP3App {
         let meter_poll_active = Arc::new(AtomicBool::new(config.meters_polled()));
         let p3_active = Arc::new(AtomicBool::new(config.p3_present));
         let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
+        let kx3_active = Arc::new(AtomicBool::new(config.radio == Radio::KX3));
         let rig_state = Arc::new(Mutex::new(RigState::default()));
         let (serial_tx, serial_rx) = mpsc::channel::<SerialCmd>();
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>();
@@ -313,6 +318,7 @@ impl ElecraftP3App {
         let meter_poll_clone = Arc::clone(&meter_poll_active);
         let p3_serial = Arc::clone(&p3_active);
         let lcd_serial = Arc::clone(&lcd_active);
+        let kx3_serial = Arc::clone(&kx3_active);
         let init_port = config.comm_port.clone();
         let init_rate = config.comm_rate;
 
@@ -326,6 +332,7 @@ impl ElecraftP3App {
                 meter_poll_clone,
                 p3_serial,
                 lcd_serial,
+                kx3_serial,
                 run_serial,
             );
         });
@@ -411,10 +418,12 @@ impl ElecraftP3App {
             cw_last_call: String::new(),
             cw_note: None,
             cw_serial_seen: None,
+            log_note: None,
             cw_decode_active,
             meter_poll_active,
             p3_active,
             lcd_active,
+            kx3_active,
             meters: MeterBallistics::new(),
             l_slider_ready: false,
             r_slider_ready: false,
@@ -645,7 +654,8 @@ impl ElecraftP3App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "Spots relayed by N3FJP over the N3FJP link (host / port in Setup).                          N3FJP's own DX Spotting filters apply first.",
+                        "Spots relayed by N3FJP over the N3FJP link (host / port in Setup). \
+                         N3FJP's own DX Spotting filters apply first.",
                     )
                     .small()
                     .weak(),
@@ -880,7 +890,8 @@ impl ElecraftP3App {
                                     "DATA (K3 data modes)",
                                 )
                                 .on_hover_text(
-                                    "On VFO A also sets the DATA sub-mode: DATA A for FT8 and                                      other sound-card modes, FSK D for RTTY, PSK D for PSK31",
+                                    "On VFO A also sets the DATA sub-mode: DATA A for FT8 and \
+                                     other sound-card modes, FSK D for RTTY, PSK D for PSK31",
                                 )
                                 .changed();
                         });
@@ -929,6 +940,7 @@ impl ElecraftP3App {
         }
         let mut open = true;
         let mut p3_changed = false;
+        let mut radio_changed = false;
         egui::Window::new("Setup")
             .open(&mut open)
             .collapsible(false)
@@ -941,6 +953,26 @@ impl ElecraftP3App {
                     .num_columns(2)
                     .spacing([10.0, 6.0])
                     .show(ui, |ui| {
+                        ui.label("Radio:");
+                        let before = self.config.radio;
+                        egui::ComboBox::from_id_salt("radio_combo")
+                            .width(90.0)
+                            .selected_text(self.config.radio.label())
+                            .show_ui(ui, |ui| {
+                                for r in [Radio::K3, Radio::KX3] {
+                                    ui.selectable_value(&mut self.config.radio, r, r.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "KX3: its own switch codes, power from PO (0-15 W meter), \
+                                 dual watch in place of SUB, and no MIC/LINE or SPKRS buttons.",
+                            );
+                        if self.config.radio != before {
+                            radio_changed = true;
+                        }
+                        ui.end_row();
+
                         ui.label("Video source:");
                         egui::ComboBox::from_id_salt("vid_combo")
                             .width(70.0)
@@ -1219,6 +1251,11 @@ impl ElecraftP3App {
         if p3_changed {
             self.apply_p3_present();
         }
+        if radio_changed {
+            // Takes effect at once: meter reads, switch codes and buttons follow the setting
+            self.sync_display_flags();
+            self.config.save();
+        }
     }
 
     /// Switch between the P3 panadapter and the K3 display (no P3) right away.
@@ -1243,6 +1280,8 @@ impl ElecraftP3App {
     fn sync_display_flags(&self) {
         self.meter_poll_active
             .store(self.config.meters_polled(), Ordering::Relaxed);
+        self.kx3_active
+            .store(self.config.radio == Radio::KX3, Ordering::Relaxed);
         let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
         if self.config.lcd_shown() && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
@@ -1904,6 +1943,10 @@ impl ElecraftP3App {
     }
 }
 
+/// N3FJP's Call box and (received) Name box, read for {CALL} and {NAME}.
+const N3_CALL_BOX: &str = "TXTENTRYCALL";
+const N3_NAME_BOX: &str = "TXTENTRYNAMER";
+
 /// The CW row's text and buttons, relative to egui's small size.
 const CW_BAR_SCALE: f32 = 1.25;
 
@@ -1919,6 +1962,56 @@ impl ElecraftP3App {
             self.rig_state.lock().unwrap().mode_a,
             Some(3) | Some(7) | Some(6) | Some(9)
         )
+    }
+
+    /// Enter logs the QSO in N3FJP: when turned on, the link is up and no text box or
+    /// dialog is taking the key. Any mode.
+    fn enter_log_frame(&mut self, ctx: &egui::Context) {
+        let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+        if enter
+            && self.config.enter_logs
+            && self.n3fjp.is_connected()
+            && self.freq_dialog.is_none()
+            && ctx.memory(|m| m.focused().is_none())
+            && self.n3fjp.enter_qso()
+        {
+            self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
+        }
+        if let Some(n) = self.n3fjp.take_enter_result() {
+            self.log_note = Some(if n > 0 {
+                ("✔ Logged".to_string(), true, Instant::now())
+            } else {
+                ("Not logged: see N3FJP".to_string(), false, Instant::now())
+            });
+        }
+    }
+
+    /// "Enter logs QSO" in the top bar, with the outcome of the last Enter beside it.
+    fn enter_log_toggle(&mut self, ui: &mut egui::Ui) {
+        let connected = self.n3fjp.is_connected();
+        if let Some((note, ok, at)) = &self.log_note {
+            if at.elapsed() < Duration::from_secs(4) {
+                let col = if *ok {
+                    egui::Color32::from_rgb(90, 200, 120)
+                } else {
+                    egui::Color32::from_rgb(230, 160, 40)
+                };
+                ui.label(egui::RichText::new(note.as_str()).small().color(col));
+            }
+        }
+        let r = ui
+            .add_enabled(
+                connected,
+                egui::Checkbox::new(&mut self.config.enter_logs, "Enter logs QSO"),
+            )
+            .on_hover_text(
+                "Enter in this window (when no text box is being typed in) logs the contact \
+                 in N3FJP, as if Enter were pressed there. Any mode.",
+            )
+            .on_disabled_hover_text("Needs the N3FJP link (Setup)");
+        if r.changed() {
+            self.config.save();
+        }
     }
 
     fn cw_set_note(&mut self, note: &str) {
@@ -1939,16 +2032,16 @@ impl ElecraftP3App {
             self.cw_set_note("Messages are sent in CW or DATA mode");
             return;
         }
-        if cw::needs_call(&m.text) && self.n3fjp.is_connected() {
-            self.n3fjp.request_call_field();
+        if (cw::needs_call(&m.text) || cw::needs_name(&m.text)) && self.n3fjp.is_connected() {
+            self.n3fjp.request_fields(&[N3_CALL_BOX, N3_NAME_BOX]);
             self.cw_waiting_call = Some((m.text, Instant::now()));
             return;
         }
         let call = self.cw_last_call.clone();
-        self.cw_send_text(&m.text, &call);
+        self.cw_send_text(&m.text, &call, "");
     }
 
-    fn cw_send_text(&mut self, template: &str, call: &str) {
+    fn cw_send_text(&mut self, template: &str, call: &str, name: &str) {
         if cw::needs_call(template) && call.trim().is_empty() {
             self.cw_set_note("No call to send for {CALL}: put one in N3FJP's Call field");
         }
@@ -1957,7 +2050,14 @@ impl ElecraftP3App {
             self.config.cw_serial_digits,
             self.config.cw_serial_cut,
         );
-        let text = cw::expand(template, &self.config.cw_my_call, call, &nr);
+        let name = cw::first_name(name);
+        let tokens = cw::Tokens {
+            my_call: &self.config.cw_my_call,
+            call,
+            nr: &nr,
+            name: &name,
+        };
+        let text = cw::expand(template, &tokens);
         self.cw.enqueue(&text);
     }
 
@@ -2040,21 +2140,31 @@ impl ElecraftP3App {
             self.config.save();
         }
 
-        // A {CALL} message waiting for N3FJP's Call field
+        // A {CALL} / {NAME} message waiting for N3FJP's Call and Name boxes
         if let Some((template, asked)) = self.cw_waiting_call.clone() {
-            let fresh = self.n3fjp.call_field().filter(|(_, t)| *t >= asked);
-            if let Some((call, _)) = fresh {
-                if !call.is_empty() {
-                    self.cw_last_call = call.clone();
-                }
+            let fresh = |box_name: &str| {
+                self.n3fjp
+                    .field(box_name)
+                    .filter(|(_, t)| *t >= asked)
+                    .map(|(v, _)| v)
+            };
+            let call = fresh(N3_CALL_BOX);
+            let name = fresh(N3_NAME_BOX);
+            let have_all = call.is_some() && (name.is_some() || !cw::needs_name(&template));
+            if have_all || asked.elapsed() >= CW_CALL_WAIT {
                 self.cw_waiting_call = None;
-                self.cw_send_text(&template, &call);
-            } else if asked.elapsed() >= CW_CALL_WAIT {
-                self.cw_waiting_call = None;
-                let call = self.cw_last_call.clone();
-                self.cw_send_text(&template, &call);
+                let call = match call.map(|c| c.to_uppercase()) {
+                    Some(c) if !c.is_empty() => {
+                        self.cw_last_call = c.clone();
+                        c
+                    }
+                    _ => self.cw_last_call.clone(),
+                };
+                // An empty or unanswered Name box sends nothing for {NAME}
+                self.cw_send_text(&template, &call, &name.unwrap_or_default());
             }
         }
+
 
         // Feed the K3
         let (replies, full) = {
@@ -2338,7 +2448,8 @@ impl ElecraftP3App {
                 ui.label(
                     egui::RichText::new(
                         "{MYCALL} = your call, {CALL} = the call in N3FJP's Call field (or the \
-                         last spot double-clicked), {NR} = the serial number. Prosigns: = BT, + AR, ( KN, * SK, % AS, \
+                         last spot double-clicked), {NR} = the serial number, {NAME} or {OP} = the \
+                         first word of N3FJP's Name box (nothing if it is empty). Prosigns: = BT, + AR, ( KN, * SK, % AS, \
                          ! VE. The K3 sends at its keyer speed; touching the paddle or Esc \
                          stops it. Messages go out in CW mode, and in DATA mode as RTTY / \
                          PSK31 text.",
@@ -2859,7 +2970,7 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 2. Sync polled rig state into UI controls
-        let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, swr_val, cw_text) = {
+        let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, pwr_watts, swr_val, cw_text) = {
             let mut state = self.rig_state.lock().unwrap();
             if Instant::now() >= self.ignore_poll_until {
                 if let Some(bid) = state.band_id.take() {
@@ -2911,13 +3022,18 @@ impl eframe::App for ElecraftP3App {
                 state.is_tx,
                 state.s_meter_bars,
                 state.pwr_bars,
+                state.pwr_watts,
                 state.swr_val,
                 state.cw_text.clone(),
             )
         };
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
-        let readings = self.meters.update(is_tx, s_bars, pwr_bars, swr_val);
+        self.meters.full_scale_w = match self.config.radio {
+            Radio::K3 => meters::K3_FULL_SCALE_W,
+            Radio::KX3 => meters::KX3_FULL_SCALE_W,
+        };
+        let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
         let live = Live {
             freq,
             freq_b,
@@ -2951,12 +3067,18 @@ impl eframe::App for ElecraftP3App {
                     // Centre the whole group: MIC button, 2 cards, a 3-button-wide column,
                     // SPKR button, and the gaps between them
                     let gap = ui.spacing().item_spacing.x;
-                    let group_w = 2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap;
+                    // (The KX3 has no MIC/LINE or SPKRS menu entries, so those two go.)
+                    let k3 = self.config.radio == Radio::K3;
+                    let group_w = if k3 {
+                        2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
+                    } else {
+                        2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap
+                    };
                     ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
-                    if widgets::pill_button(
+                    if k3 && widgets::pill_button(
                         ui,
                         match line_in {
                             Some(true) => "LINE",
@@ -2965,8 +3087,7 @@ impl eframe::App for ElecraftP3App {
                         },
                         line_in == Some(true),
                         &format!(
-                            "{}
-The K3 cannot report its mic input, so a change made at the                              radio is not shown here.",
+                            "{}\nThe K3 cannot report its mic input, so a change made at the radio is not shown here.",
                             match line_in {
                                 Some(true) => "Last set from this app: LINE IN. Click for the mic.",
                                 Some(false) => "Last set from this app: MIC. Click for LINE IN.",
@@ -3020,6 +3141,8 @@ The K3 cannot report its mic input, so a change made at the                     
                     }
 
                     // Two rows of buttons between the VFO cards
+                    let sw = self.config.radio.switches();
+                    let kx3 = self.config.radio == Radio::KX3;
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
@@ -3028,12 +3151,12 @@ The K3 cannot report its mic input, so a change made at the                     
                             if widgets::pill_button(ui, "A/B", false, "Swap VFO A and VFO B")
                                 .clicked()
                             {
-                                self.send_cat("SWT11;FA;FB;");
+                                self.send_cat(&format!("SWT{};FA;FB;", sw.swap_ab));
                             }
                             if widgets::pill_button(ui, "A=B", false, "Copy VFO A to VFO B")
                                 .clicked()
                             {
-                                self.send_cat("SWT13;FA;FB;");
+                                self.send_cat(&format!("SWT{};FA;FB;", sw.copy_ab));
                             }
                             if widgets::pill_button(
                                 ui,
@@ -3043,7 +3166,7 @@ The K3 cannot report its mic input, so a change made at the                     
                             )
                             .clicked()
                             {
-                                self.send_cat("SWH13;FT;FR;");
+                                self.send_cat(&format!("SWH{};FT;FR;", sw.split));
                             }
                         });
 
@@ -3051,7 +3174,7 @@ The K3 cannot report its mic input, so a change made at the                     
                         ui.horizontal(|ui| {
                             if widgets::pill_button(ui, "SPOT", false, "Spot tone (SPOT)").clicked()
                             {
-                                self.send_cat("SWT42;");
+                                self.send_cat(&format!("SWT{};", sw.spot));
                             }
                             // TUNE is press-and-hold on the K3; here it is click-on / click-off.
                             // It transmits a carrier at the PWR-knob level while on.
@@ -3068,17 +3191,22 @@ The K3 cannot report its mic input, so a change made at the                     
                                     self.send_cat("RX;");
                                     self.tune_on = false;
                                 } else {
-                                    self.send_cat("SWH16;");
+                                    self.send_cat(&format!("SWH{};", sw.tune));
                                     self.tune_on = true;
                                 }
                                 self.tune_seen_tx = false;
                             }
-                            // Sub receiver on/off (needs the KRX3 sub receiver in the K3)
+                            // Sub receiver on/off (needs the KRX3 sub receiver in the K3);
+                            // on the KX3 the same SB command is dual watch
                             if widgets::pill_button(
                                 ui,
-                                "SUB",
+                                if kx3 { "DUAL" } else { "SUB" },
                                 self.sub_on,
-                                "Sub receiver on/off (requires the K3 sub receiver)",
+                                if kx3 {
+                                    "Dual watch on/off"
+                                } else {
+                                    "Sub receiver on/off (requires the K3 sub receiver)"
+                                },
                             )
                             .clicked()
                             {
@@ -3116,13 +3244,12 @@ The K3 cannot report its mic input, so a change made at the                     
                     // Speakers: 1 or 2. Not highlighted: the K3 cannot report the setting, so
                     // the app only knows what it last sent.
                     let two = self.config.two_speakers;
-                    if widgets::pill_button(
+                    if k3 && widgets::pill_button(
                         ui,
                         "SPKRS",
                         false,
                         &format!(
-                            "{}
-The K3 cannot report its speaker setting, so a change made at                              the radio is not shown here.",
+                            "{}\nThe K3 cannot report its speaker setting, so a change made at the radio is not shown here.",
                             match two {
                                 Some(true) => "Last set from this app: 2 speakers. Click for 1.",
                                 Some(false) => "Last set from this app: 1 speaker. Click for 2.",
@@ -3232,7 +3359,10 @@ The K3 cannot report its speaker setting, so a change made at                   
                             self.config.save();
                         }
                     } else if ui
-                        .checkbox(&mut self.config.show_meters, "K3 Meters")
+                        .checkbox(
+                            &mut self.config.show_meters,
+                            format!("{} Meters", self.config.radio.name()),
+                        )
                         .changed()
                     {
                         self.sync_display_flags();
@@ -3244,6 +3374,7 @@ The K3 cannot report its speaker setting, so a change made at                   
                         self.spots_menu(ui);
                     }
                     self.lightning_menu(ui);
+                    self.enter_log_toggle(ui);
 
                     if ui
                         .selectable_label(self.station.is_open(), " Antennas ")
@@ -3810,6 +3941,7 @@ The K3 cannot report its speaker setting, so a change made at                   
         self.poll_lightning(ctx);
         self.show_lightning_popup(ctx);
         self.cw_frame(ctx);
+        self.enter_log_frame(ctx);
         self.show_cw_settings_window(ctx);
         self.show_cw_type_window(ctx);
 
