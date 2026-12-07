@@ -11,6 +11,7 @@ mod config;
 mod cw;
 mod dxcc;
 mod feeds;
+mod iq;
 mod lcd;
 mod lightning;
 mod meters;
@@ -204,6 +205,17 @@ struct ElecraftP3App {
     available_cameras: Vec<u32>,
     span_hz: i64,
     active_span_label: String,
+    // I/Q panadapter (sound card): capture / FFT worker, waterfall, input names for Setup
+    iq: iq::IqMonitor,
+    iq_view: iq::IqView,
+    iq_devices: Vec<String>,
+    // Result of the last "Centre on carrier" (shown in Setup)
+    iq_note: String,
+    // I/Q display markers A and B (the app keeps them; with a P3 the P3 does): where each
+    // was left, and whether it is on screen. active_marker is the one clicks move.
+    iq_mkr: [Option<i64>; 2],
+    iq_mkr_shown: [bool; 2],
+    egui_ctx: egui::Context,
     active_marker: ActiveMarker,
     // Which VFO the mouse tunes (click / scroll on the panadapter)
     tune_target: TuneTarget,
@@ -384,6 +396,13 @@ impl ElecraftP3App {
             available_cameras,
             span_hz: 50_000,
             active_span_label: "100K".to_string(),
+            iq: iq::IqMonitor::new(),
+            iq_view: iq::IqView::new(),
+            iq_devices: Vec::new(),
+            iq_note: String::new(),
+            iq_mkr: [None, None],
+            iq_mkr_shown: [false, false],
+            egui_ctx: cc.egui_ctx.clone(),
             active_marker: ActiveMarker::None,
             tune_target: TuneTarget::A,
             drag_anchor: None,
@@ -449,7 +468,40 @@ impl ElecraftP3App {
         if app.config.lightning_enabled {
             app.start_lightning();
         }
+        if app.config.iq_active() {
+            app.start_iq();
+        }
         app
+    }
+
+    fn iq_trims(&self) -> iq::Trims {
+        iq::Trims {
+            swap: self.config.iq_swap,
+            gain: self.config.iq_gain,
+            phase_deg: self.config.iq_phase_deg,
+            auto: self.config.iq_auto,
+        }
+    }
+
+    /// (Re)start the I/Q panadapter with the Setup choices, and show its span.
+    fn start_iq(&mut self) {
+        self.iq.start(
+            &self.config.iq_device,
+            self.config.iq_rate,
+            self.iq_trims(),
+            self.config.iq_image.clone(),
+            self.egui_ctx.clone(),
+        );
+        self.iq_view.clear();
+        self.set_iq_span(self.config.iq_span_hz);
+    }
+
+    /// Show `half_span` (one of PANADAPTER_SPANS) on the I/Q display.
+    fn set_iq_span(&mut self, half_span: i64) {
+        if let Some((label, half, _, _)) = PANADAPTER_SPANS.iter().find(|s| s.1 == half_span) {
+            self.span_hz = *half;
+            self.active_span_label = label.to_string();
+        }
     }
 
     /// (Re)start the Hamlib-compatible network server with the current settings.
@@ -988,27 +1040,212 @@ impl ElecraftP3App {
                             });
                         ui.end_row();
 
-                        ui.label("P3 panadapter:");
-                        let before = self.config.p3_present;
+                        ui.label("Panadapter:");
+                        // 0 = P3 video, 1 = I/Q sound card, 2 = none
+                        let before = if self.config.p3_present {
+                            0
+                        } else if self.config.iq_pan {
+                            1
+                        } else {
+                            2
+                        };
+                        let names = ["P3 (video)", "I/Q (sound card)", "None (radio display)"];
+                        let mut pick = before;
                         egui::ComboBox::from_id_salt("p3_combo")
                             .width(150.0)
-                            .selected_text(if self.config.p3_present {
-                                "P3 (video)"
-                            } else {
-                                "None (K3 display)"
-                            })
+                            .selected_text(names[before])
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.config.p3_present, true, "P3 (video)");
-                                ui.selectable_value(
-                                    &mut self.config.p3_present,
-                                    false,
-                                    "None (K3 display)",
-                                );
+                                for (i, n) in names.iter().enumerate() {
+                                    ui.selectable_value(&mut pick, i, *n);
+                                }
                             });
-                        if self.config.p3_present != before {
+                        if pick != before {
+                            self.config.p3_present = pick == 0;
+                            self.config.iq_pan = pick == 1;
+                            if pick == 1 && self.iq_devices.is_empty() {
+                                self.iq_devices = iq::input_devices();
+                            }
                             p3_changed = true;
                         }
                         ui.end_row();
+
+                        if self.config.iq_pan && !self.config.p3_present {
+                            if self.iq_devices.is_empty() {
+                                self.iq_devices = iq::input_devices();
+                            }
+                            ui.label("I/Q input:");
+                            ui.horizontal(|ui| {
+                                let shown = if self.config.iq_device.is_empty() {
+                                    "Default input".to_string()
+                                } else {
+                                    self.config.iq_device.clone()
+                                };
+                                egui::ComboBox::from_id_salt("iq_dev_combo")
+                                    .width(190.0)
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.config.iq_device,
+                                            String::new(),
+                                            "Default input",
+                                        );
+                                        for d in &self.iq_devices {
+                                            ui.selectable_value(&mut self.config.iq_device, d.clone(), d);
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "A stereo line input: left = I, right = Q. \
+                                         Mic inputs are usually mono and will not work.",
+                                    );
+                                if ui.button("Rescan").clicked() {
+                                    self.iq_devices = iq::input_devices();
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Sample rate:");
+                            egui::ComboBox::from_id_salt("iq_rate_combo")
+                                .width(150.0)
+                                .selected_text(if self.config.iq_rate == 0 {
+                                    "Device default".to_string()
+                                } else {
+                                    format!("{} Hz", self.config.iq_rate)
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.config.iq_rate, 0, "Device default");
+                                    for r in [48_000u32, 96_000, 192_000] {
+                                        ui.selectable_value(&mut self.config.iq_rate, r, format!("{} Hz", r));
+                                    }
+                                })
+                                .response
+                                .on_hover_text(
+                                    "The display is as wide as the sample rate: 48 kHz shows \
+                                     about 48 kHz. Windows usually needs the input's format \
+                                     (Sound settings > Recording > Properties > Advanced) to \
+                                     match.",
+                                );
+                            ui.end_row();
+
+                            ui.label("I/Q trims:");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut self.config.iq_swap, "Swap I and Q")
+                                    .on_hover_text("Use if signals move the wrong way when you tune.");
+                                ui.horizontal(|ui| {
+                                    let mode = self.config.mode.clone();
+                                    ui.label(format!("Offset ({})", mode));
+                                    let mut off = self.config.iq_offset();
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut off)
+                                                .range(-20_000..=20_000)
+                                                .suffix(" Hz"),
+                                        )
+                                        .on_hover_text(
+                                            "Where the I/Q centre sits relative to VFO A, kept \
+                                             for each mode (the radio may shift its oscillator by \
+                                             the CW pitch). Adjust until a signal you are tuned \
+                                             to sits on the centre line.",
+                                        )
+                                        .changed()
+                                    {
+                                        self.config.iq_offsets.insert(mode.clone(), off); self.config.save();
+                                    }
+                                    if ui
+                                        .button("Centre on carrier")
+                                        .on_hover_text(
+                                            "Tune VFO A exactly to a steady carrier (WWV, a \
+                                             beacon, a signal generator), then click: the offset \
+                                             for this mode is set so the carrier sits on the \
+                                             centre line.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.iq_note = match self.iq.spectrum() {
+                                            None => "No I/Q signal yet.".into(),
+                                            Some(sp) => {
+                                                let floor = sp.median_db();
+                                                match sp.strongest(-3_000.0, 3_000.0, 40.0) {
+                                                    Some((f, db)) if db > floor + 15.0 => {
+                                                        let off = -(f.round() as i32);
+                                                        self.config.iq_offsets.insert(mode.clone(), off); self.config.save();
+                                                        format!(
+                                                            "{}: carrier {:+.0} Hz from the I/Q centre, \
+                                                             {:.0} dB over the noise; offset set to {:+} Hz.",
+                                                            mode, f, db - floor, off
+                                                        )
+                                                    }
+                                                    _ => "No clear carrier within 3 kHz of VFO A.".into(),
+                                                }
+                                            }
+                                        };
+                                    }
+                                });
+                                if !self.iq_note.is_empty() {
+                                    ui.label(egui::RichText::new(&self.iq_note).small());
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Gain");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.config.iq_gain)
+                                            .range(0.5..=2.0)
+                                            .speed(0.001)
+                                            .fixed_decimals(3),
+                                    );
+                                    ui.label("Phase");
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.config.iq_phase_deg)
+                                            .range(-20.0..=20.0)
+                                            .speed(0.02)
+                                            .fixed_decimals(2)
+                                            .suffix("°"),
+                                    );
+                                })
+                                .response
+                                .on_hover_text(
+                                    "Image balance: with a strong signal on screen, adjust \
+                                     Gain then Phase until its mirror image on the other side \
+                                     of the centre is as weak as you can get it.",
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("Input check:");
+                            match self.iq.levels() {
+                                None => {
+                                    ui.label(egui::RichText::new("no audio yet").small().weak());
+                                }
+                                Some(lv) => {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Left (I) {:.0} dBFS   Right (Q) {:.0} dBFS   correlation {:+.2}",
+                                                lv.i_db, lv.q_db, lv.corr
+                                            ))
+                                            .small()
+                                            .monospace(),
+                                        )
+                                        .on_hover_text(
+                                            "Real I/Q: both channels at about the same level, \
+                                             correlation near 0. Near +1 or -1 means both \
+                                             channels carry the same signal (a mono input or \
+                                             cable), and no trim can remove the mirror images.",
+                                        );
+                                        match lv.problem() {
+                                            Some(pr) => ui.colored_label(
+                                                egui::Color32::from_rgb(230, 150, 40),
+                                                format!("⚠ {}", pr),
+                                            ),
+                                            None => ui.colored_label(
+                                                egui::Color32::from_rgb(50, 205, 50),
+                                                "Looks like I/Q",
+                                            ),
+                                        };
+                                    });
+                                }
+                            }
+                            ui.end_row();
+                        }
 
                         ui.label("Radio COM port:");
                         ui.horizontal(|ui| {
@@ -1052,6 +1289,10 @@ impl ElecraftP3App {
                 ui.add_space(4.0);
                 if ui.button("Apply & Save").clicked() {
                     self.config.save();
+                    if self.config.iq_active() {
+                        // New input or rate: restart the capture
+                        self.start_iq();
+                    }
                     let _ = self.video_source_tx.send(self.config.video_source);
                     let _ = self.serial_tx.send(SerialCmd::Reconnect(
                         self.config.comm_port.clone(),
@@ -1264,16 +1505,84 @@ impl ElecraftP3App {
         self.p3_active.store(p3, Ordering::Relaxed);
         self.sync_display_flags();
         if !p3 {
-            // Markers, click-to-tune and the video picture belong to the P3
+            // Markers and the video picture belong to the P3
             self.active_marker = ActiveMarker::None;
+            self.iq_mkr_shown = [false, false];
             self.hover_freq = None;
             self.drag_anchor = None;
             self.drag_wanted = None;
             self.video_texture = None;
         }
+        if self.config.iq_active() {
+            self.start_iq();
+        } else if self.iq.is_running() {
+            self.iq.stop();
+            self.iq_view.clear();
+        }
         // Read the new set of status values (P3 sliders, or the K3 display's annunciators)
         self.send_cat(if p3 { "#SPN;#SCL;#REF;" } else { comms::LCD_STATUS_QUERY });
         self.config.save();
+    }
+
+    /// The I/Q display's level sliders: RANGE (left, dB top to bottom) and REF (right, the
+    /// level at the top in dBFS), with AUTO to put the noise floor near the bottom.
+    fn iq_sliders(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
+        egui::SidePanel::left("left_slider_panel")
+            .resizable(false)
+            .exact_width(54.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("RANGE").small().strong());
+                    ui.label(egui::RichText::new(format!("{:.0}", self.config.iq_range_db)).small());
+                    let h = (ui.available_height() - 16.0).max(80.0);
+                    ui.spacing_mut().slider_width = h;
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.iq_range_db, 20.0..=120.0)
+                                .vertical()
+                                .show_value(false),
+                        )
+                        .on_hover_text("dB from the top of the spectrum to the bottom")
+                        .drag_stopped();
+                });
+            });
+        egui::SidePanel::right("right_slider_panel")
+            .resizable(false)
+            .exact_width(58.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("REF").small().strong());
+                    ui.label(egui::RichText::new(format!("{:.0}", self.config.iq_ref_db)).small());
+                    if ui
+                        .small_button("AUTO")
+                        .on_hover_text("Put the noise floor near the bottom of the spectrum")
+                        .clicked()
+                    {
+                        if let Some(s) = self.iq.spectrum() {
+                            let floor = s.median_db();
+                            self.config.iq_ref_db =
+                                (floor + self.config.iq_range_db - 10.0).clamp(-160.0, 0.0).round();
+                            changed = true;
+                        }
+                    }
+                    let h = (ui.available_height() - 16.0).max(80.0);
+                    ui.spacing_mut().slider_width = h;
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut self.config.iq_ref_db, -160.0..=0.0)
+                                .vertical()
+                                .show_value(false),
+                        )
+                        .on_hover_text("Level at the top of the spectrum, dBFS")
+                        .drag_stopped();
+                });
+            });
+        if changed {
+            self.config.save();
+        }
     }
 
     /// Tell the serial worker what the screen now needs polled (meters, LCD annunciators).
@@ -1884,15 +2193,14 @@ impl ElecraftP3App {
 
     /// Tune the mouse target to a spot. A VFO also takes the spot's mode (DATA sub-mode too,
     /// on VFO A); a marker only moves. Nothing happens if the target VFO is locked.
-    fn tune_to_spot(&self, spot: &spots::Spot) {
+    fn tune_to_spot(&mut self, spot: &spots::Spot) {
         if self.mouse_target_locked() {
             return;
         }
         let hz = spot.freq_hz;
         let (_, k3_mode, data_sub) = self.spot_k3_mode(spot);
         if self.active_marker != ActiveMarker::None || k3_mode.is_none() {
-            let cmd = self.tune_cmd(hz);
-            self.send_cat(&cmd);
+            self.pan_tune(hz);
             return;
         }
         // Frequency first, then mode. After a band change the K3 recalls the band's last
@@ -1926,6 +2234,20 @@ impl ElecraftP3App {
     /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
     /// The P3 is centred on VFO A, so offsets are relative to VFO A either way; only the
     /// thing being set differs.
+    /// Click / drag / spot on the panadapter: tune the mouse target, or move the active
+    /// marker (on the I/Q display the app keeps the markers itself).
+    fn pan_tune(&mut self, freq: i64) {
+        if self.config.iq_active() {
+            match self.active_marker {
+                ActiveMarker::A => return self.iq_mkr[0] = Some(freq),
+                ActiveMarker::B => return self.iq_mkr[1] = Some(freq),
+                ActiveMarker::None => {}
+            }
+        }
+        let cmd = self.tune_cmd(freq);
+        self.send_cat(&cmd);
+    }
+
     fn tune_cmd(&self, freq: i64) -> String {
         let freq = if self.active_marker == ActiveMarker::None {
             freq + PANADAPTER_VFO_TUNE_CORRECTION_HZ
@@ -3291,8 +3613,8 @@ impl eframe::App for ElecraftP3App {
                         (self.tune_target.label(), self.tune_target.ui_color(dark))
                     }
                 };
-                // Click-to-tune is a P3 feature
-                if self.config.p3_present {
+                // Click-to-tune is a panadapter feature (P3 or I/Q)
+                if self.config.pan_shown() {
                     ui.label(
                         egui::RichText::new(if self.mouse_target_locked() {
                             format!("Mouse tunes: {} (locked)", tgt_label)
@@ -3340,8 +3662,8 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
-                    if self.config.p3_present {
-                        // With a P3 the bottom deck shows the meters, the K3 LCD, or nothing
+                    if self.config.pan_shown() {
+                        // With a panadapter the bottom deck shows the meters, the LCD, or nothing
                         let current = self.config.deck_view();
                         let mut chosen = current;
                         egui::ComboBox::from_id_salt("deck_combo")
@@ -3370,7 +3692,7 @@ impl eframe::App for ElecraftP3App {
                     }
 
                     // DX spot feeds (N3FJP / cluster / POTA) for the panadapter flags
-                    if self.config.p3_present {
+                    if self.config.pan_shown() {
                         self.spots_menu(ui);
                     }
                     self.lightning_menu(ui);
@@ -3395,7 +3717,7 @@ impl eframe::App for ElecraftP3App {
             // Optional K3 Triple Analog Meter Row
             // With a P3, the deck holds the meters or the K3 LCD (without one, both sit in
             // the central panel instead)
-            if self.config.p3_present {
+            if self.config.pan_shown() {
                 match self.config.deck_view() {
                     DeckView::Meters => {
                         meters::draw_meter_row(ui, self.config.dark_mode, &self.meters, &readings);
@@ -3592,18 +3914,34 @@ impl eframe::App for ElecraftP3App {
                         };
                         ui.label(egui::RichText::new(&self.video_status_msg).small().weak());
                         ui.colored_label(vid_dot, "●");
+                    } else if self.config.iq_active() {
+                        ui.separator();
+                        let (msg, ok) = self.iq.status();
+                        let dot = if ok {
+                            egui::Color32::from_rgb(50, 205, 50)
+                        } else {
+                            egui::Color32::from_rgb(230, 150, 40)
+                        };
+                        ui.label(egui::RichText::new(msg).small().weak());
+                        ui.colored_label(dot, "●");
                     }
                 });
             });
 
-            // Rows 2 and 3 (span and markers) drive the P3
-            if self.config.p3_present {
+            // Rows 2 and 3 (span and markers) drive the P3; the I/Q display has the span row
+            if self.config.pan_shown() {
                 ui.separator();
 
                 // Row 2: Span Controls
+                let iq_rate = self.iq.spectrum().map(|s| s.rate as i64);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("SPAN:").strong());
                     for (label, scale_val, _, cat) in PANADAPTER_SPANS {
+                        let iq = self.config.iq_active();
+                        // I/Q: no wider than the sample rate (a little blank at the edges is fine)
+                        if iq && iq_rate.is_some_and(|r| 2 * scale_val > r + 4_000) {
+                            continue;
+                        }
                         let selected = self.active_span_label == label;
                         if ui
                             .selectable_label(selected, format!("  {}  ", label))
@@ -3611,10 +3949,107 @@ impl eframe::App for ElecraftP3App {
                         {
                             self.active_span_label = label.to_string();
                             self.span_hz = scale_val;
-                            self.send_cat(cat);
+                            if iq {
+                                self.config.iq_span_hz = scale_val;
+                                self.config.save();
+                            } else {
+                                self.send_cat(cat);
+                            }
+                        }
+                    }
+                    if self.config.iq_active() {
+                        ui.separator();
+                        if ui
+                            .checkbox(&mut self.config.iq_swap, "Swap I/Q")
+                            .on_hover_text(
+                                "Mirror the display. Right: signals move left as you tune up, \
+                                 and in-band activity shows on the correct side of VFO A.",
+                            )
+                            .changed()
+                        {
+                            self.config.save();
+                        }
+                        // Image balance, here while it is being sorted out (also in Setup)
+                        let mut trims_changed = false;
+                        let img = self.iq.image();
+                        trims_changed |= ui
+                            .checkbox(&mut self.config.iq_auto, "Image fix")
+                            .on_hover_text(match img.leakage_db {
+                                Some(db) => format!(
+                                    "Apply the learned image correction (it removes about \
+                                     {:.0} dB of leakage).",
+                                    -db
+                                ),
+                                None => "Apply the learned image correction. Nothing learned \
+                                         yet: press Learn."
+                                    .to_string(),
+                            })
+                            .changed();
+                        let note = self.iq.image_note();
+                        if img.learning {
+                            if ui
+                                .button(format!("Learning… {:.0} s", img.secs))
+                                .on_hover_text(
+                                    "Learning from strong signals; it stops by itself when the \
+                                     correction settles. Click to stop now.",
+                                )
+                                .clicked()
+                            {
+                                self.iq.learn(false);
+                            }
+                            ctx.request_repaint_after(Duration::from_millis(250));
+                        } else if ui
+                            .button("Learn")
+                            .on_hover_text(format!(
+                                "Learn the image correction from the signals on screen: best \
+                                 on a busy band, with strong signals on both sides. It stops by \
+                                 itself (a few seconds to a minute) and is saved.{}",
+                                if note.is_empty() { String::new() } else { format!("\n\n{}", note) }
+                            ))
+                            .clicked()
+                        {
+                            self.iq.learn(true);
+                        }
+                        ui.label("Gain");
+                        trims_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.iq_gain)
+                                    .range(0.5..=2.0)
+                                    .speed(0.001)
+                                    .fixed_decimals(3),
+                            )
+                            .on_hover_text("Q level relative to I (drag; double-click to type)")
+                            .changed();
+                        ui.label("Phase");
+                        trims_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.config.iq_phase_deg)
+                                    .range(-45.0..=45.0)
+                                    .speed(0.05)
+                                    .fixed_decimals(2)
+                                    .suffix("°"),
+                            )
+                            .on_hover_text("Phase trim (drag; double-click to type)")
+                            .changed();
+                        if ui.small_button("0").on_hover_text("Gain 1, phase 0").clicked() {
+                            self.config.iq_gain = 1.0;
+                            self.config.iq_phase_deg = 0.0;
+                            trims_changed = true;
+                        }
+                        if let Some(db) = img.leakage_db {
+                            ui.label(
+                                egui::RichText::new(format!("image −{:.0} dB", -db))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        if trims_changed {
+                            self.config.save();
                         }
                     }
                 });
+            }
+            if self.config.p3_present {
 
                 // Row 3: Marker Controls
                 ui.horizontal(|ui| {
@@ -3644,12 +4079,86 @@ impl eframe::App for ElecraftP3App {
                         self.send_cat("#MKA0;#MKB0;#QSY0;");
                     }
                 });
+            } else if self.config.iq_active() {
+                // Row 3: the I/Q display's markers, kept by the app. MKR A / MKR B toggle
+                // their marker; one that comes back returns where it was left (a new one
+                // starts on its VFO, or on VFO A if VFO B is off the screen). Both can be on
+                // screen; the last one turned on is active: clicks move it and QSY tunes
+                // its VFO to it. MKR OFF hides both and leaves QSY with nothing to do.
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("MKR: ").strong());
+                    let span = self.span_hz;
+                    let start = [freq, if (freq_b - freq).abs() <= span { freq_b } else { freq }];
+                    for (idx, mk, label) in
+                        [(0usize, ActiveMarker::A, " MKR A "), (1, ActiveMarker::B, " MKR B ")]
+                    {
+                        let vfo = if idx == 0 { "VFO A" } else { "VFO B" };
+                        if ui
+                            .selectable_label(self.active_marker == mk, label)
+                            .on_hover_text(format!(
+                                "Show / hide marker {}. While it is active, clicks and drags \
+                                 on the display move it, and QSY tunes {} to it.",
+                                if idx == 0 { "A" } else { "B" },
+                                vfo
+                            ))
+                            .clicked()
+                        {
+                            if self.active_marker == mk {
+                                // Off: the other one, if shown, becomes active
+                                self.iq_mkr_shown[idx] = false;
+                                let other = 1 - idx;
+                                self.active_marker = if self.iq_mkr_shown[other] {
+                                    if other == 0 { ActiveMarker::A } else { ActiveMarker::B }
+                                } else {
+                                    ActiveMarker::None
+                                };
+                            } else {
+                                self.iq_mkr_shown[idx] = true;
+                                self.iq_mkr[idx].get_or_insert(start[idx]);
+                                self.active_marker = mk;
+                            }
+                        }
+                    }
+                    let target = match self.active_marker {
+                        ActiveMarker::A => self.iq_mkr[0].map(|hz| (hz, "FA", self.lock_a, "VFO A", "A")),
+                        ActiveMarker::B => self.iq_mkr[1].map(|hz| (hz, "FB", self.lock_b, "VFO B", "B")),
+                        ActiveMarker::None => None,
+                    };
+                    let qsy = ui
+                        .add_enabled(target.is_some(), egui::Button::new("  QSY  "))
+                        .on_hover_text(match target {
+                            Some((_, _, _, vfo, m)) => format!("Tune {} to marker {}", vfo, m),
+                            None => "Turn on MKR A or MKR B first".to_string(),
+                        })
+                        .on_disabled_hover_text("Turn on MKR A or MKR B first");
+                    if qsy.clicked() {
+                        if let Some((hz, cmd, locked, _, _)) = target {
+                            if !locked {
+                                self.send_cat(&format!("{}000{:08};{};", cmd, hz, cmd));
+                            }
+                        }
+                    }
+                    if ui
+                        .selectable_label(
+                            self.active_marker == ActiveMarker::None && !self.iq_mkr_shown.contains(&true),
+                            " MKR OFF ",
+                        )
+                        .on_hover_text("Hide both markers (they come back where they were left)")
+                        .clicked()
+                    {
+                        self.active_marker = ActiveMarker::None;
+                        self.iq_mkr_shown = [false, false];
+                    }
+                });
             }
 
             ui.add_space(4.0);
         });
 
         // 6 / 7. Side panels: the P3's SCALE and REF sliders, shown only with a P3
+        if self.config.iq_active() {
+            self.iq_sliders(ctx);
+        }
         if self.config.p3_present {
             // 6. Left Panel: RF Scale Slider (10 to 80 dB)
             egui::SidePanel::left("left_slider_panel")
@@ -3703,7 +4212,7 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 8. Central Panel: Interactive P3 Panadapter Display, or with no P3 the K3 display
-        let central_fill = if self.config.p3_present {
+        let central_fill = if self.config.pan_shown() {
             egui::Color32::BLACK
         } else {
             ctx.style().visuals.panel_fill
@@ -3711,14 +4220,75 @@ impl eframe::App for ElecraftP3App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(central_fill))
             .show(ctx, |ui| {
-                if !self.config.p3_present {
+                if !self.config.pan_shown() {
                     self.draw_k3_display(ui, ctx, &readings, live);
                     return;
                 }
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
-                if let Some(tex) = &self.video_texture {
+                if self.config.iq_active() {
+                    if let Some(update) = self.iq.take_coef_update() {
+                        self.config.iq_image = update;
+                        self.config.save();
+                    }
+                    self.iq.set_trims(self.iq_trims());
+                    let spec = self.iq.spectrum();
+                    let (status, _) = self.iq.status();
+                    let params = iq::ViewParams {
+                        center_hz: freq,
+                        half_span_hz: self.span_hz as f64,
+                        offset_hz: self.config.iq_offset() as f64,
+                        ref_db: self.config.iq_ref_db,
+                        range_db: self.config.iq_range_db,
+                    };
+                    self.iq_view.draw(ui, rect, spec.as_deref(), &params, &status);
+                    for (idx, mk) in [(0usize, ActiveMarker::A), (1, ActiveMarker::B)] {
+                        let Some(hz) = self.iq_mkr[idx].filter(|_| self.iq_mkr_shown[idx]) else {
+                            continue;
+                        };
+                        let x = rect.center().x
+                            + ((hz - freq) as f32 / (2 * self.span_hz.max(1)) as f32) * rect.width();
+                        if x < rect.left() || x > rect.right() {
+                            continue;
+                        }
+                        let active = self.active_marker == mk;
+                        let col = if idx == 0 {
+                            egui::Color32::from_rgb(80, 230, 255)
+                        } else {
+                            TuneTarget::B.overlay_color()
+                        };
+                        ui.painter().line_segment(
+                            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                            (if active { 2.0 } else { 1.2 }, col),
+                        );
+                        let label = format!(
+                            "{} {}.{:03}.{:03}",
+                            if idx == 0 { "A" } else { "B" },
+                            hz / 1_000_000,
+                            (hz % 1_000_000) / 1_000,
+                            hz % 1_000
+                        );
+                        let galley = ui.painter().layout_no_wrap(
+                            label,
+                            egui::FontId::monospace(12.0),
+                            egui::Color32::BLACK,
+                        );
+                        let near_right = x > rect.right() - galley.size().x - 12.0;
+                        let anchor = if near_right {
+                            egui::Align2::RIGHT_TOP
+                        } else {
+                            egui::Align2::LEFT_TOP
+                        };
+                        let pos = egui::pos2(
+                            if near_right { x - 3.0 } else { x + 3.0 },
+                            rect.top() + 4.0 + 18.0 * idx as f32,
+                        );
+                        let r = anchor.anchor_size(pos, galley.size());
+                        ui.painter().rect_filled(r.expand2(egui::vec2(3.0, 1.0)), 3.0, col);
+                        ui.painter().galley(r.min, galley, egui::Color32::BLACK);
+                    }
+                } else if let Some(tex) = &self.video_texture {
                     ui.painter().image(
                         tex.id(),
                         rect,
@@ -3857,8 +4427,7 @@ impl eframe::App for ElecraftP3App {
 
                     if response.clicked() && spot_double.is_none() && !self.mouse_target_locked()
                     {
-                        let cmd = self.tune_cmd(target_freq);
-                        self.send_cat(&cmd);
+                        self.pan_tune(target_freq);
                     }
                 } else if let Some(flag) = &hovered_spot {
                     // Over a spot flag: a click tunes exactly to the spotted frequency and
@@ -3897,7 +4466,7 @@ impl eframe::App for ElecraftP3App {
                             if self.drag_last_freq != Some(f)
                                 && self.drag_last_send.elapsed() >= Duration::from_millis(40)
                             {
-                                self.send_cat(&self.tune_cmd(f));
+                                self.pan_tune(f);
                                 self.drag_last_freq = Some(f);
                                 self.drag_last_send = Instant::now();
                             }
@@ -3906,7 +4475,7 @@ impl eframe::App for ElecraftP3App {
                         // Released: make sure the final position is sent exactly
                         if let Some(f) = self.drag_wanted {
                             if self.drag_last_freq != Some(f) {
-                                self.send_cat(&self.tune_cmd(f));
+                                self.pan_tune(f);
                             }
                         }
                         self.drag_anchor = None;
@@ -3960,6 +4529,7 @@ impl eframe::App for ElecraftP3App {
         self.cluster.stop();
         self.pota.stop();
         self.lightning.stop();
+        self.iq.stop();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
     }

@@ -134,6 +134,43 @@ pub struct AppConfig {
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
     pub radio: Radio,
+    // I/Q panadapter (no P3): spectrum and waterfall from the radio's I/Q output through a
+    // stereo sound-card input. Used only when p3_present is off.
+    #[serde(default)]
+    pub iq_pan: bool,
+    // Sound-card input name ("" = the default input)
+    #[serde(default)]
+    pub iq_device: String,
+    // Sample rate, Hz (0 = the device's own rate)
+    #[serde(default)]
+    pub iq_rate: u32,
+    #[serde(default)]
+    pub iq_swap: bool,
+    // Automatic image rejection (per frequency)
+    #[serde(default = "default_true")]
+    pub iq_auto: bool,
+    // The learned image correction: (sample rate, curve coefficients); see iq::ImageCoef
+    #[serde(default)]
+    pub iq_image: Option<(u32, Vec<[f32; 2]>)>,
+    // Q gain relative to I, and phase trim in degrees (image balance)
+    #[serde(default = "default_one")]
+    pub iq_gain: f32,
+    #[serde(default)]
+    pub iq_phase_deg: f32,
+    // Where the I/Q zero sits relative to VFO A, Hz: per mode ("CW", "USB", ...), since the
+    // radio may move its oscillator by the CW pitch or the SSB passband. iq_offset_hz is the
+    // value for modes not yet set.
+    #[serde(default)]
+    pub iq_offset_hz: i32,
+    #[serde(default)]
+    pub iq_offsets: std::collections::BTreeMap<String, i32>,
+    // Display: top level (dBFS) and range (dB), and half the span (Hz)
+    #[serde(default = "default_iq_ref")]
+    pub iq_ref_db: f32,
+    #[serde(default = "default_iq_range")]
+    pub iq_range_db: f32,
+    #[serde(default = "default_iq_span")]
+    pub iq_span_hz: i64,
 }
 
 fn default_serial() -> u32 {
@@ -183,6 +220,22 @@ fn default_n3fjp_host() -> String {
 
 fn default_n3fjp_port() -> u16 {
     1100
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_iq_ref() -> f32 {
+    -50.0
+}
+
+fn default_iq_range() -> f32 {
+    70.0
+}
+
+fn default_iq_span() -> i64 {
+    10_000
 }
 
 fn default_spot_age_min() -> u32 {
@@ -245,6 +298,19 @@ impl Default for AppConfig {
             cw_serial_cut: false,
             enter_logs: false,
             radio: Radio::K3,
+            iq_pan: false,
+            iq_device: String::new(),
+            iq_rate: 0,
+            iq_swap: false,
+            iq_auto: true,
+            iq_image: None,
+            iq_gain: 1.0,
+            iq_phase_deg: 0.0,
+            iq_offset_hz: 0,
+            iq_offsets: Default::default(),
+            iq_ref_db: default_iq_ref(),
+            iq_range_db: default_iq_range(),
+            iq_span_hz: default_iq_span(),
         }
     }
 }
@@ -327,12 +393,27 @@ impl AppConfig {
 
     /// The K3 LCD is on screen: in place of the P3, or in the deck beside it.
     pub fn lcd_shown(&self) -> bool {
-        !self.p3_present || self.deck_view() == DeckView::Lcd
+        !self.pan_shown() || self.deck_view() == DeckView::Lcd
+    }
+
+    /// The I/Q panadapter is in use (no P3).
+    pub fn iq_active(&self) -> bool {
+        !self.p3_present && self.iq_pan
+    }
+
+    /// The I/Q offset for VFO A's mode.
+    pub fn iq_offset(&self) -> i32 {
+        self.iq_offsets.get(&self.mode).copied().unwrap_or(self.iq_offset_hz)
+    }
+
+    /// A panadapter fills the main area: the P3 picture or the I/Q display.
+    pub fn pan_shown(&self) -> bool {
+        self.p3_present || self.iq_pan
     }
 
     /// Rig meter readings (BG; / SW;) are needed: by the meters or by the LCD bargraph.
     pub fn meters_polled(&self) -> bool {
-        if self.p3_present {
+        if self.pan_shown() {
             self.deck_view() != DeckView::None
         } else {
             true

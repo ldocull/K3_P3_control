@@ -38,7 +38,8 @@ lit.*
   **Radio: KX3** in Setup (see [KX3](#kx3)).
 - *(Optional)* **Elecraft P3 with the SVGA option**. Its video output goes into a
   **USB video capture device**, which Windows sees as a camera. No P3? Choose
-  **P3 panadapter: None** in Setup and the app shows the K3 LCD instead.
+  **Panadapter: None** in Setup and the app shows the K3 LCD instead, or use a radio's
+  I/Q output through a sound card (**Panadapter: I/Q**).
 - *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
   tuner on the network (TCP port 4627).
 
@@ -46,7 +47,8 @@ lit.*
 
 1. Click **Setup...** at the bottom left.
 2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
-3. Under **P3 panadapter**, pick **P3 (video)** or **None (K3 display)**.
+3. Under **Panadapter**, pick **P3 (video)**, **I/Q (sound card)** (see
+   [I/Q panadapter](#iq-panadapter-sound-card)) or **None (radio display)**.
 4. With a P3, pick the **video source** the P3 is connected to.
 5. Click **Apply & Save**.
 
@@ -177,8 +179,66 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 - **Meters:** the S-meter comes from `BG`, transmit state from `TQ`, power from `PO`
   (tenths of a watt) on a 0-15 W scale, and SWR from `SW` (KX3 firmware 2.93 or later).
   `TM0` is not sent.
-- The **PX3** has no video output, so set **P3 panadapter: None**. The app then shows
-  the LCD display in its place.
+- The **PX3** has no video output. Use the **I/Q panadapter** below, or set
+  **Panadapter: None** for the LCD display.
+
+### I/Q panadapter (sound card)
+
+With no P3, the app can draw its own spectrum and waterfall from the radio's **I/Q
+output**. On the KX3 that is the RX I/Q jack, or the PX3's **RX I/Q PC** jack (the same
+signals, passed through, so the PX3 keeps working).
+
+1. Set the KX3's **MENU: RX I/Q** to **ON**.
+2. Connect the I/Q jack (2.5 mm stereo) to a **stereo line input** on the PC. Most mic
+   inputs are mono and will not work. Left = I, right = Q.
+3. In Setup, choose **Panadapter: I/Q (sound card)**, then the **I/Q input** and the
+   **sample rate**. The display is about as wide as the sample rate: 48 kHz shows about
+   48 kHz, 96 kHz about 96 kHz, 192 kHz about 192 kHz. **Device default** uses the
+   rate set for that input in Windows. To use another rate, set the input's format to
+   match first (Sound settings > Recording > Properties > Advanced).
+4. Use **AUTO** above the REF slider to bring the noise floor near the bottom. **REF**
+   sets the level at the top, in dBFS. **RANGE** sets the dB from top to bottom.
+
+The display is centred on VFO A, like the P3. Spot flags, click and drag tuning, and the
+wheel work the same way, and the **SPAN** buttons change the view. The kHz scale runs
+along the bottom of the spectrum.
+
+Getting it right, in this order:
+
+1. **Swap I/Q** (on the SPAN row): tune VFO A up. Signals should slide **left**, and
+   in-band activity should show on the correct side of VFO A. If not, tick Swap I/Q.
+   While the display is mirrored, everything else looks wrong too: offsets seem to double
+   and spot flags miss their signals.
+2. **Offset, per mode** (Setup): the radio may move its oscillator by the CW pitch or the
+   SSB passband, so the centre is set separately for each mode. Tune VFO A exactly to a
+   steady carrier (WWV, a beacon) and click **Centre on carrier**. Do this once in each
+   mode you use.
+3. **Learn** (on the SPAN row) learns how much image each frequency leaks, and
+   **Image fix** applies the correction. Press Learn on a busy band, ideally with strong
+   signals on both sides of VFO A. It stops by itself once the correction settles: a few
+   seconds with plenty of signals, up to a minute with few. The result is saved and used
+   on every band from then on, because it belongs to the sound card and the radio, not
+   the band. It also fixes what a single gain and phase trim cannot, such as a sound card
+   that samples left and right a fraction of a sample apart (an error that grows towards
+   the edges). Changing Swap, Gain or Phase clears it: press Learn again.
+4. **Gain / Phase** (on the SPAN row and in Setup) are manual trims, applied before the
+   image fix. With a learned image fix they can usually stay at 1 and 0 (the **0**
+   button resets them).
+
+**Markers.** **MKR A** and **MKR B** work as on the P3, but the app keeps them. Each
+button turns its marker on (where it was left; the first time, on its VFO) and makes it
+the active one; clicking the active one again turns it off. Both can be on screen, and
+clicks and drags on the display move the active one. **QSY** tunes VFO A to marker A when
+MKR A is active, or VFO B to marker B when MKR B is active. **MKR OFF** hides both
+(they come back where they were left) and QSY then does nothing.
+
+**Input check** in Setup shows the left and right levels and their correlation. Real I/Q
+has both channels at about the same level and a correlation near 0. Near +1 or -1 means
+both channels carry the same signal (a mono input or cable), and nothing can remove the
+mirror images then.
+
+A good sound card matters: a cheap input shows a higher noise floor and stronger images.
+Expect a small dip and spike right at the centre; this happens with any I/Q panadapter.
 
 ### Other
 
@@ -387,6 +447,7 @@ src/
   dxcc.rs       Callsign -> continent (cty.dat or built-in table)
   cw.rs         CW messages and keyboard sending (KY)
   lightning.rs  Lightning warning (NOAA GOES GLM), QRN in Morse
+  iq.rs         I/Q panadapter: sound-card capture, FFT, spectrum and waterfall
   config.rs     Saved settings (p3_config.json)
 ```
 
