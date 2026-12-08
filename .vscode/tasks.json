@@ -17,6 +17,19 @@
           "color": "#4EC9B0"
         }
       }
+    },
+    {
+      "label": "Run Release",
+      "type": "shell",
+      "command": "${workspaceFolder}\\target\\release\\K3_P3.exe",
+      "dependsOn": "Build Release",
+      "problemMatcher": [],
+      "options": {
+        "statusbar": {
+          "label": "$(play) Run",
+          "color": "#89D185"
+        }
+      }
     }
   ]
 }
