@@ -4498,6 +4498,13 @@ impl eframe::App for ElecraftP3App {
 
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
+        // IP connected switch / KAT500: set them for the K3's band when it changes
+        let k3_band = self
+            .rig_state
+            .lock()
+            .ok()
+            .and_then(|st| if st.connected { st.band_a } else { None });
+        self.station.follow_band(k3_band);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
         if self.station.is_tuning() {
             let _ = self.serial_tx.send(SerialCmd::Wake);

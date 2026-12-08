@@ -40,6 +40,43 @@ const KAT500_PASS: &str = "admin";
 const SWITCH_POLL_SEC: u64 = 3;
 const TUNE_FAILSAFE_SEC: u64 = 6;
 
+/// KAT500 antenna ports: (name the KAT500 uses, number shown here)
+const KAT_PORTS: [(&str, u8); 3] = [("One", 1), ("Two", 2), ("Three", 3)];
+/// KAT500 tuner modes: (name the KAT500 uses, label shown here)
+const KAT_MODES: [(&str, &str); 3] = [("Auto", "AUTO"), ("Manual", "MAN"), ("Bypass", "BYPASS")];
+
+/// What one WR9R switch output is used for when following the band (IP connected only).
+#[derive(Serialize, Deserialize, Clone)]
+struct SwitchPlan {
+    /// Bands (comms::band_list ids) that select this switch output.
+    #[serde(default)]
+    bands: Vec<u8>,
+    /// KAT500 antenna port (1-3) to use with this output.
+    #[serde(default = "default_kat_ant")]
+    kat_ant: u8,
+    /// KAT500 mode to use with this output ("Auto", "Manual" or "Bypass").
+    #[serde(default = "default_kat_mode")]
+    kat_mode: String,
+}
+
+fn default_kat_ant() -> u8 {
+    1
+}
+
+fn default_kat_mode() -> String {
+    "Auto".to_string()
+}
+
+impl Default for SwitchPlan {
+    fn default() -> Self {
+        Self {
+            bands: Vec::new(),
+            kat_ant: default_kat_ant(),
+            kat_mode: default_kat_mode(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct StationConfig {
     switch_ip: String,
@@ -48,10 +85,24 @@ struct StationConfig {
     // StationControl app can still read the file.
     #[serde(default = "default_theme")]
     theme: String,
+    /// True: the switch and KAT500 are wired to the K3 and follow its band on their own.
+    /// False: they are reached over IP only, so this app sets them on every band change.
+    #[serde(default = "default_true")]
+    direct_connect: bool,
+    /// One entry per WR9R switch output (ANTENNA_ENDPOINTS order).
+    #[serde(default)]
+    band_plan: Vec<SwitchPlan>,
+    /// Keep this window above other windows while it is open.
+    #[serde(default)]
+    stay_on_top: bool,
 }
 
 fn default_theme() -> String {
     "dark".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for StationConfig {
@@ -60,6 +111,9 @@ impl Default for StationConfig {
             switch_ip: DEFAULT_SWITCH_IP.to_string(),
             kat500_ip: DEFAULT_KAT500_IP.to_string(),
             theme: default_theme(),
+            direct_connect: true,
+            band_plan: vec![SwitchPlan::default(); ANTENNA_ENDPOINTS.len()],
+            stay_on_top: false,
         }
     }
 }
@@ -72,6 +126,16 @@ impl StationConfig {
                 cfg.kat500_ip = cfg.kat500_ip.trim().to_string();
                 if cfg.theme != "dark" && cfg.theme != "light" {
                     cfg.theme = default_theme();
+                }
+                cfg.band_plan
+                    .resize(ANTENNA_ENDPOINTS.len(), SwitchPlan::default());
+                for plan in &mut cfg.band_plan {
+                    if !KAT_PORTS.iter().any(|&(_, n)| n == plan.kat_ant) {
+                        plan.kat_ant = default_kat_ant();
+                    }
+                    if !KAT_MODES.iter().any(|&(m, _)| m == plan.kat_mode) {
+                        plan.kat_mode = default_kat_mode();
+                    }
                 }
                 return cfg;
             }
@@ -524,6 +588,10 @@ pub struct StationPanel {
     kat500_ip_input: String,
     state: Arc<Mutex<SharedState>>,
     running: Arc<AtomicBool>,
+    /// K3 band the switch / KAT500 were last set for (IP connected only).
+    last_band: Option<u8>,
+    /// What band following last did, shown under the band table.
+    follow_status: String,
 }
 
 impl StationPanel {
@@ -539,7 +607,81 @@ impl StationPanel {
             config,
             state,
             running,
+            last_band: None,
+            follow_status: "Band follow: waiting for the K3 band".to_string(),
         }
+    }
+
+    fn window_level(&self) -> egui::WindowLevel {
+        if self.config.stay_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }
+    }
+
+    /// Call every frame with the K3's current band. When the switch and KAT500 are
+    /// IP connected only, a band change sets them to what the band table says.
+    pub fn follow_band(&mut self, band: Option<u8>) {
+        if self.config.direct_connect {
+            return;
+        }
+        let Some(b) = band else { return };
+        if self.last_band == Some(b) {
+            return;
+        }
+        self.last_band = Some(b);
+        self.apply_band(b);
+    }
+
+    /// Select the switch output, KAT500 antenna and KAT500 mode set for this band.
+    fn apply_band(&mut self, band: u8) {
+        let band_name = crate::comms::band_name_of(Some(band)).unwrap_or("?");
+        let Some(col) = self
+            .config
+            .band_plan
+            .iter()
+            .position(|p| p.bands.contains(&band))
+        else {
+            self.follow_status = format!("Band follow: no switch is set for {}", band_name);
+            return;
+        };
+
+        self.ensure_started();
+        let plan = self.config.band_plan[col].clone();
+        let port = KAT_PORTS
+            .iter()
+            .find(|&&(_, n)| n == plan.kat_ant)
+            .map(|&(name, _)| name)
+            .unwrap_or("One");
+
+        self.select_antenna_switch(ANTENNA_ENDPOINTS[col]);
+        {
+            let mut st = self.state.lock().unwrap();
+            st.antenna = port.to_string();
+            st.mode = plan.kat_mode.clone();
+            st.kat_tx_queue
+                .push(format!("tuner::dropdown::Antenna::{}", port));
+            st.kat_tx_queue
+                .push(format!("tuner::dropdown::Mode::{}", plan.kat_mode));
+        }
+
+        let mode_label = KAT_MODES
+            .iter()
+            .find(|&&(m, _)| m == plan.kat_mode)
+            .map(|&(_, l)| l)
+            .unwrap_or("?");
+        let ep = ANTENNA_ENDPOINTS[col];
+        let ant_name = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.button_labels.get(ep).cloned())
+            .unwrap_or_else(|| ep.to_string());
+        self.follow_status = format!(
+            "Band follow: {} -> {}, KAT500 ANT {}, {}",
+            band_name, ant_name, plan.kat_ant, mode_label
+        );
     }
 
     pub fn is_open(&self) -> bool {
@@ -574,10 +716,17 @@ impl StationPanel {
         }
         let mut close = false;
 
+        // Taller when the band table is shown (IP connected only)
+        let size = if self.config.direct_connect {
+            [640.0, 460.0]
+        } else {
+            [720.0, 700.0]
+        };
         let builder = egui::ViewportBuilder::default()
             .with_title("WR9R Station: Antenna Selector & KAT500")
-            .with_inner_size([640.0, 420.0])
-            .with_resizable(false);
+            .with_inner_size(size)
+            .with_resizable(true)
+            .with_window_level(self.window_level());
 
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("wr9r_station_window"),
@@ -587,14 +736,18 @@ impl StationPanel {
                     close = true;
                 }
                 if class == egui::ViewportClass::Immediate {
-                    egui::CentralPanel::default().show(ctx, |ui| self.ui(ui, dark));
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| self.ui(ui, dark));
+                    });
                 } else {
                     // Backend without multi-window support: fall back to an in-window panel
                     let mut open = true;
                     egui::Window::new("WR9R Station")
                         .open(&mut open)
                         .resizable(false)
-                        .show(ctx, |ui| self.ui(ui, dark));
+                        .show(ctx, |ui| {
+                            egui::ScrollArea::vertical().show(ui, |ui| self.ui(ui, dark));
+                        });
                     if !open {
                         close = true;
                     }
@@ -713,6 +866,39 @@ impl StationPanel {
                             .unwrap();
                         fetch_switch_status(&st_clone, &client);
                     });
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let mut direct = self.config.direct_connect;
+                if ui
+                    .checkbox(&mut direct, "Direct connect to the K3")
+                    .on_hover_text(
+                        "Ticked: the switch and KAT500 are wired to the K3 and follow its band \
+                         on their own.\nUnticked: they are IP connected only, so this app sets \
+                         them from the band table whenever the band changes.",
+                    )
+                    .changed()
+                {
+                    self.config.direct_connect = direct;
+                    self.config.save();
+                    // Going to IP connected: set the switch / KAT500 for the current band
+                    self.last_band = None;
+                    self.follow_status = "Band follow: waiting for the K3 band".to_string();
+                }
+
+                ui.add_space(16.0);
+                let mut on_top = self.config.stay_on_top;
+                if ui
+                    .checkbox(&mut on_top, "Stay on top")
+                    .on_hover_text("Keep this window above other windows while it is open")
+                    .changed()
+                {
+                    self.config.stay_on_top = on_top;
+                    self.config.save();
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::WindowLevel(self.window_level()));
                 }
             });
         });
@@ -872,5 +1058,255 @@ impl StationPanel {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(kat_conn_status).small().weak());
         });
+
+        // ---------------------------------------------------------
+        // SECTION 3: BAND FOLLOW TABLE (IP connected only)
+        // ---------------------------------------------------------
+        if !self.config.direct_connect {
+            ui.add_space(8.0);
+            section_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Band Follow (IP connected)").strong());
+                ui.label(
+                    egui::RichText::new(
+                        "Click cells to choose each antenna's bands and its KAT500 port and mode. \
+                         A band can belong to one antenna only.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(6.0);
+                self.band_table(ui, &labels, is_dark, accent_blue);
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(&self.follow_status)
+                        .color(accent_blue)
+                        .strong(),
+                );
+            });
+        }
+    }
+
+    /// One row per antenna (named like the switch buttons), with the bands that select it,
+    /// then the KAT500 port and mode it uses. Click a cell to set it.
+    fn band_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        labels: &HashMap<String, String>,
+        is_dark: bool,
+        highlight: egui::Color32,
+    ) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Col {
+            Band(u8),
+            Ant(u8),
+            Mode(&'static str),
+        }
+
+        const NAME_W: f32 = 130.0;
+        const BAND_W: f32 = 28.0;
+        const ANT_W: f32 = 26.0;
+        const MODE_W: f32 = 54.0;
+        const HEAD_H: f32 = 18.0;
+        const ROW_H: f32 = 26.0;
+
+        // Columns after the antenna name: (kind, header text, width)
+        let mut cols: Vec<(Col, String, f32)> = Vec::new();
+        for &(name, id) in crate::comms::band_list() {
+            cols.push((Col::Band(id), name.trim_end_matches(" M").to_string(), BAND_W));
+        }
+        for &(_, n) in KAT_PORTS.iter() {
+            cols.push((Col::Ant(n), n.to_string(), ANT_W));
+        }
+        for &(m, label) in KAT_MODES.iter() {
+            cols.push((Col::Mode(m), label.to_string(), MODE_W));
+        }
+
+        let n_rows = self.config.band_plan.len();
+        let total_w = NAME_W + cols.iter().map(|c| c.2).sum::<f32>();
+        let total_h = HEAD_H * 2.0 + ROW_H * n_rows as f32;
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(total_w, total_h), egui::Sense::hover());
+        let painter = ui.painter_at(rect.expand(1.0));
+
+        let visuals = ui.visuals().clone();
+        let text_color = visuals.text_color();
+        let weak_color = visuals.weak_text_color();
+        let grid_stroke = egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color);
+        let group_stroke = egui::Stroke::new(1.5_f32, text_color.gamma_multiply(0.45));
+        let hover_fill = visuals.widgets.hovered.weak_bg_fill;
+        let (on_fill, on_fg) = if is_dark {
+            (egui::Color32::from_rgb(27, 58, 47), egui::Color32::from_rgb(78, 201, 176))
+        } else {
+            (egui::Color32::from_rgb(227, 242, 227), egui::Color32::from_rgb(16, 124, 16))
+        };
+        let band_tint = highlight.gamma_multiply(0.18);
+        let font = egui::FontId::proportional(13.0);
+        let small = egui::FontId::proportional(11.5);
+
+        let current_band = self.last_band;
+        let active_row = current_band
+            .and_then(|b| self.config.band_plan.iter().position(|p| p.bands.contains(&b)));
+
+        // x position of each column (after the name column)
+        let mut xs = Vec::with_capacity(cols.len());
+        let mut x = rect.left() + NAME_W;
+        for c in &cols {
+            xs.push(x);
+            x += c.2;
+        }
+        let rows_top = rect.top() + HEAD_H * 2.0;
+        let row_rect = |r: usize| {
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rows_top + ROW_H * r as f32),
+                egui::vec2(total_w, ROW_H),
+            )
+        };
+
+        // Striped rows, then the current band's column
+        for r in 0..n_rows {
+            if r % 2 == 1 {
+                painter.rect_filled(row_rect(r), 0.0, visuals.faint_bg_color);
+            }
+        }
+        for (ci, c) in cols.iter().enumerate() {
+            if let Col::Band(id) = c.0 {
+                if current_band == Some(id) {
+                    let col_rect = egui::Rect::from_min_max(
+                        egui::pos2(xs[ci], rect.top() + HEAD_H),
+                        egui::pos2(xs[ci] + c.2, rect.bottom()),
+                    );
+                    painter.rect_filled(col_rect, 0.0, band_tint);
+                }
+            }
+        }
+
+        // Group headings over the column groups
+        let group_span = |pred: &dyn Fn(Col) -> bool| {
+            let idx: Vec<usize> = (0..cols.len()).filter(|&i| pred(cols[i].0)).collect();
+            let first = *idx.first().unwrap();
+            let last = *idx.last().unwrap();
+            egui::Rect::from_min_max(
+                egui::pos2(xs[first], rect.top()),
+                egui::pos2(xs[last] + cols[last].2, rect.top() + HEAD_H),
+            )
+        };
+        for (title, span) in [
+            ("Bands (m)", group_span(&|c| matches!(c, Col::Band(_)))),
+            ("KAT500 Ant", group_span(&|c| matches!(c, Col::Ant(_)))),
+            ("KAT500 Mode", group_span(&|c| matches!(c, Col::Mode(_)))),
+        ] {
+            painter.text(span.center(), egui::Align2::CENTER_CENTER, title, small.clone(), weak_color);
+        }
+        painter.text(
+            egui::pos2(rect.left() + 6.0, rect.top() + HEAD_H * 1.5),
+            egui::Align2::LEFT_CENTER,
+            "Antenna",
+            font.clone(),
+            text_color,
+        );
+
+        // Column headings
+        for (ci, c) in cols.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(xs[ci], rect.top() + HEAD_H),
+                egui::vec2(c.2, HEAD_H),
+            );
+            let is_current = matches!(c.0, Col::Band(id) if current_band == Some(id));
+            let (f, color) = if is_current {
+                (egui::FontId::proportional(13.0), highlight)
+            } else {
+                (small.clone(), text_color)
+            };
+            painter.text(cell.center(), egui::Align2::CENTER_CENTER, &c.1, f, color);
+        }
+
+        // Body: antenna names and clickable cells
+        let mut clicked: Option<(usize, Col)> = None;
+        for r in 0..n_rows {
+            let top = rows_top + ROW_H * r as f32;
+            let ep = ANTENNA_ENDPOINTS[r];
+            let name = labels.get(ep).map(|s| s.as_str()).unwrap_or(ep);
+
+            let name_rect =
+                egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(NAME_W, ROW_H));
+            ui.interact(name_rect, ui.id().with(("wr9r_bp_name", r)), egui::Sense::hover())
+                .on_hover_text(name);
+            let name_color = if active_row == Some(r) { highlight } else { text_color };
+            painter.with_clip_rect(name_rect.shrink(2.0)).text(
+                egui::pos2(name_rect.left() + 6.0, name_rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                name,
+                font.clone(),
+                name_color,
+            );
+
+            let plan = &self.config.band_plan[r];
+            for (ci, c) in cols.iter().enumerate() {
+                let cell = egui::Rect::from_min_size(egui::pos2(xs[ci], top), egui::vec2(c.2, ROW_H));
+                let resp = ui.interact(
+                    cell,
+                    ui.id().with(("wr9r_bp_cell", r, ci)),
+                    egui::Sense::click(),
+                );
+                let on = match c.0 {
+                    Col::Band(id) => plan.bands.contains(&id),
+                    Col::Ant(n) => plan.kat_ant == n,
+                    Col::Mode(m) => plan.kat_mode == m,
+                };
+                let inner = cell.shrink(3.0);
+                if on {
+                    painter.rect_filled(inner, 3.0, on_fill);
+                    painter.rect_stroke(inner, 3.0, egui::Stroke::new(1.0_f32, on_fg));
+                } else if resp.hovered() {
+                    painter.rect_filled(inner, 3.0, hover_fill);
+                }
+                // Bands are shown by the fill alone; port / mode cells carry their label
+                if !matches!(c.0, Col::Band(_)) {
+                    let color = if on { on_fg } else { weak_color };
+                    painter.text(cell.center(), egui::Align2::CENTER_CENTER, &c.1, small.clone(), color);
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    clicked = Some((r, c.0));
+                }
+            }
+        }
+
+        // Grid lines: every row and column, heavier between groups
+        for r in 0..=n_rows {
+            let y = rows_top + ROW_H * r as f32;
+            let stroke = if r == 0 { group_stroke } else { grid_stroke };
+            painter.hline(rect.left()..=rect.right(), y, stroke);
+        }
+        painter.hline(xs[0]..=rect.right(), rect.top() + HEAD_H, grid_stroke);
+        for (ci, c) in cols.iter().enumerate() {
+            let group_start = ci == 0 || std::mem::discriminant(&cols[ci - 1].0) != std::mem::discriminant(&c.0);
+            if group_start {
+                painter.vline(xs[ci], rect.top()..=rect.bottom(), group_stroke);
+            } else {
+                painter.vline(xs[ci], (rect.top() + HEAD_H)..=rect.bottom(), grid_stroke);
+            }
+        }
+        painter.rect_stroke(rect, 0.0, group_stroke);
+
+        // Apply a click: a band selects only one antenna
+        if let Some((r, col)) = clicked {
+            let plan = &mut self.config.band_plan;
+            match col {
+                Col::Band(id) => {
+                    let was_on = plan[r].bands.contains(&id);
+                    for p in plan.iter_mut() {
+                        p.bands.retain(|&b| b != id);
+                    }
+                    if !was_on {
+                        plan[r].bands.push(id);
+                        plan[r].bands.sort_unstable();
+                    }
+                }
+                Col::Ant(n) => plan[r].kat_ant = n,
+                Col::Mode(m) => plan[r].kat_mode = m.to_string(),
+            }
+            self.config.save();
+        }
     }
 }
