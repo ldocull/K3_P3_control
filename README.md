@@ -261,7 +261,15 @@ Expect a small dip and spike right at the centre; this happens with any I/Q pana
 - **CW / Data decode**: a ticker of the K3's decoded text (`TB;`). Turn it on with the
   **CW Decode** button.
 - **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
-  the KAT500 tuner remote.
+  the KAT500 tuner remote. **Stay on top** keeps the window above other windows.
+  - **Direct connect to the K3** (ticked by default): the switch and KAT500 are wired to
+    the K3 and follow its band on their own.
+  - Unticked (IP connected only), a band table appears: one row per antenna, named like
+    the switch buttons. Click cells to pick each antenna's bands (160–6 m, one antenna
+    per band) and the KAT500 antenna (1–3) and mode (AUTO / MAN / BYPASS) to use with
+    it. When the K3's band (VFO A) changes, the app selects that antenna and sets the
+    KAT500. The current band and its antenna are highlighted, and a status line shows
+    the last change.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
@@ -288,9 +296,11 @@ as N3FJP's rig interface.
   sends the CW (see **CW messages and keyboard** below).
 - N3FJP relays its DX spots, F-keys pressed in N3FJP send this app's CW messages, and the
   contest serial number follows N3FJP's.
-- **Enter logs QSO** (top bar, needs the link): Enter in this window logs the contact in
-  N3FJP, as if Enter were pressed there, in any mode. It is ignored while a text box is
-  being typed in, and `✔ Logged` or `Not logged` shows briefly beside the checkbox.
+- **Enter logs / Esc clears** (top bar, needs the link): Enter in this window logs the
+  contact in N3FJP, as if Enter were pressed there, in any mode, and Esc clears N3FJP's
+  entry without logging it. Both are ignored while a text box is being typed in.
+  `✔ Logged`, `Not logged` or `Entry cleared` shows briefly beside the checkbox. If CW
+  was sent in the last 30 seconds, the first Esc stops the CW and the next one clears.
 
 **DX spot flags**: spots appear as flags across the panadapter. They can come from three
 feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
@@ -435,7 +445,7 @@ The app creates these files in the folder it runs from:
 |---|---|
 | `p3_config.json` | Radio (K3 / KX3), COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
-| `station_config.json` | IP addresses of the antenna switch and the KAT500 |
+| `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table, stay on top |
 
 They are personal to your station, so they are left out of the repo by `.gitignore`.
 
