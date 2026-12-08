@@ -1,6 +1,6 @@
 /*
     K3 P3 Control Application
-    Version: WR9R V2.3 (Rust)
+    Version: WR9R (Rust)
     Nov 30, 2026
     Author: Larry O'Cull c/o copilot
 */
@@ -2290,13 +2290,7 @@ impl ElecraftP3App {
     /// dialog is taking the key. Any mode.
     fn enter_log_frame(&mut self, ctx: &egui::Context) {
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
-        if enter
-            && self.config.enter_logs
-            && self.n3fjp.is_connected()
-            && self.freq_dialog.is_none()
-            && ctx.memory(|m| m.focused().is_none())
-            && self.n3fjp.enter_qso()
-        {
+        if enter && self.log_keys_ok(ctx) && self.n3fjp.enter_qso() {
             self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
         }
         if let Some(n) = self.n3fjp.take_enter_result() {
@@ -2306,6 +2300,15 @@ impl ElecraftP3App {
                 ("Not logged: see N3FJP".to_string(), false, Instant::now())
             });
         }
+    }
+
+    /// Enter / Esc go to N3FJP: turned on, the link is up, and no text box or dialog
+    /// is taking the key.
+    fn log_keys_ok(&self, ctx: &egui::Context) -> bool {
+        self.config.enter_logs
+            && self.n3fjp.is_connected()
+            && self.freq_dialog.is_none()
+            && ctx.memory(|m| m.focused().is_none())
     }
 
     /// "Enter logs QSO" in the top bar, with the outcome of the last Enter beside it.
@@ -2324,11 +2327,13 @@ impl ElecraftP3App {
         let r = ui
             .add_enabled(
                 connected,
-                egui::Checkbox::new(&mut self.config.enter_logs, "Enter logs QSO"),
+                egui::Checkbox::new(&mut self.config.enter_logs, "Enter logs / Esc clears"),
             )
             .on_hover_text(
-                "Enter in this window (when no text box is being typed in) logs the contact \
-                 in N3FJP, as if Enter were pressed there. Any mode.",
+                "In this window (when no text box is being typed in):\n\
+                 Enter logs the contact in N3FJP, as if Enter were pressed there.\n\
+                 Esc clears N3FJP's entry without logging it. If CW is being sent, the \
+                 first Esc stops the CW and the next one clears.\nAny mode.",
             )
             .on_disabled_hover_text("Needs the N3FJP link (Setup)");
         if r.changed() {
@@ -2425,9 +2430,13 @@ impl ElecraftP3App {
         if f12 {
             self.cw_type_open = !self.cw_type_open;
         }
-        if esc && (self.cw.active_within(Duration::from_secs(30)) || self.cw_waiting_call.is_some())
-        {
-            self.cw_stop();
+        // Esc stops CW first; with no CW going it clears N3FJP's entry (when turned on)
+        if esc {
+            if self.cw.active_within(Duration::from_secs(30)) || self.cw_waiting_call.is_some() {
+                self.cw_stop();
+            } else if self.log_keys_ok(ctx) && self.n3fjp.clear_qso() {
+                self.log_note = Some(("Entry cleared".to_string(), true, Instant::now()));
+            }
         }
 
         // F-keys pressed in N3FJP

@@ -206,6 +206,18 @@ impl N3fjpLink {
         true
     }
 
+    /// Clear N3FJP's entry fields without logging, as if Esc were pressed there.
+    pub fn clear_qso(&self) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        self.outbox
+            .lock()
+            .unwrap()
+            .push_back("<CMD><ACTION><VALUE>CLEAR</VALUE></CMD>\r\n".to_string());
+        true
+    }
+
     /// N3FJP's answer to the last ENTER, once: records added (1 logged, 0 not).
     pub fn take_enter_result(&self) -> Option<u32> {
         self.n3.enter_result.lock().unwrap().take().map(|(n, _)| n)
