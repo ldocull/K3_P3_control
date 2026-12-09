@@ -8,7 +8,8 @@ panadapter.
 - **I/Q panadapter (KX3, or a K3 without a P3)**: it draws its own spectrum and waterfall
   from the radio's I/Q output through a PC sound card, with the same click-to-tune, spot
   flags and markers. On the KX3 this is the RX I/Q jack, or the PX3's RX I/Q PC jack.
-- **No panadapter**: it shows a K3-style amber LCD in its place.
+- **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
+  meters, both, or nothing at all (for the least radio traffic in digital modes).
 
 Every way, it also has:
 
@@ -46,7 +47,7 @@ lit.*
   - the radio's **I/Q output** into a **stereo line input** on the PC (**Panadapter:
     I/Q**). On the KX3: the RX I/Q jack, or the PX3's RX I/Q PC jack. On a K3 without a
     P3, an I/Q converter on the K3's IF output should work the same way (not yet tested).
-  - none: choose **Panadapter: None** and the app shows the LCD instead.
+  - none: choose **Panadapter: None**, and pick what fills the window with **Deck**.
 - *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
   tuner on the network (TCP port 4627).
 
@@ -55,7 +56,7 @@ lit.*
 1. Click **Setup...** at the bottom left.
 2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
 3. Under **Panadapter**, pick **P3 (video)**, **I/Q (sound card)** (see
-   [I/Q panadapter](#iq-panadapter-sound-card)) or **None (radio display)**.
+   [I/Q panadapter](#iq-panadapter-sound-card)) or **None**.
 4. With a P3, pick the **video source** the P3 is connected to. With I/Q, pick the
    **I/Q input** and **sample rate**, then calibrate it as described under
    [I/Q panadapter](#iq-panadapter-sound-card).
@@ -120,26 +121,37 @@ display flicks into its menu for a moment when you click one.
   marker instead of the VFO.
 - **SCALE** (left slider, 10–80 dB) and **REF** level (right slider, −170 to +10 dBm).
 
-### The bottom deck (P3 mode)
+### The deck
 
 The **Deck** dropdown at the top right chooses what sits under the panadapter:
 
-- **K3 Meters**: analog S-meter, power (with peak hold) and SWR meters.
+- **Meters**: analog S-meter, power (with peak hold) and SWR meters.
 - **K3 LCD**: a compact version of the K3 display described below.
 - **None**: nothing, so the panadapter gets the most room.
 
+With **Panadapter: None**, the deck fills the window instead, and has one more choice:
+
+- **K3 LCD**, or **LCD + Meters** with the meters under it. Both grow to fill the window.
+- **Meters** alone, as large as the window's width allows.
+- **None**: nothing but the controls, and the window can shrink to just those. No meter
+  or LCD readings are polled, so the app asks the radio the least: best for digital
+  modes, where WSJT-X and others share the radio through this app.
+
+Each panadapter setting remembers its own deck choice.
+
 ![P3 panadapter with the analog K3 meters in the bottom deck](docs/p3-deck-meters.jpg)
 
-*P3 mode with **Deck: K3 Meters**, reading S8 on the signal at VFO A.*
+*P3 mode with **Deck: Meters**, reading S8 on the signal at VFO A.*
 
 ### K3 LCD
 
-The LCD is shown in place of the P3 video when there is no P3, or in the bottom deck when
-you pick **Deck: K3 LCD**. It looks like the K3's own display:
+The LCD is shown in the bottom deck when you pick **Deck: K3 LCD**, or fills the window
+with **Panadapter: None** and **Deck: K3 LCD** or **LCD + Meters**. It looks like the
+K3's own display:
 
 ![The K3 LCD filling the window with no P3, during TUNE](docs/no-p3-lcd.jpg)
 
-*No P3 (**Panadapter: None**), transmitting with TUNE. The bargraph shows SWR on the
+*No panadapter (**Panadapter: None**, **Deck: K3 LCD**), transmitting with TUNE. The bargraph shows SWR on the
 left and RF power on the right, and the filter is 1.05 kHz wide.*
 
 - **VFO A** in large digits to 1 Hz, and **VFO B** below it to 10 Hz.
@@ -168,15 +180,13 @@ The LCD is also a control:
 *With the mouse over the passband it is framed, and ▸ marks BW as the value the wheel
 will change.*
 
-Without a P3, the **K3 Meters** checkbox puts the analog meters under the LCD. They grow
-to fill the window.
-
 ### Meters
 
 With the meters or the LCD on screen, the app keeps the K3's meter in **SWR/RF** mode
 (`TM0;`), so the power reading is real RF output rather than ALC. It sends this when the
 meters are turned on, when the radio connects, and at the start of each transmission.
-With the meters off, the radio's METER button works as normal.
+With the meters off, the radio's METER button works as normal. With **Deck: None** no
+meter readings are asked for at all.
 
 ### KX3
 
@@ -189,7 +199,7 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
   (tenths of a watt) on a 0-15 W scale, and SWR from `SW` (KX3 firmware 2.93 or later).
   `TM0` is not sent.
 - The **PX3** has no video output. Use the **I/Q panadapter** below, or set
-  **Panadapter: None** for the LCD display.
+  **Panadapter: None** with **Deck: K3 LCD** for the LCD display.
 
 ### I/Q panadapter (sound card)
 

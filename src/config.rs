@@ -24,6 +24,10 @@ pub struct AppConfig {
     // show_meters checkbox decides (see deck_view).
     #[serde(default)]
     pub p3_deck: Option<DeckView>,
+    // With no panadapter: what fills the window (None polls no meters at all). Unset in
+    // older configs, where the LCD shows, with the meters if show_meters is on.
+    #[serde(default)]
+    pub bare_deck: Option<DeckView>,
     // Last mic input / speaker count sent to the K3 from this app (None: never sent). The
     // K3 cannot report these over CAT, so this is not necessarily what the radio is set to.
     #[serde(default)]
@@ -253,6 +257,7 @@ impl Default for AppConfig {
             show_meters: true,
             p3_present: true,
             p3_deck: None,
+            bare_deck: None,
             mic_line_in: None,
             two_speakers: None,
             cw_decode_enabled: false,
@@ -331,14 +336,6 @@ impl Radio {
         }
     }
 
-    /// Short name for labels ("K3 LCD", "KX3 Meters").
-    pub fn name(self) -> &'static str {
-        match self {
-            Radio::K3 => "K3",
-            Radio::KX3 => "KX3",
-        }
-    }
-
     /// Switch codes for SWT / SWH (K3 Table 7, KX3 Table 8 of the programmer's reference).
     pub fn switches(self) -> Switches {
         match self {
@@ -363,12 +360,14 @@ pub struct Switches {
     pub tune: u8,
 }
 
-/// What the bottom deck shows when a P3 is fitted.
+/// What the deck shows: under a panadapter, or filling the window without one.
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeckView {
     None,
     Meters,
     Lcd,
+    /// The LCD with the meters under it (no panadapter only)
+    LcdMeters,
 }
 
 impl DeckView {
@@ -377,23 +376,56 @@ impl DeckView {
             DeckView::None => "None",
             DeckView::Meters => "Meters",
             DeckView::Lcd => "K3 LCD",
+            DeckView::LcdMeters => "LCD + Meters",
         }
+    }
+
+    pub fn has_lcd(self) -> bool {
+        matches!(self, DeckView::Lcd | DeckView::LcdMeters)
     }
 }
 
 impl AppConfig {
-    /// The bottom-deck choice (P3 fitted), falling back to the older meters checkbox.
+    /// The deck choice for the current panadapter setting (each remembers its own),
+    /// falling back to the older meters checkbox.
     pub fn deck_view(&self) -> DeckView {
-        self.p3_deck.unwrap_or(if self.show_meters {
-            DeckView::Meters
+        if self.pan_shown() {
+            match self.p3_deck {
+                Some(DeckView::LcdMeters) => DeckView::Lcd,
+                Some(v) => v,
+                None if self.show_meters => DeckView::Meters,
+                None => DeckView::None,
+            }
         } else {
-            DeckView::None
-        })
+            self.bare_deck.unwrap_or(if self.show_meters {
+                DeckView::LcdMeters
+            } else {
+                DeckView::Lcd
+            })
+        }
     }
 
-    /// The K3 LCD is on screen: in place of the P3, or in the deck beside it.
+    /// Set the deck for the current panadapter setting.
+    pub fn set_deck_view(&mut self, v: DeckView) {
+        if self.pan_shown() {
+            self.p3_deck = Some(v);
+        } else {
+            self.bare_deck = Some(v);
+        }
+    }
+
+    /// The deck choices for the current panadapter setting.
+    pub fn deck_choices(&self) -> &'static [DeckView] {
+        if self.pan_shown() {
+            &[DeckView::None, DeckView::Meters, DeckView::Lcd]
+        } else {
+            &[DeckView::None, DeckView::Meters, DeckView::Lcd, DeckView::LcdMeters]
+        }
+    }
+
+    /// The K3 LCD is on screen: in the deck, or filling the window with no panadapter.
     pub fn lcd_shown(&self) -> bool {
-        !self.pan_shown() || self.deck_view() == DeckView::Lcd
+        self.deck_view().has_lcd()
     }
 
     /// The I/Q panadapter is in use (no P3).
@@ -412,12 +444,9 @@ impl AppConfig {
     }
 
     /// Rig meter readings (BG; / SW;) are needed: by the meters or by the LCD bargraph.
+    /// With Deck: None nothing is, so the radio is polled least.
     pub fn meters_polled(&self) -> bool {
-        if self.pan_shown() {
-            self.deck_view() != DeckView::None
-        } else {
-            true
-        }
+        self.deck_view() != DeckView::None
     }
 
     /// The panadapter spot filter from these settings.
