@@ -339,8 +339,24 @@ impl Radio {
     /// Switch codes for SWT / SWH (K3 Table 7, KX3 Table 8 of the programmer's reference).
     pub fn switches(self) -> Switches {
         match self {
-            Radio::K3 => Switches { swap_ab: 11, copy_ab: 13, split: 13, spot: 42, tune: 16 },
-            Radio::KX3 => Switches { swap_ab: 24, copy_ab: 25, split: 25, spot: 28, tune: 16 },
+            Radio::K3 => Switches {
+                swap_ab: 11,
+                copy_ab: 13,
+                split: 13,
+                spot: 42,
+                tune: 16,
+                nr: "SWT34;",
+                ntch: "SWT32;",
+            },
+            Radio::KX3 => Switches {
+                swap_ab: 24,
+                copy_ab: 25,
+                split: 25,
+                spot: 28,
+                tune: 16,
+                nr: "SWH19;",
+                ntch: "SWH20;",
+            },
         }
     }
 }
@@ -358,6 +374,10 @@ pub struct Switches {
     pub spot: u8,
     /// TUNE (hold)
     pub tune: u8,
+    /// Noise reduction on/off: K3 NR (tap), KX3 PRE (hold)
+    pub nr: &'static str,
+    /// Notch on/off: K3 NTCH (tap), KX3 APF (hold)
+    pub ntch: &'static str,
 }
 
 /// What the deck shows: under a panadapter, or filling the window without one.

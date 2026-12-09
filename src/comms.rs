@@ -105,6 +105,9 @@ pub struct RigState {
     pub vox: Option<bool>,      // VX;
     pub nb: Option<bool>,       // NB; (main receiver)
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
+    // Noise reduction and notch (auto or manual), from DS; read in K3 extended mode (K31)
+    pub nr: Option<bool>,
+    pub ntch: Option<bool>,
     pub center_hz: Option<u32>, // IS; passband centre (audio Hz)
     pub cw_pitch_hz: Option<u32>, // CW; (10 Hz units on the wire)
     // CW keyer speed in WPM (KS;)
@@ -117,6 +120,13 @@ pub struct RigState {
 
 /// Everything the K3 LCD's annunciators need, in one burst (sent when an LCD appears).
 pub const LCD_STATUS_QUERY: &str = "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;";
+
+/// The filter's width, shift and CW pitch: what the I/Q display's passband bars need.
+pub const PASSBAND_QUERY: &str = "BW;IS;CW;";
+
+/// NR and notch state. Only DS reports them, and only in K3 extended mode, so switch to
+/// it for this one read and straight back (one burst, so nothing else is sent between).
+pub const NR_NTCH_QUERY: &str = "K31;DS;K30;";
 
 impl Default for RigState {
     fn default() -> Self {
@@ -153,6 +163,8 @@ impl Default for RigState {
             vox: None,
             nb: None,
             full_qsk: None,
+            nr: None,
+            ntch: None,
             center_hz: None,
             cw_pitch_hz: None,
             keyer_wpm: None,
@@ -252,6 +264,9 @@ pub fn serial_worker(
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: poll its front-panel annunciators (AN / GT / PA / RA / BW)
     lcd_active: Arc<AtomicBool>,
+    // I/Q panadapter on screen: poll the filter width / shift / pitch for its passband bars
+    // (the LCD poll already includes them)
+    passband_active: Arc<AtomicBool>,
     // The radio is a KX3: no TM, no R/T flag in BG (TX from TQ), power from PO
     kx3_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -282,6 +297,8 @@ pub fn serial_worker(
     let re_nb = Regex::new(r"NB[01];").unwrap();
     // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
     let re_ic = Regex::new(r"^IC(.{5});").unwrap();
+    // DS: 8 display characters, the icon byte and (in K31 mode) the extra icon byte
+    let re_ds = Regex::new(r"^DS(.{8})(.)(.);").unwrap();
     // IS: a space, then the passband centre in Hz
     let re_is = Regex::new(r"IS (\d{4});").unwrap();
     // CW pitch, 10 Hz units (anchored: "CW" can turn up inside other text)
@@ -305,6 +322,8 @@ pub fn serial_worker(
         }
         if lcd {
             init_cmd.extend_from_slice(LCD_STATUS_QUERY.as_bytes());
+        } else if passband_active.load(Ordering::Relaxed) {
+            init_cmd.extend_from_slice(PASSBAND_QUERY.as_bytes());
         }
         init_cmd.extend_from_slice(b"FB;FT;FR;LK;LK$;KS;");
         if cw_on {
@@ -611,6 +630,19 @@ pub fn serial_worker(
                             let v = m.as_str().as_bytes()[2] == b'1';
                             changed |= st.nb != Some(v);
                             st.nb = Some(v);
+                        } else if let Some(c) = re_ds.captures(&msg) {
+                            // Extra icon byte (K31): bit 2 = NR, bit 1 = NTCH, bit 0 = manual
+                            // notch. Bit 7 is always set; without it the byte is not valid.
+                            if let Some(ch) = c[3].chars().next() {
+                                let f = ch as u32;
+                                if f & 0x80 != 0 {
+                                    let nr = f & 0x04 != 0;
+                                    let ntch = f & 0x03 != 0;
+                                    changed |= st.nr != Some(nr) || st.ntch != Some(ntch);
+                                    st.nr = Some(nr);
+                                    st.ntch = Some(ntch);
+                                }
+                            }
                         } else if let Some(c) = re_ic.captures(&msg) {
                             // Byte c (third flag byte), bit 6 = full QSK
                             if let Some(ch) = c[1].chars().nth(2) {
@@ -670,6 +702,8 @@ pub fn serial_worker(
             let meters_active = meter_poll_active.load(Ordering::Relaxed);
             let p3 = p3_active.load(Ordering::Relaxed);
             let lcd = lcd_active.load(Ordering::Relaxed);
+            // The LCD poll already carries BW / IS / CW
+            let passband = !lcd && passband_active.load(Ordering::Relaxed);
             let is_tx = rig_state.lock().unwrap().is_tx;
             // Fast while something is changing (our commands, rig-side changes) or transmitting.
             let active = is_tx || Instant::now() < active_until;
@@ -759,6 +793,9 @@ pub fn serial_worker(
                                 c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                             }
                             if slow_step == 2 {
+                                if passband {
+                                    c.extend_from_slice(PASSBAND_QUERY.as_bytes());
+                                }
                                 c.extend_from_slice(b"SB;");
                             }
                             c
@@ -775,6 +812,8 @@ pub fn serial_worker(
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
                     if lcd {
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
+                    } else if passband && idle_step == 1 {
+                        c.extend_from_slice(PASSBAND_QUERY.as_bytes());
                     }
                     c
                 };
