@@ -45,7 +45,9 @@ lit.*
 
 From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
 
-- **`K3_P3-windows-x64.zip`**: unzip it anywhere and run `K3_P3.exe`. It includes
+- **`K3_P3-windows-x64.zip`**: unzip it (right-click > **Extract All**) and run `K3_P3.exe`
+  from the extracted `K3_P3` folder; running it from inside the zip leaves the
+  `rtl-sdr` folder behind. It includes
   `rtl_tcp` for the [RTL-SDR panadapter](#rtl-sdr-panadapter-k3-if-out) in the
   `rtl-sdr` folder.
 - **`K3_P3.exe`** on its own, to upgrade an existing install (put it in place of the old

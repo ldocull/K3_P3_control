@@ -1276,7 +1276,15 @@ impl ElecraftP3App {
                                         ),
                                         None => ui.colored_label(
                                             egui::Color32::from_rgb(230, 150, 40),
-                                            egui::RichText::new("rtl_tcp.exe not found").small(),
+                                            egui::RichText::new(format!(
+                                                "rtl_tcp.exe not found. Looked for:\n{}",
+                                                iq::rtl::rtl_tcp_candidates(&self.config.rtl_tcp_path)
+                                                    .iter()
+                                                    .map(|p| format!("  {}", p.display()))
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n")
+                                            ))
+                                            .small(),
                                         ),
                                     };
                                 }

@@ -1083,21 +1083,27 @@ pub mod rtl {
     /// Where to look for rtl_tcp.exe when no path is set: an rtl-sdr folder beside the
     /// program, beside the program, and the same two in the working folder.
     pub fn find_rtl_tcp(path: &str) -> Option<std::path::PathBuf> {
+        rtl_tcp_candidates(path).into_iter().find(|p| p.is_file())
+    }
+
+    /// Every place find_rtl_tcp looks, in order (for "not found" messages).
+    pub fn rtl_tcp_candidates(path: &str) -> Vec<std::path::PathBuf> {
         let path = path.trim();
         if !path.is_empty() {
-            let p = std::path::PathBuf::from(path);
-            return p.is_file().then_some(p);
+            return vec![std::path::PathBuf::from(path)];
         }
         let mut dirs = Vec::new();
         if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
             dirs.push(d);
         }
         if let Ok(d) = std::env::current_dir() {
-            dirs.push(d);
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
         }
         dirs.iter()
             .flat_map(|d| [d.join("rtl-sdr").join("rtl_tcp.exe"), d.join("rtl_tcp.exe")])
-            .find(|p| p.is_file())
+            .collect()
     }
 
     /// (host, port) of a host:port address, if the host is this PC.
