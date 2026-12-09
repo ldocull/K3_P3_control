@@ -93,7 +93,7 @@ Between the cards are the front-panel buttons:
 | Button | What it does |
 |---|---|
 | A/B | Swap VFO A and VFO B |
-| A=B | Copy VFO A to VFO B |
+| A>B | Copy VFO A to VFO B. On the K3 its filter (width and shift) is copied too |
 | SPLIT | Split on / off (receive on A, transmit on B) |
 | SPOT | Spot tone |
 | TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
@@ -110,7 +110,7 @@ Under the centre buttons:
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
 
-### Filter control (under VFO A)
+### Filter controls (under the VFO cards)
 
 When the K3 LCD is not on screen, a bar under VFO A shows the receive filter, like the
 passband on the radio's own display: audio frequency, higher to the right, over 2 kHz in
@@ -125,6 +125,15 @@ in SSB, 2.2 kHz in DATA), and the width is written in the bar.
 
 The filter is read again on every band or mode change, because the radio keeps one for
 each.
+
+**VFO B's filter (K3 / K3S).** The K3 keeps a separate filter for VFO B, so a second bar,
+in VFO B's magenta, sits under VFO B and works the same way. The width is set directly
+(`BW$`). The K3 has no VFO B form of the shift command, so a shift (dragging the middle or
+an edge, or a double-click) goes through **BSET**: the app holds A/B to enter BSET, sends
+the shift once the radio reports BSET on, and taps A/B to leave it about a second after
+the last change. The bar shows **BSET** while that is happening. If BSET is already on
+at the radio, the app uses it and leaves it on. VFO B's filter is read when the radio
+connects and when VFO B's band or mode changes (the shift through a brief BSET).
 
 Either side of the VFO cards:
 
@@ -222,7 +231,7 @@ meter readings are asked for at all.
 
 With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 
-- The A/B, A=B, SPLIT and SPOT buttons send the KX3's own switch codes (TUNE is the same).
+- The A/B, A>B, SPLIT and SPOT buttons send the KX3's own switch codes (TUNE is the same).
 - **SUB** becomes **DUAL** (dual watch).
 - **MIC/LINE** sets MIC BIAS (menu 135) and the mic's PTT (MIC BTN, menu 082): both off
   for LINE, both on for MIC. The **SPKRS** button is hidden: the KX3 has no such menu
@@ -536,8 +545,8 @@ src/
 | Band | `BN` (VFO A only; VFO B's band follows its frequency), `BN$` |
 | Mode | `MD` / `MD$` (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM, 6 DATA, 7 CW-R, 9 DATA-R) |
 | Split | `FT` / `FR` |
-| Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE, `SWT34` NR, `SWT32` NTCH |
-| Buttons (KX3) | `SWT24` A/B, `SWT25` A=B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE, `SWH19` NR, `SWH20` NTCH |
+| Buttons | `SWT11` A/B, `SWT13` A>B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE, `SWT34` NR, `SWT32` NTCH |
+| Buttons (KX3) | `SWT24` A/B, `SWT25` A>B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE, `SWH19` NR, `SWH20` NTCH |
 | Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
 | Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
@@ -547,7 +556,7 @@ src/
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
 | Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode); KX3: `PO` (power), no `TM0` |
 | LCD annunciators | `AN` antenna, `GT` AGC, `PA` preamp, `RA` attenuator, `NB` noise blanker, `VX` VOX, `IC` (full QSK flag) |
-| Filter | `BW` width (10 Hz units), `IS` shift / centre (`IS 9999;` re-centres), `CW` pitch |
+| Filter | `BW` width (10 Hz units), `IS` shift / centre (`IS 9999;` re-centres), `CW` pitch; VFO B (K3): `BW$` width, `IS` in BSET (`SWH11` in, `SWT11` out, `IC` byte a bit 6 = BSET) |
 | Text decode | `TB`, `TT0` |
 | CW sending | `KY` text (`KY;` buffer state), `KS` keyer speed, `DT` DATA sub-mode for digital spots |
 | P3 | `#SPN`, `#SCL`, `#REF`, `#MKA` / `#MKB`, `#MFA` / `#MFB`, `#QSY` |

@@ -115,6 +115,20 @@ enum PbGrab {
     Mid,
 }
 
+/// A short spell of BSET (K3), to set or read VFO B's filter shift: IS has no VFO B form,
+/// so the radio is put into BSET (hold A/B), the commands go once it reports BSET on, and
+/// a tap of A/B takes it out again after a moment with nothing more to send. The tap is
+/// only sent once BSET is confirmed on, since outside BSET it would swap the VFOs.
+struct BsetJob {
+    /// Commands waiting for BSET to come on
+    pending: String,
+    /// BSET has been seen on
+    entered: bool,
+    started: Instant,
+    /// Last command sent or queued
+    last: Instant,
+}
+
 /// A drag on the filter control: where it started, and the passband it is making
 /// (audio Hz, low and high edges).
 struct PbDrag {
@@ -265,7 +279,12 @@ struct ElecraftP3App {
     filter_pending: Option<(bool, u32, Instant)>,
     // Filter control under VFO A: a drag in progress, when it last sent, and the band /
     // mode the filter was last read for (it is read again when they change)
-    pb_drag: Option<PbDrag>,
+    // One per filter control: [VFO A, VFO B]
+    pb_drag: [Option<PbDrag>; 2],
+    // VFO B's filter shift being set / read through BSET (K3)
+    bset_job: Option<BsetJob>,
+    // VFO B's band and mode its filter was last read for
+    pb_seen_b: Option<(Option<u8>, Option<u8>)>,
     pb_last_send: Instant,
     pb_seen: Option<(Option<u8>, Option<u8>)>,
     serial_tx: Sender<SerialCmd>,
@@ -466,7 +485,9 @@ impl ElecraftP3App {
             wheel_pending: None,
             filter_adjust_shift: false,
             filter_pending: None,
-            pb_drag: None,
+            pb_drag: [None, None],
+            bset_job: None,
+            pb_seen_b: None,
             pb_last_send: Instant::now(),
             pb_seen: None,
             serial_tx,
@@ -1938,18 +1959,123 @@ impl ElecraftP3App {
         }
     }
 
-    /// Filter control under VFO A (shown when the K3 LCD is not): the receive passband as
-    /// a bar. Drag the middle to shift it, drag an edge to move that edge, the wheel makes
-    /// it wider (up) or narrower (down), a double-click re-centres it. Like the K3's own
-    /// display it shows audio, higher to the right, in every mode.
-    fn filter_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, dark: bool) {
+    /// Run `cmds` with the K3 in BSET (VFO B's settings): straight away if it is in BSET
+    /// already, otherwise once it reports BSET on (see BsetJob).
+    fn bset_run(&mut self, cmds: &str) {
+        let now = Instant::now();
+        if let Some(j) = &mut self.bset_job {
+            j.last = now;
+            if j.entered {
+                self.send_cat(cmds);
+            } else {
+                j.pending.push_str(cmds);
+            }
+            return;
+        }
+        let in_bset = {
+            let mut st = self.rig_state.lock().unwrap();
+            let v = st.bset == Some(true);
+            if !v {
+                // Wait for the IC reply after the hold, not an older one
+                st.bset = None;
+            }
+            v
+        };
+        if in_bset {
+            // BSET put on at the radio: use it, and leave it to the operator
+            self.send_cat(cmds);
+        } else {
+            self.send_cat("SWH11;IC;");
+            self.bset_job = Some(BsetJob {
+                pending: cmds.to_string(),
+                entered: false,
+                started: now,
+                last: now,
+            });
+        }
+    }
+
+    /// Move a BSET spell along (each frame): send what waits once BSET is on, and leave
+    /// BSET when nothing more has come for a moment and the B filter is not being dragged.
+    fn bset_tick(&mut self) {
+        let Some(j) = &mut self.bset_job else { return };
+        let bset = self.rig_state.lock().unwrap().bset;
+        if !j.entered {
+            if bset == Some(true) {
+                j.entered = true;
+                j.last = Instant::now();
+                let cmds = std::mem::take(&mut j.pending);
+                if !cmds.is_empty() {
+                    self.send_cat(&cmds);
+                }
+            } else if j.started.elapsed() > Duration::from_millis(2500) {
+                // BSET never came on (transmitting, busy): nothing to undo
+                self.bset_job = None;
+            }
+        } else if bset == Some(false) {
+            // Taken out of BSET at the radio
+            self.bset_job = None;
+        } else if self.pb_drag[1].is_none() && j.last.elapsed() > Duration::from_millis(1200) {
+            self.bset_job = None;
+            self.rig_state.lock().unwrap().bset = None;
+            self.send_cat("SWT11;IC;");
+        }
+    }
+
+    /// Read VFO B's filter (K3): the width directly, the shift through BSET.
+    fn read_filter_b(&mut self) {
+        self.send_cat("BW$;");
+        let mode = self.vfo_b_mode;
+        let pitch = self.rig_state.lock().unwrap().cw_pitch_hz;
+        if nominal_center_hz(mode, pitch) > 0.0 {
+            self.bset_run("IS;");
+        }
+    }
+
+    /// Copy VFO A's filter to VFO B (K3), after A>B.
+    fn copy_filter_a_to_b(&mut self) {
+        let (bw, is_hz) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.bw_hz, st.center_hz)
+        };
+        if let Some(bw) = bw {
+            self.rig_state.lock().unwrap().bw_b_hz = Some(bw);
+            self.send_cat(&format!("BW${:04};BW$;", bw / 10));
+        }
+        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let pitch = self.rig_state.lock().unwrap().cw_pitch_hz;
+        if let Some(c) = is_hz.filter(|_| nominal_center_hz(mode, pitch) > 0.0) {
+            self.rig_state.lock().unwrap().center_b_hz = Some(c);
+            self.bset_run(&format!("IS {:04};IS;", c));
+        }
+    }
+
+    /// Filter control under a VFO card (shown when the K3 LCD is not): the receive passband
+    /// as a bar. Drag the middle to shift it, drag an edge to move that edge, the wheel
+    /// makes it wider (up) or narrower (down), a double-click re-centres it. Like the K3's
+    /// own display it shows audio, higher to the right, in every mode. VFO B's (K3 only)
+    /// sets the width with BW$ and the shift through BSET.
+    fn filter_control(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: egui::Rect,
+        dark: bool,
+        target: TuneTarget,
+    ) {
         const EDGE_GRAB_PX: f32 = 6.0;
         const MIN_BW: f64 = 50.0;
+        let ib = target == TuneTarget::B;
+        let i = ib as usize;
 
-        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let mode = self.vfo_band_mode(target).1;
         let (bw, is_hz, pitch) = {
             let st = self.rig_state.lock().unwrap();
-            (st.bw_hz, st.center_hz, st.cw_pitch_hz)
+            if ib {
+                (st.bw_b_hz, st.center_b_hz, st.cw_pitch_hz)
+            } else {
+                (st.bw_hz, st.center_hz, st.cw_pitch_hz)
+            }
         };
         let nominal = nominal_center_hz(mode, pitch);
         let cw = matches!(mode, Some(3) | Some(7));
@@ -1961,7 +2087,7 @@ impl ElecraftP3App {
         let x_of = |hz: f64| rect.center().x + (sign * (hz - axis_mid) / hz_per_px) as f32;
 
         let known = bw.is_some();
-        let (lo, hi) = match &self.pb_drag {
+        let (lo, hi) = match &self.pb_drag[i] {
             Some(d) => (d.lo, d.hi),
             None => {
                 let w = bw.map(|v| v as f64).unwrap_or(default_bw_hz(mode));
@@ -1972,7 +2098,7 @@ impl ElecraftP3App {
         let (xa, xb) = (x_of(lo), x_of(hi));
         let (x_left, x_right) = (xa.min(xb), xa.max(xb));
 
-        let resp = ui.interact(rect, ui.id().with("filter_control"), egui::Sense::click_and_drag());
+        let resp = ui.interact(rect, ui.id().with(("filter_control", i)), egui::Sense::click_and_drag());
 
         // Which part is under the pointer (or was taken hold of)
         let grab_at = |x: f32| {
@@ -1986,29 +2112,48 @@ impl ElecraftP3App {
         };
         if known {
             if let Some(p) = resp.hover_pos() {
-                ctx.set_cursor_icon(match self.pb_drag.as_ref().map(|d| d.grab).unwrap_or(grab_at(p.x)) {
-                    PbGrab::Mid if self.pb_drag.is_some() => egui::CursorIcon::Grabbing,
+                ctx.set_cursor_icon(match self.pb_drag[i].as_ref().map(|d| d.grab).unwrap_or(grab_at(p.x)) {
+                    PbGrab::Mid if self.pb_drag[i].is_some() => egui::CursorIcon::Grabbing,
                     PbGrab::Mid => egui::CursorIcon::Grab,
                     _ => egui::CursorIcon::ResizeHorizontal,
                 });
             }
         }
 
-        // Send a passband to the radio: width (10 Hz steps) and centre, then read both back
+        // Send a passband to the radio: width (10 Hz steps) and centre, then read both back.
+        // VFO B: the width only when it changed, the centre only when it moved (BSET).
         let send = |app: &mut Self, lo: f64, hi: f64| {
             let w = ((hi - lo) / 10.0).round().clamp(5.0, 999.0) as u32;
             let c = (((lo + hi) / 2.0) / 10.0).round().clamp(0.0, 999.0) as u32 * 10;
-            {
-                let mut st = app.rig_state.lock().unwrap();
-                st.bw_hz = Some(w * 10);
-                if nominal > 0.0 {
-                    st.center_hz = Some(c);
+            if ib {
+                let (old_w, old_c) = {
+                    let mut st = app.rig_state.lock().unwrap();
+                    let old = (st.bw_b_hz, st.center_b_hz);
+                    st.bw_b_hz = Some(w * 10);
+                    if nominal > 0.0 {
+                        st.center_b_hz = Some(c);
+                    }
+                    old
+                };
+                if old_w != Some(w * 10) {
+                    app.send_cat(&format!("BW${:04};BW$;", w));
                 }
-            }
-            if nominal > 0.0 {
-                app.send_cat(&format!("BW{:04};IS {:04};BW;IS;", w, c));
+                if nominal > 0.0 && old_c != Some(c) {
+                    app.bset_run(&format!("IS {:04};IS;", c));
+                }
             } else {
-                app.send_cat(&format!("BW{:04};BW;", w));
+                {
+                    let mut st = app.rig_state.lock().unwrap();
+                    st.bw_hz = Some(w * 10);
+                    if nominal > 0.0 {
+                        st.center_hz = Some(c);
+                    }
+                }
+                if nominal > 0.0 {
+                    app.send_cat(&format!("BW{:04};IS {:04};BW;IS;", w, c));
+                } else {
+                    app.send_cat(&format!("BW{:04};BW;", w));
+                }
             }
             app.pb_last_send = Instant::now();
         };
@@ -2020,10 +2165,10 @@ impl ElecraftP3App {
                     if nominal <= 0.0 && grab == PbGrab::Mid {
                         grab = if p.x < rect.center().x { PbGrab::Lo } else { PbGrab::Hi };
                     }
-                    self.pb_drag = Some(PbDrag { grab, x0: p.x, lo0: lo, hi0: hi, lo, hi });
+                    self.pb_drag[i] = Some(PbDrag { grab, x0: p.x, lo0: lo, hi0: hi, lo, hi });
                 }
             }
-            if let Some(mut d) = self.pb_drag.take() {
+            if let Some(mut d) = self.pb_drag[i].take() {
                 if resp.dragged() {
                     if let Some(p) = resp.interact_pointer_pos() {
                         let dhz = sign * (p.x - d.x0) as f64 * hz_per_px;
@@ -2045,7 +2190,7 @@ impl ElecraftP3App {
                             send(self, d.lo, d.hi);
                         }
                     }
-                    self.pb_drag = Some(d);
+                    self.pb_drag[i] = Some(d);
                 } else {
                     // Released: send the final passband exactly
                     send(self, d.lo, d.hi);
@@ -2053,19 +2198,38 @@ impl ElecraftP3App {
             }
 
             if resp.double_clicked() && nominal > 0.0 {
-                self.pb_drag = None;
-                self.send_cat("IS 9999;IS;");
+                self.pb_drag[i] = None;
+                if ib {
+                    self.bset_run("IS 9999;IS;");
+                } else {
+                    self.send_cat("IS 9999;IS;");
+                }
             }
 
             // Wheel: up wider, down narrower (50 Hz a notch), around the same centre
-            if resp.hovered() && self.pb_drag.is_none() {
-                let was = self.filter_adjust_shift;
-                self.filter_adjust_shift = false;
-                self.wheel_filter(ctx, bw, is_hz);
-                self.filter_adjust_shift = was;
+            if resp.hovered() && self.pb_drag[i].is_none() {
+                if ib {
+                    let notches = wheel_notches(ctx);
+                    if notches != 0 {
+                        if let Some(cur) = bw {
+                            let new = (cur as i64 + notches * 50).clamp(50, 9990) as u32;
+                            self.rig_state.lock().unwrap().bw_b_hz = Some(new);
+                            self.send_cat(&format!("BW${:04};BW$;", new / 10));
+                        }
+                    }
+                } else {
+                    let was = self.filter_adjust_shift;
+                    self.filter_adjust_shift = false;
+                    self.wheel_filter(ctx, bw, is_hz);
+                    self.filter_adjust_shift = was;
+                }
             }
         } else if resp.clicked() {
-            self.send_cat(comms::PASSBAND_QUERY);
+            if ib {
+                self.read_filter_b();
+            } else {
+                self.send_cat(comms::PASSBAND_QUERY);
+            }
         }
 
         // Draw: a track with a tick at the unshifted centre, and the passband on it
@@ -2075,7 +2239,11 @@ impl ElecraftP3App {
         } else {
             (egui::Color32::from_gray(222), egui::Color32::from_gray(150), egui::Color32::from_gray(25))
         };
-        let green = egui::Color32::from_rgb(80, 225, 130);
+        let colour = if ib {
+            egui::Color32::from_rgb(255, 80, 255)
+        } else {
+            egui::Color32::from_rgb(80, 225, 130)
+        };
         painter.rect_filled(rect, 4.0, track);
         let tx = x_of(axis_mid);
         painter.vline(tx, rect.shrink(3.0).y_range(), egui::Stroke::new(1.0_f32, tick));
@@ -2093,9 +2261,9 @@ impl ElecraftP3App {
             x_left.max(rect.left())..=x_right.min(rect.right()).max(x_left.max(rect.left()) + 2.0),
             rect.shrink2(egui::vec2(0.0, 3.0)).y_range(),
         );
-        let active = resp.hovered() || self.pb_drag.is_some();
-        painter.rect_filled(band, 3.0, green.gamma_multiply(if active { 0.55 } else { 0.4 }));
-        painter.rect_stroke(band, 3.0, egui::Stroke::new(1.0_f32, green.gamma_multiply(0.9)));
+        let active = resp.hovered() || self.pb_drag[i].is_some();
+        painter.rect_filled(band, 3.0, colour.gamma_multiply(if active { 0.55 } else { 0.4 }));
+        painter.rect_stroke(band, 3.0, egui::Stroke::new(1.0_f32, colour.gamma_multiply(0.9)));
 
         // The width, in the bar when it fits, otherwise beside it
         let label = format!("{:.2} kHz", (hi - lo) / 1000.0);
@@ -2109,15 +2277,32 @@ impl ElecraftP3App {
         };
         painter.galley(pos - galley.size() / 2.0, galley, text);
 
+        // VFO B: show when the radio is in BSET for it
+        if ib && self.bset_job.is_some() {
+            painter.text(
+                egui::pos2(rect.right() - 4.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "BSET",
+                egui::FontId::proportional(10.0),
+                egui::Color32::from_rgb(255, 190, 60),
+            );
+        }
+
         resp.on_hover_text(format!(
-            "Filter: {:.2} kHz wide{}\n\
+            "{}: {:.2} kHz wide{}\n\
              Drag the middle to shift it, drag an edge to move that edge.\n\
-             Wheel: up wider, down narrower. Double-click to re-centre.",
+             Wheel: up wider, down narrower. Double-click to re-centre.{}",
+            if ib { "VFO B filter" } else { "Filter" },
             (hi - lo) / 1000.0,
             if nominal > 0.0 {
                 format!(", centred at {:.2} kHz audio", (lo + hi) / 2000.0)
             } else {
                 String::new()
+            },
+            if ib {
+                "\nThe shift is set through BSET, which the radio leaves a moment after the last change."
+            } else {
+                ""
             }
         ));
     }
@@ -2588,13 +2773,19 @@ impl ElecraftP3App {
     /// sub receiver on -- and on a different frequency. VFO A is green and VFO B violet, as
     /// on the VFO cards. The tuned VFO comes last, so it is drawn on top.
     fn passband_bars(&self, freq_a: i64, freq_b: i64) -> Vec<(f64, f64, egui::Color32)> {
-        let (bw, is_hz, pitch, split, sub_on) = {
+        let (bw, is_hz, bw_b, is_b, pitch, split, sub_on) = {
             let st = self.rig_state.lock().unwrap();
-            (st.bw_hz, st.center_hz, st.cw_pitch_hz, st.is_split(), st.sub_on)
+            (st.bw_hz, st.center_hz, st.bw_b_hz, st.center_b_hz, st.cw_pitch_hz, st.is_split(), st.sub_on)
+        };
+        // VFO B's own filter (K3) when it has been read, otherwise VFO A's
+        let (bw_b, is_b) = if self.config.radio == Radio::K3 && bw_b.is_some() {
+            (bw_b, is_b.or(is_hz))
+        } else {
+            (bw, is_hz)
         };
         let vfo = |t: TuneTarget| match t {
-            TuneTarget::A => (freq_a, self.vfo_band_mode(TuneTarget::A).1, egui::Color32::from_rgb(80, 225, 130)),
-            TuneTarget::B => (freq_b, self.vfo_b_mode, egui::Color32::from_rgb(255, 80, 255)),
+            TuneTarget::A => (freq_a, self.vfo_band_mode(TuneTarget::A).1, egui::Color32::from_rgb(80, 225, 130), bw, is_hz),
+            TuneTarget::B => (freq_b, self.vfo_b_mode, egui::Color32::from_rgb(255, 80, 255), bw_b, is_b),
         };
         let tuned = vfo(self.tune_target);
         let other = vfo(match self.tune_target {
@@ -2607,7 +2798,7 @@ impl ElecraftP3App {
         }
         list.push(tuned);
         list.into_iter()
-            .map(|(dial, mode, col)| {
+            .map(|(dial, mode, col, bw, is_hz)| {
                 let (lo, hi) = passband_edges(mode, bw, is_hz, pitch);
                 (dial as f64 + lo, dial as f64 + hi, col)
             })
@@ -3685,6 +3876,7 @@ impl eframe::App for ElecraftP3App {
 
         // 2. Sync polled rig state into UI controls
         let mut read_filter = false;
+        let mut read_filter_b = false;
         let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, pwr_watts, swr_val, cw_text) = {
             let mut state = self.rig_state.lock().unwrap();
             // Read the filter again when VFO A's band or mode changes (the radio recalls a
@@ -3692,9 +3884,21 @@ impl eframe::App for ElecraftP3App {
             let band_mode = (state.band_a, state.mode_a);
             if !state.connected {
                 self.pb_seen = None; // read it afresh on reconnecting
+                self.pb_seen_b = None;
             } else if band_mode.1.is_some() && self.pb_seen != Some(band_mode) {
                 self.pb_seen = Some(band_mode);
                 read_filter = true;
+            }
+            // VFO B's own filter (K3), when its filter bar or the I/Q display is on screen
+            let band_mode_b = (state.band_b, state.mode_b);
+            if state.connected
+                && self.config.radio == Radio::K3
+                && (!self.config.lcd_shown() || self.config.iq_active())
+                && band_mode_b.1.is_some()
+                && self.pb_seen_b != Some(band_mode_b)
+            {
+                self.pb_seen_b = Some(band_mode_b);
+                read_filter_b = true;
             }
             if Instant::now() >= self.ignore_poll_until {
                 if let Some(bid) = state.band_id.take() {
@@ -3758,6 +3962,10 @@ impl eframe::App for ElecraftP3App {
             self.send_cat("NB;");
             self.send_cat(comms::NR_NTCH_QUERY);
         }
+        if read_filter_b {
+            self.read_filter_b();
+        }
+        self.bset_tick();
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         self.meters.full_scale_w = match self.config.radio {
@@ -3784,7 +3992,7 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 4. Top Header: VFO A / VFO B cards (click one to choose which VFO the mouse
-        //    tunes), TX/RX badge, and the A/B, A=B, SPLIT, SPOT controls
+        //    tunes), TX/RX badge, and the A/B, A>B, SPLIT, SPOT controls
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             let dark = self.config.dark_mode;
             ui.add_space(6.0);
@@ -3792,6 +4000,7 @@ impl eframe::App for ElecraftP3App {
             // Row 1: [VFO A] [two rows of buttons] [VFO B], centred in the bar
             let mut a_card_rect = egui::Rect::NOTHING;
             let mut centre_col_rect = egui::Rect::NOTHING;
+            let mut b_card_rect = egui::Rect::NOTHING;
             let row_size = egui::vec2(ui.available_width(), widgets::VFO_CARD_H);
             ui.allocate_ui_with_layout(
                 row_size,
@@ -3888,17 +4097,29 @@ impl eframe::App for ElecraftP3App {
                     centre_col_rect = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
-                        // Row 1: A/B, A=B, SPLIT
+                        // Row 1: A/B, A>B, SPLIT
                         ui.horizontal(|ui| {
                             if widgets::pill_button(ui, "A/B", false, "Swap VFO A and VFO B")
                                 .clicked()
                             {
                                 self.send_cat(&format!("SWT{};FA;FB;", sw.swap_ab));
                             }
-                            if widgets::pill_button(ui, "A=B", false, "Copy VFO A to VFO B")
-                                .clicked()
+                            if widgets::pill_button(
+                                ui,
+                                "A>B",
+                                false,
+                                if kx3 {
+                                    "Copy VFO A to VFO B"
+                                } else {
+                                    "Copy VFO A to VFO B, with its filter (width and shift)"
+                                },
+                            )
+                            .clicked()
                             {
                                 self.send_cat(&format!("SWT{};FA;FB;", sw.copy_ab));
+                                if !kx3 {
+                                    self.copy_filter_a_to_b();
+                                }
                             }
                             if widgets::pill_button(
                                 ui,
@@ -3970,6 +4191,7 @@ impl eframe::App for ElecraftP3App {
                         self.vfo_locked(TuneTarget::B),
                     );
                     let (b_resp, b_step) = (b_card.resp, b_card.wheel_step);
+                    b_card_rect = b_resp.rect;
                     if b_card.lock_clicked {
                         self.toggle_lock(TuneTarget::B);
                     }
@@ -4021,7 +4243,15 @@ impl eframe::App for ElecraftP3App {
                         egui::pos2(a_card_rect.center().x, row.center().y),
                         egui::vec2(a_card_rect.width(), 18.0),
                     );
-                    self.filter_control(ui, ctx, rect, dark);
+                    self.filter_control(ui, ctx, rect, dark, TuneTarget::A);
+                    // VFO B's own filter (K3: B has its own, set through BSET)
+                    if self.config.radio == Radio::K3 && b_card_rect.is_positive() {
+                        let rect = egui::Rect::from_center_size(
+                            egui::pos2(b_card_rect.center().x, row.center().y),
+                            egui::vec2(b_card_rect.width(), 18.0),
+                        );
+                        self.filter_control(ui, ctx, rect, dark, TuneTarget::B);
+                    }
                 }
                 let mut btn_ui = ui.new_child(
                     egui::UiBuilder::new()
