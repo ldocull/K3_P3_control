@@ -175,6 +175,66 @@ pub struct AppConfig {
     pub iq_range_db: f32,
     #[serde(default = "default_iq_span")]
     pub iq_span_hz: i64,
+    // Where the I/Q panadapter's samples come from: a sound card, or an RTL-SDR on the
+    // K3's IF output (through rtl_tcp)
+    #[serde(default)]
+    pub iq_source: IqSource,
+    // rtl_tcp address (host:port)
+    #[serde(default = "default_rtl_addr")]
+    pub rtl_addr: String,
+    // The radio's IF centre, Hz (K3: 8.215 MHz), with any fine-tune folded in
+    #[serde(default = "default_rtl_if")]
+    pub rtl_if_hz: u32,
+    // Direct sampling: 0 off (the tuner, e.g. an RTL-SDR Blog V4), 1 I branch, 2 Q branch
+    // (the V3 on HF)
+    #[serde(default = "default_rtl_direct")]
+    pub rtl_direct: u8,
+    // The RTL2832's own AGC
+    #[serde(default = "default_true")]
+    pub rtl_agc: bool,
+    // Mirror the spectrum (the IF may be inverted)
+    #[serde(default)]
+    pub rtl_swap: bool,
+    // Per-mode centre offsets for the RTL-SDR source (as iq_offsets)
+    #[serde(default)]
+    pub rtl_offsets: std::collections::BTreeMap<String, i32>,
+    // Start rtl_tcp when it is not running (this PC only), and where it is ("" = look in an
+    // rtl-sdr folder beside the program, then beside the program)
+    #[serde(default = "default_true")]
+    pub rtl_autostart: bool,
+    #[serde(default)]
+    pub rtl_tcp_path: String,
+}
+
+/// The I/Q panadapter's input.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IqSource {
+    #[default]
+    Sound,
+    Rtl,
+}
+
+/// Starting RTL-SDR offset for a mode, before "Centre on carrier": the K3's IF sits 1.5 kHz
+/// off VFO A in the sideband modes (DATA follows USB, DATA-R follows LSB), and on it in CW,
+/// AM and FM.
+pub fn rtl_default_offset(mode: &str) -> i32 {
+    match mode {
+        "USB" | "DATA" => 1_500,
+        "LSB" | "DATA-R" => -1_500,
+        _ => 0,
+    }
+}
+
+fn default_rtl_addr() -> String {
+    "127.0.0.1:1234".into()
+}
+
+fn default_rtl_if() -> u32 {
+    8_215_000
+}
+
+fn default_rtl_direct() -> u8 {
+    2
 }
 
 fn default_serial() -> u32 {
@@ -316,6 +376,15 @@ impl Default for AppConfig {
             iq_ref_db: default_iq_ref(),
             iq_range_db: default_iq_range(),
             iq_span_hz: default_iq_span(),
+            iq_source: IqSource::Sound,
+            rtl_addr: default_rtl_addr(),
+            rtl_if_hz: default_rtl_if(),
+            rtl_direct: default_rtl_direct(),
+            rtl_agc: true,
+            rtl_swap: false,
+            rtl_offsets: Default::default(),
+            rtl_autostart: true,
+            rtl_tcp_path: String::new(),
         }
     }
 }
@@ -453,9 +522,31 @@ impl AppConfig {
         !self.p3_present && self.iq_pan
     }
 
-    /// The I/Q offset for VFO A's mode.
+    /// The I/Q offset for VFO A's mode (each source keeps its own).
     pub fn iq_offset(&self) -> i32 {
-        self.iq_offsets.get(&self.mode).copied().unwrap_or(self.iq_offset_hz)
+        if self.iq_source == IqSource::Rtl {
+            self.rtl_offsets.get(&self.mode).copied().unwrap_or(rtl_default_offset(&self.mode))
+        } else {
+            self.iq_offsets.get(&self.mode).copied().unwrap_or(self.iq_offset_hz)
+        }
+    }
+
+    /// Set the I/Q offset for `mode` (for the source in use).
+    pub fn set_iq_offset(&mut self, mode: &str, hz: i32) {
+        if self.iq_source == IqSource::Rtl {
+            self.rtl_offsets.insert(mode.to_string(), hz);
+        } else {
+            self.iq_offsets.insert(mode.to_string(), hz);
+        }
+    }
+
+    /// Swap I/Q (mirror) for the source in use.
+    pub fn iq_swap_mut(&mut self) -> &mut bool {
+        if self.iq_source == IqSource::Rtl {
+            &mut self.rtl_swap
+        } else {
+            &mut self.iq_swap
+        }
     }
 
     /// A panadapter fills the main area: the P3 picture or the I/Q display.

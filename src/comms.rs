@@ -109,6 +109,12 @@ pub struct RigState {
     pub nr: Option<bool>,
     pub ntch: Option<bool>,
     pub center_hz: Option<u32>, // IS; passband centre (audio Hz)
+    // VFO B's own filter (K3): width from BW$, centre from IS read while BSET is on
+    pub bw_b_hz: Option<u32>,
+    pub center_b_hz: Option<u32>,
+    // BSET (the K3 showing and setting VFO B's settings), from IC byte a bit 6. While it is
+    // on, BW / IS replies are VFO B's.
+    pub bset: Option<bool>,
     pub cw_pitch_hz: Option<u32>, // CW; (10 Hz units on the wire)
     // CW keyer speed in WPM (KS;)
     pub keyer_wpm: Option<u32>,
@@ -166,6 +172,9 @@ impl Default for RigState {
             nr: None,
             ntch: None,
             center_hz: None,
+            bw_b_hz: None,
+            center_b_hz: None,
+            bset: None,
             cw_pitch_hz: None,
             keyer_wpm: None,
             ky_full: false,
@@ -293,6 +302,8 @@ pub fn serial_worker(
     let re_pa = Regex::new(r"PA[01];").unwrap();
     let re_ra = Regex::new(r"RA\d{2};").unwrap();
     let re_bw = Regex::new(r"BW\d{4};").unwrap();
+    // VFO B's filter width (BW$), 10 Hz units
+    let re_bw_b = Regex::new(r"^BW\$(\d{4});").unwrap();
     let re_vx = Regex::new(r"VX[01];").unwrap();
     let re_nb = Regex::new(r"NB[01];").unwrap();
     // IC: five flag bytes, each with bit 7 set (so never ';'), read as Latin-1 chars
@@ -644,6 +655,12 @@ pub fn serial_worker(
                                 }
                             }
                         } else if let Some(c) = re_ic.captures(&msg) {
+                            // Byte a (first flag byte), bit 6 = BSET
+                            if let Some(ch) = c[1].chars().next() {
+                                let v = (ch as u32) & 0x40 != 0;
+                                changed |= st.bset != Some(v);
+                                st.bset = Some(v);
+                            }
                             // Byte c (third flag byte), bit 6 = full QSK
                             if let Some(ch) = c[1].chars().nth(2) {
                                 let v = (ch as u32) & 0x40 != 0;
@@ -665,14 +682,30 @@ pub fn serial_worker(
                                 st.cw_pitch_hz = Some(v * 10);
                             }
                         } else if let Some(c) = re_is.captures(&msg) {
+                            // In BSET the radio answers for VFO B
                             if let Ok(v) = c[1].parse::<u32>() {
-                                changed |= st.center_hz != Some(v);
-                                st.center_hz = Some(v);
+                                let slot = if st.bset == Some(true) {
+                                    &mut st.center_b_hz
+                                } else {
+                                    &mut st.center_hz
+                                };
+                                changed |= *slot != Some(v);
+                                *slot = Some(v);
+                            }
+                        } else if let Some(c) = re_bw_b.captures(&msg) {
+                            if let Ok(v) = c[1].parse::<u32>() {
+                                changed |= st.bw_b_hz != Some(v * 10);
+                                st.bw_b_hz = Some(v * 10);
                             }
                         } else if let Some(m) = re_bw.find(&msg) {
                             if let Ok(v) = m.as_str()[2..6].parse::<u32>() {
-                                changed |= st.bw_hz != Some(v * 10);
-                                st.bw_hz = Some(v * 10);
+                                let slot = if st.bset == Some(true) {
+                                    &mut st.bw_b_hz
+                                } else {
+                                    &mut st.bw_hz
+                                };
+                                changed |= *slot != Some(v * 10);
+                                *slot = Some(v * 10);
                             }
                         } else if let Some(tb_pos) = msg.find("TB") {
                             // Strictly ignore TB responses unless CW Decode button is toggled ON

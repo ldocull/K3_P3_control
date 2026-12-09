@@ -6,6 +6,9 @@
 //! balance trims, runs an FFT and (optionally) cancels the mirror images automatically. The latest spectrum is shared with the UI, which draws it
 //! into the panadapter area centred on VFO A, like the P3 picture, so the spot flags and
 //! click / drag tuning work the same way.
+//!
+//! The samples can instead come from an RTL-SDR dongle on a radio's IF output (the K3's
+//! 8.215 MHz IF OUT, as the P3 uses), through the rtl_tcp server: see `rtl`.
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
@@ -155,6 +158,22 @@ struct Shared {
     image_note: String,
 }
 
+impl Shared {
+    fn new() -> Self {
+        Shared {
+            spectrum: None,
+            status: "I/Q off".into(),
+            ok: false,
+            trims: Trims { swap: false, gain: 1.0, phase_deg: 0.0, auto: true },
+            levels: None,
+            image: ImageInfo::default(),
+            learn_req: None,
+            coef_update: None,
+            image_note: String::new(),
+        }
+    }
+}
+
 /// The capture / FFT worker.
 pub struct IqMonitor {
     shared: Arc<Mutex<Shared>>,
@@ -171,28 +190,17 @@ impl Default for IqMonitor {
 impl IqMonitor {
     pub fn new() -> Self {
         Self {
-            shared: Arc::new(Mutex::new(Shared {
-                spectrum: None,
-                status: "I/Q off".into(),
-                ok: false,
-                trims: Trims { swap: false, gain: 1.0, phase_deg: 0.0, auto: true },
-                levels: None,
-                image: ImageInfo::default(),
-                learn_req: None,
-                coef_update: None,
-                image_note: String::new(),
-            })),
+            shared: Arc::new(Mutex::new(Shared::new())),
             running: Arc::new(AtomicBool::new(false)),
             handle: None,
         }
     }
 
-    /// Start (or restart) reading `device` ("" = the default input) at `rate` (0 = the
-    /// device's own rate), with a saved image correction if there is one.
+    /// Start (or restart) reading `source`, with a saved image correction if there is one
+    /// (sound card only).
     pub fn start(
         &mut self,
-        device: &str,
-        rate: u32,
+        source: Source,
         trims: Trims,
         image: Option<ImageCoef>,
         ctx: egui::Context,
@@ -212,9 +220,8 @@ impl IqMonitor {
             sh.status = "I/Q starting".into();
         }
         let shared = Arc::clone(&self.shared);
-        let device = device.to_string();
         self.handle = Some(thread::spawn(move || {
-            if let Err(e) = run(&device, rate, image, &shared, &running, &ctx) {
+            if let Err(e) = run(source, image, &shared, &running, &ctx) {
                 let mut sh = shared.lock().unwrap();
                 sh.ok = false;
                 sh.status = format!("I/Q: {}", e);
@@ -889,20 +896,42 @@ impl Processor {
     }
 }
 
+/// Where the I/Q samples come from.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A stereo sound-card input ("" = the default) at a rate (0 = the device's own)
+    Sound { device: String, rate: u32 },
+    /// An RTL-SDR on the radio's IF output, through rtl_tcp
+    Rtl(rtl::Params),
+}
+
 fn run(
-    device_name: &str,
-    rate: u32,
+    source: Source,
     image: Option<ImageCoef>,
     shared: &Arc<Mutex<Shared>>,
     running: &Arc<AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let (device, config) = open_device(device_name, rate)?;
-    let rate = config.sample_rate().0;
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
-    let stream = build_stream(&device, &config, tx)?;
-    stream.play().map_err(|e| e.to_string())?;
-    let dev_label = device.name().unwrap_or_else(|_| "sound card".into());
+    // Keeps the capture alive (the sound-card stream, or the rtl_tcp reader thread)
+    let _keep: Box<dyn std::any::Any>;
+    let (rate, dev_label, is_sound) = match &source {
+        Source::Sound { device, rate } => {
+            let (device, config) = open_device(device, *rate)?;
+            let rate = config.sample_rate().0;
+            let stream = build_stream(&device, &config, tx)?;
+            stream.play().map_err(|e| e.to_string())?;
+            _keep = Box::new(stream);
+            (rate, device.name().unwrap_or_else(|_| "sound card".into()), true)
+        }
+        Source::Rtl(p) => {
+            // Connects (starting rtl_tcp if need be) and reconnects by itself
+            let reader = rtl::start(p, tx, Arc::clone(running), Arc::clone(shared), ctx.clone());
+            _keep = Box::new(reader);
+            (rtl::OUT_RATE, format!("RTL-SDR {}", p.addr), false)
+        }
+    };
+    let image = if is_sound { image } else { None };
 
     let trims = shared.lock().unwrap().trims;
     let mut proc = Processor::new(rate, trims, image.as_ref());
@@ -910,7 +939,7 @@ fn run(
     let mut got_audio = false;
     let status_ok = format!("I/Q: {} {} Hz", dev_label, rate);
 
-    {
+    if is_sound {
         let mut sh = shared.lock().unwrap();
         sh.status = format!("I/Q: {} {} Hz, waiting for audio", dev_label, rate);
     }
@@ -919,20 +948,29 @@ fn run(
         let block = match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(b) => b,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if got_audio {
+                // (The RTL reader reports its own connection state)
+                if got_audio && is_sound {
                     let mut sh = shared.lock().unwrap();
                     sh.ok = false;
                     sh.status = format!("I/Q: {} stopped sending audio", dev_label);
                 }
                 continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if running.load(Ordering::SeqCst) {
+                    return Err(format!("{} stopped", dev_label));
+                }
+                break;
+            }
         };
-        if !got_audio {
-            got_audio = true;
+        {
+            // Data again (first time, or after an RTL reconnect)
             let mut sh = shared.lock().unwrap();
-            sh.ok = true;
-            sh.status = status_ok.clone();
+            if !got_audio || (!is_sound && !sh.ok) {
+                got_audio = true;
+                sh.ok = true;
+                sh.status = status_ok.clone();
+            }
         }
         let (trims, req) = {
             let mut sh = shared.lock().unwrap();
@@ -970,7 +1008,7 @@ fn run(
             }
             None => {}
         }
-        if let Some(lv) = levels {
+        if let Some(lv) = levels.filter(|_| is_sound) {
             sh.levels = Some(lv);
             match lv.problem() {
                 Some(p) => {
@@ -990,8 +1028,391 @@ fn run(
             ctx.request_repaint();
         }
     }
-    drop(stream);
     Ok(())
+}
+
+/// RTL-SDR input through rtl_tcp: the dongle samples the radio's IF output, and this turns
+/// that into I/Q centred on the IF at `OUT_RATE`, like a sound card's.
+///
+/// The dongle is tuned `SHIFT_HZ` above the IF, so its own DC spike sits away from the
+/// signals; the samples are moved back down by that much, low-pass filtered and taken
+/// every `DECIM`th (the spike is filtered out with everything else outside the band).
+pub mod rtl {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    /// Dongle sample rate
+    pub const IN_RATE: u32 = 1_024_000;
+    /// Decimation: 1.024 MS/s down to 256 kHz (wide enough for the 200 kHz span)
+    pub const DECIM: usize = 4;
+    pub const OUT_RATE: u32 = IN_RATE / DECIM as u32;
+    /// How far above the IF the dongle is tuned (a 128th fraction of IN_RATE, 25/128, so
+    /// the mixer is an exact 128-step table)
+    pub const SHIFT_HZ: u32 = IN_RATE / 128 * 25;
+    /// Low-pass filter length (taps) and cutoff before decimating
+    const TAPS: usize = 127;
+    const CUTOFF_HZ: f64 = 125_000.0;
+
+    /// Settings for the rtl_tcp connection.
+    #[derive(Clone, Debug)]
+    pub struct Params {
+        /// host:port of rtl_tcp
+        pub addr: String,
+        /// The radio's IF centre, Hz
+        pub if_hz: u32,
+        /// 0 off, 1 I branch, 2 Q branch
+        pub direct: u8,
+        /// The RTL2832's AGC
+        pub agc: bool,
+        /// Whether (and with what) to start rtl_tcp when nothing is listening
+        pub launch: Launch,
+    }
+
+    /// Starting rtl_tcp when it is not running (on this PC only).
+    #[derive(Clone, Debug)]
+    pub enum Launch {
+        /// Never: it is started by hand, or runs on another PC
+        Off,
+        /// This rtl_tcp.exe
+        Exe(std::path::PathBuf),
+        /// Wanted, but no rtl_tcp.exe was found
+        NotFound,
+    }
+
+    /// Where to look for rtl_tcp.exe when no path is set: an rtl-sdr folder beside the
+    /// program, beside the program, and the same two in the working folder.
+    pub fn find_rtl_tcp(path: &str) -> Option<std::path::PathBuf> {
+        rtl_tcp_candidates(path).into_iter().find(|p| p.is_file())
+    }
+
+    /// Every place find_rtl_tcp looks, in order (for "not found" messages).
+    pub fn rtl_tcp_candidates(path: &str) -> Vec<std::path::PathBuf> {
+        let path = path.trim();
+        if !path.is_empty() {
+            return vec![std::path::PathBuf::from(path)];
+        }
+        let mut dirs = Vec::new();
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) {
+            dirs.push(d);
+        }
+        if let Ok(d) = std::env::current_dir() {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+        dirs.iter()
+            .flat_map(|d| [d.join("rtl-sdr").join("rtl_tcp.exe"), d.join("rtl_tcp.exe")])
+            .collect()
+    }
+
+    /// (host, port) of a host:port address, if the host is this PC.
+    fn local_host_port(addr: &str) -> Option<(String, String)> {
+        let (host, port) = addr.rsplit_once(':')?;
+        let host = match host.trim_matches(|c| c == '[' || c == ']') {
+            "127.0.0.1" | "localhost" => "127.0.0.1",
+            "::1" => "::1",
+            _ => return None,
+        };
+        Some((host.to_string(), port.to_string()))
+    }
+
+    /// Start rtl_tcp with no console window.
+    fn launch(exe: &std::path::Path, host: &str, port: &str) -> std::io::Result<std::process::Child> {
+        let mut c = std::process::Command::new(exe);
+        c.args(["-a", host, "-p", port])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Some(dir) = exe.parent() {
+            c.current_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c.spawn()
+    }
+
+    /// One rtl_tcp command: a byte, then a 32-bit big-endian value.
+    fn cmd(s: &mut TcpStream, c: u8, v: u32) -> std::io::Result<()> {
+        let mut b = [0u8; 5];
+        b[0] = c;
+        b[1..].copy_from_slice(&v.to_be_bytes());
+        s.write_all(&b)
+    }
+
+    /// The reader thread; stops when `running` goes false or the server goes away.
+    pub struct Reader {
+        handle: Option<JoinHandle<()>>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Reader {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    /// Connect to rtl_tcp and set the dongle up.
+    fn connect(p: &Params) -> Result<TcpStream, String> {
+        let addr = p
+            .addr
+            .to_socket_addrs()
+            .map_err(|e| format!("rtl_tcp address {}: {}", p.addr, e))?
+            .next()
+            .ok_or_else(|| format!("rtl_tcp address {}: not found", p.addr))?;
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map_err(|_| format!("cannot reach rtl_tcp at {}", p.addr))?;
+        s.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        s.set_nodelay(true).ok();
+        // 12-byte greeting: "RTL0", tuner type, gain count
+        let mut hello = [0u8; 12];
+        s.read_exact(&mut hello)
+            .map_err(|e| format!("rtl_tcp at {} sent no greeting ({})", p.addr, e))?;
+        if &hello[..4] != b"RTL0" {
+            return Err(format!("{} is not rtl_tcp", p.addr));
+        }
+        let setup = |s: &mut TcpStream| -> std::io::Result<()> {
+            cmd(s, 0x0e, 0)?; // bias tee OFF: never put DC on the radio's IF output
+            cmd(s, 0x09, p.direct as u32)?; // direct sampling
+            cmd(s, 0x02, IN_RATE)?; // sample rate
+            cmd(s, 0x03, 0)?; // tuner gain: automatic
+            cmd(s, 0x08, p.agc as u32)?; // RTL2832 AGC
+            cmd(s, 0x01, p.if_hz + SHIFT_HZ) // frequency
+        };
+        setup(&mut s).map_err(|e| format!("rtl_tcp at {}: {}", p.addr, e))?;
+        Ok(s)
+    }
+
+    /// How long to wait between connection attempts
+    const RETRY: Duration = Duration::from_secs(3);
+    /// How long a freshly started rtl_tcp gets to start listening
+    const LAUNCH_WAIT: Duration = Duration::from_secs(6);
+
+    /// Start the reader: it connects to rtl_tcp (starting it first if `p.launch` says so
+    /// and nothing is listening), sends I/Q blocks on `tx`, and reconnects whenever the
+    /// connection drops, until `running` goes false. An rtl_tcp it started is closed when
+    /// it stops; one started by hand is left alone. Progress goes to the status line.
+    pub(super) fn start(
+        p: &Params,
+        tx: mpsc::SyncSender<Vec<f32>>,
+        running: Arc<AtomicBool>,
+        shared: Arc<Mutex<Shared>>,
+        ctx: egui::Context,
+    ) -> Reader {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = Arc::clone(&stop);
+        let p = p.clone();
+        let handle = thread::spawn(move || {
+            let alive = || running.load(Ordering::SeqCst) && !stop2.load(Ordering::SeqCst);
+            let say = |msg: String| {
+                let mut sh = shared.lock().unwrap();
+                sh.ok = false;
+                sh.status = format!("I/Q: {}", msg);
+                drop(sh);
+                ctx.request_repaint();
+            };
+            // Sleep in short steps so stopping is quick
+            let nap = |d: Duration| {
+                let until = std::time::Instant::now() + d;
+                while alive() && std::time::Instant::now() < until {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            };
+            let mut child: Option<std::process::Child> = None;
+            let mut dsp = Dsp::new();
+            let mut raw = vec![0u8; 32_768];
+
+            while alive() {
+                say(format!("RTL-SDR: connecting to {}", p.addr));
+                let mut conn = connect(&p);
+
+                // Nothing listening: start rtl_tcp here, if allowed and not already running
+                if conn.is_err() {
+                    let ours_running = child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+                    match (&p.launch, local_host_port(&p.addr)) {
+                        (Launch::Exe(exe), Some((host, port))) if !ours_running => {
+                            say("RTL-SDR: starting rtl_tcp".into());
+                            match launch(exe, &host, &port) {
+                                Ok(c) => {
+                                    child = Some(c);
+                                    let until = std::time::Instant::now() + LAUNCH_WAIT;
+                                    while alive() && std::time::Instant::now() < until {
+                                        thread::sleep(Duration::from_millis(300));
+                                        if let Some(Ok(Some(st))) = child.as_mut().map(|c| c.try_wait()) {
+                                            conn = Err(format!(
+                                                "rtl_tcp stopped ({}): is the dongle plugged in, with \
+                                                 its WinUSB driver (Zadig)?",
+                                                st
+                                            ));
+                                            child = None;
+                                            break;
+                                        }
+                                        conn = connect(&p);
+                                        if conn.is_ok() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(e) => conn = Err(format!("cannot start {} ({})", exe.display(), e)),
+                            }
+                        }
+                        (Launch::NotFound, Some(_)) => {
+                            conn = conn.map_err(|e| {
+                                format!(
+                                    "{}; rtl_tcp.exe not found (put it in an rtl-sdr folder beside \
+                                     the program, or set its path in Setup)",
+                                    e
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut s = match conn {
+                    Ok(s) => s,
+                    Err(e) => {
+                        say(format!("RTL-SDR: {}; retrying", e));
+                        nap(RETRY);
+                        continue;
+                    }
+                };
+                say(format!("RTL-SDR: connected to {}, waiting for data", p.addr));
+
+                // Stream until the connection drops or we are stopped
+                let mut odd: Option<u8> = None;
+                while alive() {
+                    let n = match s.read(&mut raw) {
+                        Ok(0) => break, // server closed
+                        Ok(n) => n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(_) => break,
+                    };
+                    // Bytes come in I, Q pairs; a read may split one
+                    let mut bytes: Vec<u8> = Vec::with_capacity(n + 1);
+                    if let Some(b) = odd.take() {
+                        bytes.push(b);
+                    }
+                    bytes.extend_from_slice(&raw[..n]);
+                    if bytes.len() % 2 == 1 {
+                        odd = bytes.pop();
+                    }
+                    let out = dsp.process(&bytes);
+                    if !out.is_empty() {
+                        // Drop a block rather than fall behind
+                        let _ = tx.try_send(out);
+                    }
+                }
+                if alive() {
+                    say(format!("RTL-SDR: lost {}; reconnecting", p.addr));
+                    nap(Duration::from_secs(1));
+                }
+            }
+            // Close an rtl_tcp we started
+            if let Some(mut c) = child {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
+        Reader { handle: Some(handle), stop }
+    }
+
+    /// Mixer, low-pass filter and decimator: dongle bytes in, (I, Q) at OUT_RATE out.
+    pub struct Dsp {
+        mix: Vec<Complex32>,
+        mix_pos: usize,
+        taps: Vec<f32>,
+        /// Filter history, written twice (at i and i + TAPS) so it reads as one slice
+        hist: Vec<Complex32>,
+        pos: usize,
+        phase: usize,
+    }
+
+    impl Default for Dsp {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl Dsp {
+        pub fn new() -> Self {
+            // exp(+j 2 pi SHIFT/IN_RATE n): moves the IF (at -SHIFT) back up to 0 Hz
+            let mix = (0..128)
+                .map(|n| {
+                    let a = 2.0 * std::f64::consts::PI * (SHIFT_HZ as f64 / IN_RATE as f64) * n as f64;
+                    Complex32::new(a.cos() as f32, a.sin() as f32)
+                })
+                .collect();
+            // Windowed-sinc low-pass (Blackman), unity gain at DC
+            let fc = CUTOFF_HZ / IN_RATE as f64;
+            let m = (TAPS - 1) as f64;
+            let mut taps: Vec<f32> = (0..TAPS)
+                .map(|k| {
+                    let x = k as f64 - m / 2.0;
+                    let sinc = if x == 0.0 {
+                        2.0 * fc
+                    } else {
+                        (2.0 * std::f64::consts::PI * fc * x).sin() / (std::f64::consts::PI * x)
+                    };
+                    let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * k as f64 / m).cos()
+                        + 0.08 * (4.0 * std::f64::consts::PI * k as f64 / m).cos();
+                    (sinc * w) as f32
+                })
+                .collect();
+            let sum: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|t| *t /= sum);
+            Self {
+                mix,
+                mix_pos: 0,
+                taps,
+                hist: vec![Complex32::new(0.0, 0.0); 2 * TAPS],
+                pos: 0,
+                phase: 0,
+            }
+        }
+
+        /// Interleaved unsigned 8-bit I, Q in; interleaved f32 I, Q out.
+        pub fn process(&mut self, bytes: &[u8]) -> Vec<f32> {
+            let mut out = Vec::with_capacity(bytes.len() / DECIM + 2);
+            for pair in bytes.chunks_exact(2) {
+                let x = Complex32::new(
+                    (pair[0] as f32 - 127.4) / 128.0,
+                    (pair[1] as f32 - 127.4) / 128.0,
+                ) * self.mix[self.mix_pos];
+                self.mix_pos = (self.mix_pos + 1) & 127;
+                self.hist[self.pos] = x;
+                self.hist[self.pos + TAPS] = x;
+                self.pos = (self.pos + 1) % TAPS;
+                self.phase += 1;
+                if self.phase == DECIM {
+                    self.phase = 0;
+                    // Oldest first: hist[pos .. pos + TAPS]
+                    let h = &self.hist[self.pos..self.pos + TAPS];
+                    let mut acc = Complex32::new(0.0, 0.0);
+                    for (s, t) in h.iter().zip(self.taps.iter()) {
+                        acc += s * t;
+                    }
+                    out.push(acc.re);
+                    out.push(acc.im);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// Waterfall colours: black, blue, cyan, yellow, red, white as the level rises.
@@ -1373,7 +1794,7 @@ mod tests {
     fn live_capture() {
         println!("inputs: {:?}", input_devices());
         let mut m = IqMonitor::new();
-        m.start(&std::env::var("IQ_DEV").unwrap_or_default(), 0, Trims { swap: false, gain: 1.0, phase_deg: 0.0, auto: true }, None, egui::Context::default());
+        m.start(Source::Sound { device: std::env::var("IQ_DEV").unwrap_or_default(), rate: 0 }, Trims { swap: false, gain: 1.0, phase_deg: 0.0, auto: true }, None, egui::Context::default());
         std::thread::sleep(Duration::from_secs(2));
         let (status, ok) = m.status();
         println!("status: {} ok={}", status, ok);
@@ -1388,5 +1809,109 @@ mod tests {
     fn heat_ends() {
         assert_eq!(heat(0.0), egui::Color32::from_rgb(0, 0, 0));
         assert_eq!(heat(1.0), egui::Color32::from_rgb(255, 255, 255));
+    }
+
+    /// Dongle bytes (8-bit I/Q at rtl::IN_RATE, tuned SHIFT_HZ above the IF) for tones at
+    /// `tones` Hz from the IF, plus a DC offset like the dongle's own.
+    fn dongle_bytes(secs: f64, tones: &[(f64, f64)], dc: f64) -> Vec<u8> {
+        let n = (rtl::IN_RATE as f64 * secs) as usize;
+        let mut out = Vec::with_capacity(2 * n);
+        // Noise of about one step, as a real dongle always has (simple LCG, repeatable)
+        let mut seed = 12345u64;
+        let mut noise = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * (2.0 / 128.0)
+        };
+        for k in 0..n {
+            let t = k as f64 / rtl::IN_RATE as f64;
+            let (mut i, mut q) = (dc + noise(), dc + noise());
+            for &(f, a) in tones {
+                // At the dongle the IF sits SHIFT_HZ below its centre
+                let ph = 2.0 * std::f64::consts::PI * (f - rtl::SHIFT_HZ as f64) * t;
+                i += a * ph.cos();
+                q += a * ph.sin();
+            }
+            let b = |v: f64| (127.4 + 128.0 * v).round().clamp(0.0, 255.0) as u8;
+            out.push(b(i));
+            out.push(b(q));
+        }
+        out
+    }
+
+    #[test]
+    fn rtl_dsp_centres_the_if_and_drops_the_spike() {
+        // Tones 20 kHz above and 60 kHz below the IF, a big DC offset at the dongle
+        let bytes = dongle_bytes(0.6, &[(20_000.0, 0.3), (-60_000.0, 0.1)], 0.05);
+        let mut dsp = rtl::Dsp::new();
+        let mut iq = Vec::new();
+        for chunk in bytes.chunks(32_768) {
+            iq.extend(dsp.process(chunk));
+        }
+        assert_eq!(iq.len(), bytes.len() / rtl::DECIM);
+        let s = spectrum_of(rtl::OUT_RATE, &iq, PLAIN);
+        let floor = s.median_db();
+        let (a, b) = (at(&s, 20_000.0), at(&s, -60_000.0));
+        println!("rtl: +20 kHz {:.1}, -60 kHz {:.1}, floor {:.1}", a, b, floor);
+        assert!(a - floor > 60.0 && b - floor > 50.0);
+        // Their mirrors are absent (the dongle's I/Q is clean)
+        assert!(a - at(&s, -20_000.0) > 60.0);
+        // The dongle's DC spike (SHIFT_HZ above the IF) is filtered out, and so is its alias
+        let alias = rtl::SHIFT_HZ as f64 - rtl::OUT_RATE as f64;
+        println!("rtl: spike alias at {:+.0} Hz: {:.1}", alias, at(&s, alias));
+        assert!(at(&s, alias) - floor < 10.0);
+        // A tone outside the band (300 kHz off) does not fold back in
+        let bytes = dongle_bytes(0.6, &[(300_000.0, 0.3)], 0.0);
+        let mut dsp = rtl::Dsp::new();
+        let iq: Vec<f32> = bytes.chunks(32_768).flat_map(|c| dsp.process(c)).collect();
+        let s = spectrum_of(rtl::OUT_RATE, &iq, PLAIN);
+        let worst = s.peak_db(-100_000.0, 100_000.0).unwrap();
+        println!("rtl: out-of-band tone, worst in band {:.1} dBFS (floor {:.1})", worst, s.median_db());
+        assert!(worst - s.median_db() < 10.0);
+    }
+
+    #[test]
+    fn rtl_tcp_handshake_and_stream() {
+        use std::io::{Read, Write};
+        // A pretend rtl_tcp: greeting, then record the commands and stream a tone
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut c, _) = listener.accept().unwrap();
+            c.write_all(b"RTL0\0\0\0\x05\0\0\0\x1d").unwrap();
+            let mut cmds = [0u8; 30];
+            c.read_exact(&mut cmds).unwrap();
+            let bytes = dongle_bytes(0.2, &[(10_000.0, 0.3)], 0.0);
+            let _ = c.write_all(&bytes);
+            cmds
+        });
+        let params = rtl::Params {
+            addr,
+            if_hz: 8_215_000,
+            direct: 2,
+            agc: true,
+            launch: rtl::Launch::Off,
+        };
+        let (tx, rx) = mpsc::sync_channel(64);
+        let running = Arc::new(AtomicBool::new(true));
+        let shared = Arc::new(Mutex::new(Shared::new()));
+        let reader = rtl::start(&params, tx, Arc::clone(&running), Arc::clone(&shared), egui::Context::default());
+        let cmds = server.join().unwrap();
+        let get = |i: usize| (cmds[5 * i], u32::from_be_bytes(cmds[5 * i + 1..5 * i + 5].try_into().unwrap()));
+        assert_eq!(get(0), (0x0e, 0), "bias tee off first");
+        assert_eq!(get(1), (0x09, 2), "direct sampling, Q branch");
+        assert_eq!(get(2), (0x02, rtl::IN_RATE));
+        assert_eq!(get(5), (0x01, 8_215_000 + rtl::SHIFT_HZ));
+        let mut got = 0;
+        while let Ok(b) = rx.recv_timeout(Duration::from_secs(2)) {
+            got += b.len();
+        }
+        println!("rtl_tcp: {} floats received", got);
+        assert!(got > 40_000);
+        // The server is gone: the reader says so and keeps trying
+        thread::sleep(Duration::from_millis(1500));
+        let status = shared.lock().unwrap().status.clone();
+        println!("status after the server left: {}", status);
+        assert!(status.contains("RTL-SDR") && (status.contains("retrying") || status.contains("connect")));
+        drop(reader);
     }
 }
