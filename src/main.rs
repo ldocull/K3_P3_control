@@ -268,9 +268,6 @@ struct ElecraftP3App {
     pb_drag: Option<PbDrag>,
     pb_last_send: Instant,
     pb_seen: Option<(Option<u8>, Option<u8>)>,
-    // NR and NTCH as last set from this app (neither radio reports them in normal mode)
-    nr_on: Option<bool>,
-    ntch_on: Option<bool>,
     serial_tx: Sender<SerialCmd>,
     video_rx: Receiver<VideoFrame>,
     video_status_rx: Receiver<VideoStatus>,
@@ -472,8 +469,6 @@ impl ElecraftP3App {
             pb_drag: None,
             pb_last_send: Instant::now(),
             pb_seen: None,
-            nr_on: None,
-            ntch_on: None,
             serial_tx,
             video_rx,
             video_status_rx,
@@ -2455,29 +2450,21 @@ impl ElecraftP3App {
         self.config.save();
     }
 
-    /// NR, NB and NTCH toggles. NB is set directly (NB0 / NB1) and lit from the radio's own
-    /// reading. NR and NTCH press the radio's button (K3: tap NR / NTCH; KX3: hold PRE /
-    /// APF); neither radio reports them, so they light to show what this app last set.
+    /// NR, NB and NTCH toggles, lit from the radio's own readings (read on connecting, on
+    /// every band / mode change, and after each click). NB is set directly (NB0 / NB1); NR
+    /// and NTCH press the radio's button (K3: tap NR / NTCH; KX3: hold PRE / APF) and are
+    /// read back with DS (see comms::NR_NTCH_QUERY).
     fn noise_buttons(&mut self, ui: &mut egui::Ui) {
         let sw = self.config.radio.switches();
-        let radio = if self.config.radio == Radio::KX3 { "KX3" } else { "K3" };
-        let unknown_note = format!(
-            "The {} does not report this, so the button shows what this app last set; a \
-             change made at the radio is not shown here.",
-            radio
-        );
-        let nb = self.rig_state.lock().unwrap().nb;
+        let (nr, nb, ntch) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.nr, st.nb, st.ntch)
+        };
 
-        if widgets::pill_button(
-            ui,
-            "NR",
-            self.nr_on == Some(true),
-            &format!("Noise reduction on/off.\n{}", unknown_note),
-        )
-        .clicked()
-        {
+        if widgets::pill_button(ui, "NR", nr == Some(true), "Noise reduction on/off").clicked() {
+            self.rig_state.lock().unwrap().nr = Some(nr != Some(true));
             self.send_cat(sw.nr);
-            self.nr_on = Some(self.nr_on != Some(true));
+            self.send_cat(comms::NR_NTCH_QUERY);
         }
 
         if widgets::pill_button(ui, "NB", nb == Some(true), "Noise blanker on/off").clicked() {
@@ -2489,13 +2476,14 @@ impl ElecraftP3App {
         if widgets::pill_button(
             ui,
             "NTCH",
-            self.ntch_on == Some(true),
-            &format!("Auto notch on/off.\n{}", unknown_note),
+            ntch == Some(true),
+            "Notch on/off (lit for the auto or the manual notch)",
         )
         .clicked()
         {
+            self.rig_state.lock().unwrap().ntch = Some(ntch != Some(true));
             self.send_cat(sw.ntch);
-            self.ntch_on = Some(self.ntch_on != Some(true));
+            self.send_cat(comms::NR_NTCH_QUERY);
         }
     }
 
@@ -3764,9 +3752,11 @@ impl eframe::App for ElecraftP3App {
             )
         };
         if read_filter {
-            // The filter, and the noise blanker for the NB button
+            // On connecting and on every band / mode change: the filter, and NB / NR / NTCH
+            // for their buttons
             self.send_cat(comms::PASSBAND_QUERY);
             self.send_cat("NB;");
+            self.send_cat(comms::NR_NTCH_QUERY);
         }
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
