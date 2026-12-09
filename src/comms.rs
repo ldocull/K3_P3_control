@@ -118,6 +118,9 @@ pub struct RigState {
 /// Everything the K3 LCD's annunciators need, in one burst (sent when an LCD appears).
 pub const LCD_STATUS_QUERY: &str = "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;";
 
+/// The filter's width, shift and CW pitch: what the I/Q display's passband bars need.
+pub const PASSBAND_QUERY: &str = "BW;IS;CW;";
+
 impl Default for RigState {
     fn default() -> Self {
         Self {
@@ -252,6 +255,9 @@ pub fn serial_worker(
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: poll its front-panel annunciators (AN / GT / PA / RA / BW)
     lcd_active: Arc<AtomicBool>,
+    // I/Q panadapter on screen: poll the filter width / shift / pitch for its passband bars
+    // (the LCD poll already includes them)
+    passband_active: Arc<AtomicBool>,
     // The radio is a KX3: no TM, no R/T flag in BG (TX from TQ), power from PO
     kx3_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
@@ -305,6 +311,8 @@ pub fn serial_worker(
         }
         if lcd {
             init_cmd.extend_from_slice(LCD_STATUS_QUERY.as_bytes());
+        } else if passband_active.load(Ordering::Relaxed) {
+            init_cmd.extend_from_slice(PASSBAND_QUERY.as_bytes());
         }
         init_cmd.extend_from_slice(b"FB;FT;FR;LK;LK$;KS;");
         if cw_on {
@@ -670,6 +678,8 @@ pub fn serial_worker(
             let meters_active = meter_poll_active.load(Ordering::Relaxed);
             let p3 = p3_active.load(Ordering::Relaxed);
             let lcd = lcd_active.load(Ordering::Relaxed);
+            // The LCD poll already carries BW / IS / CW
+            let passband = !lcd && passband_active.load(Ordering::Relaxed);
             let is_tx = rig_state.lock().unwrap().is_tx;
             // Fast while something is changing (our commands, rig-side changes) or transmitting.
             let active = is_tx || Instant::now() < active_until;
@@ -759,6 +769,9 @@ pub fn serial_worker(
                                 c.extend_from_slice(if slow_step == 1 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                             }
                             if slow_step == 2 {
+                                if passband {
+                                    c.extend_from_slice(PASSBAND_QUERY.as_bytes());
+                                }
                                 c.extend_from_slice(b"SB;");
                             }
                             c
@@ -775,6 +788,8 @@ pub fn serial_worker(
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
                     if lcd {
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
+                    } else if passband && idle_step == 1 {
+                        c.extend_from_slice(PASSBAND_QUERY.as_bytes());
                     }
                     c
                 };

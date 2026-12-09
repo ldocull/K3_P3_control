@@ -55,6 +55,77 @@ const PANADAPTER_SPANS: [(&str, i64, u32, &str); 5] = [
 ];
 const PANADAPTER_VFO_TUNE_CORRECTION_HZ: i64 = 0;
 
+/// Where a VFO's receive passband sits relative to its dial frequency, in Hz (low, high).
+/// `bw_hz` / `is_hz` / `pitch_hz` are the radio's filter width (BW), passband centre (IS,
+/// audio Hz) and CW pitch, with typical values while they are unknown.
+///   CW: centred on the dial, moved by any shift away from the pitch (mirrored in CW-R).
+///   USB / DATA: above the dial, LSB / DATA-R: below it, centred on IS.
+///   AM / FM: centred on the dial.
+fn passband_edges(
+    mode: Option<u8>,
+    bw_hz: Option<u32>,
+    is_hz: Option<u32>,
+    pitch_hz: Option<u32>,
+) -> (f64, f64) {
+    let pitch = pitch_hz.unwrap_or(600) as f64;
+    let bw = bw_hz.map(|v| v as f64).filter(|&v| v > 0.0).unwrap_or(default_bw_hz(mode));
+    let is = is_hz
+        .map(|v| v as f64)
+        .filter(|&v| v > 0.0)
+        .unwrap_or(nominal_center_hz(mode, pitch_hz));
+    let centre = match mode {
+        Some(3) => is - pitch,    // CW
+        Some(7) => -(is - pitch), // CW-R
+        Some(2) | Some(6) => is,  // USB, DATA
+        Some(1) | Some(9) => -is, // LSB, DATA-R
+        _ => 0.0,                 // AM, FM, unknown
+    };
+    (centre - bw / 2.0, centre + bw / 2.0)
+}
+
+/// The passband's unshifted centre (audio Hz) for a mode: the CW pitch, 2.2 kHz in DATA,
+/// 1.5 kHz in voice modes (0 for AM / FM, which are centred on the dial).
+fn nominal_center_hz(mode: Option<u8>, pitch_hz: Option<u32>) -> f64 {
+    match mode {
+        Some(3) | Some(7) => pitch_hz.unwrap_or(600) as f64,
+        Some(6) | Some(9) => 2200.0,
+        Some(4) | Some(5) => 0.0,
+        _ => 1500.0,
+    }
+}
+
+/// A typical filter width for a mode, used until the radio has reported its own.
+fn default_bw_hz(mode: Option<u8>) -> f64 {
+    match mode {
+        Some(3) | Some(7) => 500.0,
+        Some(6) | Some(9) => 2800.0,
+        Some(5) => 6000.0,
+        Some(4) => 10000.0,
+        _ => 2700.0,
+    }
+}
+
+/// Which part of the filter control a drag took hold of.
+#[derive(Clone, Copy, PartialEq)]
+enum PbGrab {
+    /// The low or high audio edge
+    Lo,
+    Hi,
+    /// The middle: shift the whole passband
+    Mid,
+}
+
+/// A drag on the filter control: where it started, and the passband it is making
+/// (audio Hz, low and high edges).
+struct PbDrag {
+    grab: PbGrab,
+    x0: f32,
+    lo0: f64,
+    hi0: f64,
+    lo: f64,
+    hi: f64,
+}
+
 /// State of the VFO pop-up (opened by double-clicking a VFO card): type a frequency and/or
 /// pick a band and a mode, then OK.
 struct FreqDialog {
@@ -192,6 +263,14 @@ struct ElecraftP3App {
     // and the last value sent (shift?, Hz, when) so quick notches add up
     filter_adjust_shift: bool,
     filter_pending: Option<(bool, u32, Instant)>,
+    // Filter control under VFO A: a drag in progress, when it last sent, and the band /
+    // mode the filter was last read for (it is read again when they change)
+    pb_drag: Option<PbDrag>,
+    pb_last_send: Instant,
+    pb_seen: Option<(Option<u8>, Option<u8>)>,
+    // NR and NTCH as last set from this app (neither radio reports them in normal mode)
+    nr_on: Option<bool>,
+    ntch_on: Option<bool>,
     serial_tx: Sender<SerialCmd>,
     video_rx: Receiver<VideoFrame>,
     video_status_rx: Receiver<VideoStatus>,
@@ -278,6 +357,8 @@ struct ElecraftP3App {
     p3_active: Arc<AtomicBool>,
     // K3 LCD on screen: the serial worker polls its annunciators
     lcd_active: Arc<AtomicBool>,
+    // I/Q panadapter on screen: the serial worker polls the filter for its passband bars
+    passband_active: Arc<AtomicBool>,
     // The radio is a KX3 (different meter reads; see comms::serial_worker)
     kx3_active: Arc<AtomicBool>,
 
@@ -308,6 +389,7 @@ impl ElecraftP3App {
         let meter_poll_active = Arc::new(AtomicBool::new(config.meters_polled()));
         let p3_active = Arc::new(AtomicBool::new(config.p3_present));
         let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
+        let passband_active = Arc::new(AtomicBool::new(config.iq_active()));
         let kx3_active = Arc::new(AtomicBool::new(config.radio == Radio::KX3));
         let rig_state = Arc::new(Mutex::new(RigState::default()));
         let (serial_tx, serial_rx) = mpsc::channel::<SerialCmd>();
@@ -330,6 +412,7 @@ impl ElecraftP3App {
         let meter_poll_clone = Arc::clone(&meter_poll_active);
         let p3_serial = Arc::clone(&p3_active);
         let lcd_serial = Arc::clone(&lcd_active);
+        let passband_serial = Arc::clone(&passband_active);
         let kx3_serial = Arc::clone(&kx3_active);
         let init_port = config.comm_port.clone();
         let init_rate = config.comm_rate;
@@ -344,6 +427,7 @@ impl ElecraftP3App {
                 meter_poll_clone,
                 p3_serial,
                 lcd_serial,
+                passband_serial,
                 kx3_serial,
                 run_serial,
             );
@@ -385,6 +469,11 @@ impl ElecraftP3App {
             wheel_pending: None,
             filter_adjust_shift: false,
             filter_pending: None,
+            pb_drag: None,
+            pb_last_send: Instant::now(),
+            pb_seen: None,
+            nr_on: None,
+            ntch_on: None,
             serial_tx,
             video_rx,
             video_status_rx,
@@ -442,6 +531,7 @@ impl ElecraftP3App {
             meter_poll_active,
             p3_active,
             lcd_active,
+            passband_active,
             kx3_active,
             meters: MeterBallistics::new(),
             l_slider_ready: false,
@@ -1018,7 +1108,8 @@ impl ElecraftP3App {
                             .response
                             .on_hover_text(
                                 "KX3: its own switch codes, power from PO (0-15 W meter), \
-                                 dual watch in place of SUB, and no MIC/LINE or SPKRS buttons.",
+                                 dual watch in place of SUB, MIC/LINE through its MIC BIAS and \
+                                 mic PTT settings, and no SPKRS button.",
                             );
                         if self.config.radio != before {
                             radio_changed = true;
@@ -1595,6 +1686,11 @@ impl ElecraftP3App {
         if self.config.lcd_shown() && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
         }
+        let iq = self.config.iq_active();
+        let passband_was = self.passband_active.swap(iq, Ordering::Relaxed);
+        if iq && !passband_was && !self.config.lcd_shown() {
+            self.send_cat(comms::PASSBAND_QUERY);
+        }
     }
 
     /// Send the minimum window size for the current view to the OS when it changes, and grow
@@ -1845,6 +1941,190 @@ impl ElecraftP3App {
         } else {
             self.send_cat(&format!("BW{:04};BW;IS;", new / 10));
         }
+    }
+
+    /// Filter control under VFO A (shown when the K3 LCD is not): the receive passband as
+    /// a bar. Drag the middle to shift it, drag an edge to move that edge, the wheel makes
+    /// it wider (up) or narrower (down), a double-click re-centres it. Like the K3's own
+    /// display it shows audio, higher to the right, in every mode.
+    fn filter_control(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rect: egui::Rect, dark: bool) {
+        const EDGE_GRAB_PX: f32 = 6.0;
+        const MIN_BW: f64 = 50.0;
+
+        let mode = self.vfo_band_mode(TuneTarget::A).1;
+        let (bw, is_hz, pitch) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.bw_hz, st.center_hz, st.cw_pitch_hz)
+        };
+        let nominal = nominal_center_hz(mode, pitch);
+        let cw = matches!(mode, Some(3) | Some(7));
+        let span = if cw { 2000.0 } else { 4000.0 };
+        let sign = 1.0;
+        let hz_per_px = span / rect.width().max(1.0) as f64;
+        // AM / FM have no shift: centre the scale on the passband instead
+        let axis_mid = if nominal > 0.0 { nominal } else { 0.0 };
+        let x_of = |hz: f64| rect.center().x + (sign * (hz - axis_mid) / hz_per_px) as f32;
+
+        let known = bw.is_some();
+        let (lo, hi) = match &self.pb_drag {
+            Some(d) => (d.lo, d.hi),
+            None => {
+                let w = bw.map(|v| v as f64).unwrap_or(default_bw_hz(mode));
+                let c = is_hz.map(|v| v as f64).filter(|_| nominal > 0.0).unwrap_or(nominal);
+                (c - w / 2.0, c + w / 2.0)
+            }
+        };
+        let (xa, xb) = (x_of(lo), x_of(hi));
+        let (x_left, x_right) = (xa.min(xb), xa.max(xb));
+
+        let resp = ui.interact(rect, ui.id().with("filter_control"), egui::Sense::click_and_drag());
+
+        // Which part is under the pointer (or was taken hold of)
+        let grab_at = |x: f32| {
+            if (x - x_left).abs() <= EDGE_GRAB_PX {
+                if sign > 0.0 { PbGrab::Lo } else { PbGrab::Hi }
+            } else if (x - x_right).abs() <= EDGE_GRAB_PX {
+                if sign > 0.0 { PbGrab::Hi } else { PbGrab::Lo }
+            } else {
+                PbGrab::Mid
+            }
+        };
+        if known {
+            if let Some(p) = resp.hover_pos() {
+                ctx.set_cursor_icon(match self.pb_drag.as_ref().map(|d| d.grab).unwrap_or(grab_at(p.x)) {
+                    PbGrab::Mid if self.pb_drag.is_some() => egui::CursorIcon::Grabbing,
+                    PbGrab::Mid => egui::CursorIcon::Grab,
+                    _ => egui::CursorIcon::ResizeHorizontal,
+                });
+            }
+        }
+
+        // Send a passband to the radio: width (10 Hz steps) and centre, then read both back
+        let send = |app: &mut Self, lo: f64, hi: f64| {
+            let w = ((hi - lo) / 10.0).round().clamp(5.0, 999.0) as u32;
+            let c = (((lo + hi) / 2.0) / 10.0).round().clamp(0.0, 999.0) as u32 * 10;
+            {
+                let mut st = app.rig_state.lock().unwrap();
+                st.bw_hz = Some(w * 10);
+                if nominal > 0.0 {
+                    st.center_hz = Some(c);
+                }
+            }
+            if nominal > 0.0 {
+                app.send_cat(&format!("BW{:04};IS {:04};BW;IS;", w, c));
+            } else {
+                app.send_cat(&format!("BW{:04};BW;", w));
+            }
+            app.pb_last_send = Instant::now();
+        };
+
+        if known {
+            if resp.drag_started() {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let mut grab = grab_at(p.x);
+                    if nominal <= 0.0 && grab == PbGrab::Mid {
+                        grab = if p.x < rect.center().x { PbGrab::Lo } else { PbGrab::Hi };
+                    }
+                    self.pb_drag = Some(PbDrag { grab, x0: p.x, lo0: lo, hi0: hi, lo, hi });
+                }
+            }
+            if let Some(mut d) = self.pb_drag.take() {
+                if resp.dragged() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        let dhz = sign * (p.x - d.x0) as f64 * hz_per_px;
+                        match d.grab {
+                            PbGrab::Mid => (d.lo, d.hi) = (d.lo0 + dhz, d.hi0 + dhz),
+                            PbGrab::Lo => d.lo = (d.lo0 + dhz).min(d.hi0 - MIN_BW),
+                            PbGrab::Hi => d.hi = (d.hi0 + dhz).max(d.lo0 + MIN_BW),
+                        }
+                        // AM / FM: the passband stays centred, so an edge sets the width
+                        if nominal <= 0.0 {
+                            let half = match d.grab {
+                                PbGrab::Lo => -d.lo,
+                                _ => d.hi,
+                            }
+                            .max(MIN_BW / 2.0);
+                            (d.lo, d.hi) = (-half, half);
+                        }
+                        if self.pb_last_send.elapsed() >= Duration::from_millis(80) {
+                            send(self, d.lo, d.hi);
+                        }
+                    }
+                    self.pb_drag = Some(d);
+                } else {
+                    // Released: send the final passband exactly
+                    send(self, d.lo, d.hi);
+                }
+            }
+
+            if resp.double_clicked() && nominal > 0.0 {
+                self.pb_drag = None;
+                self.send_cat("IS 9999;IS;");
+            }
+
+            // Wheel: up wider, down narrower (50 Hz a notch), around the same centre
+            if resp.hovered() && self.pb_drag.is_none() {
+                let was = self.filter_adjust_shift;
+                self.filter_adjust_shift = false;
+                self.wheel_filter(ctx, bw, is_hz);
+                self.filter_adjust_shift = was;
+            }
+        } else if resp.clicked() {
+            self.send_cat(comms::PASSBAND_QUERY);
+        }
+
+        // Draw: a track with a tick at the unshifted centre, and the passband on it
+        let painter = ui.painter_at(rect.expand(1.0));
+        let (track, tick, text) = if dark {
+            (egui::Color32::from_gray(34), egui::Color32::from_gray(90), egui::Color32::from_gray(225))
+        } else {
+            (egui::Color32::from_gray(222), egui::Color32::from_gray(150), egui::Color32::from_gray(25))
+        };
+        let green = egui::Color32::from_rgb(80, 225, 130);
+        painter.rect_filled(rect, 4.0, track);
+        let tx = x_of(axis_mid);
+        painter.vline(tx, rect.shrink(3.0).y_range(), egui::Stroke::new(1.0_f32, tick));
+        if !known {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Filter: not read yet (click to read)",
+                egui::FontId::proportional(11.0),
+                tick,
+            );
+            return;
+        }
+        let band = egui::Rect::from_x_y_ranges(
+            x_left.max(rect.left())..=x_right.min(rect.right()).max(x_left.max(rect.left()) + 2.0),
+            rect.shrink2(egui::vec2(0.0, 3.0)).y_range(),
+        );
+        let active = resp.hovered() || self.pb_drag.is_some();
+        painter.rect_filled(band, 3.0, green.gamma_multiply(if active { 0.55 } else { 0.4 }));
+        painter.rect_stroke(band, 3.0, egui::Stroke::new(1.0_f32, green.gamma_multiply(0.9)));
+
+        // The width, in the bar when it fits, otherwise beside it
+        let label = format!("{:.2} kHz", (hi - lo) / 1000.0);
+        let galley = painter.layout_no_wrap(label, egui::FontId::proportional(11.0), text);
+        let pos = if galley.size().x + 6.0 <= band.width() {
+            band.center()
+        } else if band.right() + galley.size().x + 6.0 <= rect.right() {
+            egui::pos2(band.right() + 4.0 + galley.size().x / 2.0, band.center().y)
+        } else {
+            egui::pos2(band.left() - 4.0 - galley.size().x / 2.0, band.center().y)
+        };
+        painter.galley(pos - galley.size() / 2.0, galley, text);
+
+        resp.on_hover_text(format!(
+            "Filter: {:.2} kHz wide{}\n\
+             Drag the middle to shift it, drag an edge to move that edge.\n\
+             Wheel: up wider, down narrower. Double-click to re-centre.",
+            (hi - lo) / 1000.0,
+            if nominal > 0.0 {
+                format!(", centred at {:.2} kHz audio", (lo + hi) / 2000.0)
+            } else {
+                String::new()
+            }
+        ));
     }
 
     fn apply_theme(ctx: &egui::Context, dark_mode: bool) {
@@ -2158,16 +2438,65 @@ impl ElecraftP3App {
         }
     }
 
-    /// Mic input: LINE IN or the mic, through the K3 menu (MIC+LIN off, then MIC SEL stepped
-    /// to the end of its list). The K3 cannot report it, so the button shows what was sent.
+    /// Mic input: LINE IN or the mic, through the radio's menu. The radio does not report
+    /// it here, so the button shows what was sent.
+    ///   K3: MIC+LIN off, then MIC SEL stepped to the end of its list.
+    ///   KX3: LINE turns MICBIAS (menu 135, bit 4) and the mic's PTT (MIC BTN, menu 082,
+    ///   bit 0) off; MIC turns both on. MP sets only the entry's own bits, but MIC BTN's
+    ///   own bits include its UP/DN buttons (bit 2), which this leaves off.
     fn set_mic_line_in(&mut self, line_in: bool) {
-        self.send_cat(if line_in {
-            "MN015;MP000;MN053;UP;UP;UP;MN255;"
-        } else {
-            "MN015;MP000;MN053;DN;DN;DN;MN255;"
+        self.send_cat(match (self.config.radio, line_in) {
+            (Radio::K3, true) => "MN015;MP000;MN053;UP;UP;UP;MN255;",
+            (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
+            (Radio::KX3, true) => "MN135;MP000;MN082;MP000;MN255;",
+            (Radio::KX3, false) => "MN135;MP016;MN082;MP001;MN255;",
         });
         self.config.mic_line_in = Some(line_in);
         self.config.save();
+    }
+
+    /// NR, NB and NTCH toggles. NB is set directly (NB0 / NB1) and lit from the radio's own
+    /// reading. NR and NTCH press the radio's button (K3: tap NR / NTCH; KX3: hold PRE /
+    /// APF); neither radio reports them, so they light to show what this app last set.
+    fn noise_buttons(&mut self, ui: &mut egui::Ui) {
+        let sw = self.config.radio.switches();
+        let radio = if self.config.radio == Radio::KX3 { "KX3" } else { "K3" };
+        let unknown_note = format!(
+            "The {} does not report this, so the button shows what this app last set; a \
+             change made at the radio is not shown here.",
+            radio
+        );
+        let nb = self.rig_state.lock().unwrap().nb;
+
+        if widgets::pill_button(
+            ui,
+            "NR",
+            self.nr_on == Some(true),
+            &format!("Noise reduction on/off.\n{}", unknown_note),
+        )
+        .clicked()
+        {
+            self.send_cat(sw.nr);
+            self.nr_on = Some(self.nr_on != Some(true));
+        }
+
+        if widgets::pill_button(ui, "NB", nb == Some(true), "Noise blanker on/off").clicked() {
+            let on = nb != Some(true);
+            self.rig_state.lock().unwrap().nb = Some(on);
+            self.send_cat(if on { "NB1;NB;" } else { "NB0;NB;" });
+        }
+
+        if widgets::pill_button(
+            ui,
+            "NTCH",
+            self.ntch_on == Some(true),
+            &format!("Auto notch on/off.\n{}", unknown_note),
+        )
+        .clicked()
+        {
+            self.send_cat(sw.ntch);
+            self.ntch_on = Some(self.ntch_on != Some(true));
+        }
     }
 
     /// Speakers: 1 or 2 (CONFIG:SPKRS, stepped to the end of its list through the menu).
@@ -2263,6 +2592,38 @@ impl ElecraftP3App {
         for c in cmds {
             let _ = self.serial_tx.send(c);
         }
+    }
+
+    /// I/Q display: the receive passband of each VFO in use, as (low Hz, high Hz, colour)
+    /// for the spectrum's bars, like the P3's. The VFO being tuned always has one (it sits
+    /// at the display centre); the other one too when it is in use -- split, or the K3's
+    /// sub receiver on -- and on a different frequency. VFO A is green and VFO B violet, as
+    /// on the VFO cards. The tuned VFO comes last, so it is drawn on top.
+    fn passband_bars(&self, freq_a: i64, freq_b: i64) -> Vec<(f64, f64, egui::Color32)> {
+        let (bw, is_hz, pitch, split, sub_on) = {
+            let st = self.rig_state.lock().unwrap();
+            (st.bw_hz, st.center_hz, st.cw_pitch_hz, st.is_split(), st.sub_on)
+        };
+        let vfo = |t: TuneTarget| match t {
+            TuneTarget::A => (freq_a, self.vfo_band_mode(TuneTarget::A).1, egui::Color32::from_rgb(80, 225, 130)),
+            TuneTarget::B => (freq_b, self.vfo_b_mode, egui::Color32::from_rgb(255, 80, 255)),
+        };
+        let tuned = vfo(self.tune_target);
+        let other = vfo(match self.tune_target {
+            TuneTarget::A => TuneTarget::B,
+            TuneTarget::B => TuneTarget::A,
+        });
+        let mut list = Vec::with_capacity(2);
+        if (split || sub_on) && other.0 != tuned.0 {
+            list.push(other);
+        }
+        list.push(tuned);
+        list.into_iter()
+            .map(|(dial, mode, col)| {
+                let (lo, hi) = passband_edges(mode, bw, is_hz, pitch);
+                (dial as f64 + lo, dial as f64 + hi, col)
+            })
+            .collect()
     }
 
     /// CAT command that makes the mouse target (marker or selected VFO) go to `freq`.
@@ -3335,8 +3696,18 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 2. Sync polled rig state into UI controls
+        let mut read_filter = false;
         let (freq, freq_b, split, connected, status_msg, is_tx, s_bars, pwr_bars, pwr_watts, swr_val, cw_text) = {
             let mut state = self.rig_state.lock().unwrap();
+            // Read the filter again when VFO A's band or mode changes (the radio recalls a
+            // filter per band and mode)
+            let band_mode = (state.band_a, state.mode_a);
+            if !state.connected {
+                self.pb_seen = None; // read it afresh on reconnecting
+            } else if band_mode.1.is_some() && self.pb_seen != Some(band_mode) {
+                self.pb_seen = Some(band_mode);
+                read_filter = true;
+            }
             if Instant::now() >= self.ignore_poll_until {
                 if let Some(bid) = state.band_id.take() {
                     if let Some((name, _)) = comms::band_list().iter().find(|&&(_, id)| id == bid) {
@@ -3392,6 +3763,11 @@ impl eframe::App for ElecraftP3App {
                 state.cw_text.clone(),
             )
         };
+        if read_filter {
+            // The filter, and the noise blanker for the NB button
+            self.send_cat(comms::PASSBAND_QUERY);
+            self.send_cat("NB;");
+        }
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         self.meters.full_scale_w = match self.config.radio {
@@ -3424,6 +3800,8 @@ impl eframe::App for ElecraftP3App {
             ui.add_space(6.0);
 
             // Row 1: [VFO A] [two rows of buttons] [VFO B], centred in the bar
+            let mut a_card_rect = egui::Rect::NOTHING;
+            let mut centre_col_rect = egui::Rect::NOTHING;
             let row_size = egui::vec2(ui.available_width(), widgets::VFO_CARD_H);
             ui.allocate_ui_with_layout(
                 row_size,
@@ -3432,18 +3810,18 @@ impl eframe::App for ElecraftP3App {
                     // Centre the whole group: MIC button, 2 cards, a 3-button-wide column,
                     // SPKR button, and the gaps between them
                     let gap = ui.spacing().item_spacing.x;
-                    // (The KX3 has no MIC/LINE or SPKRS menu entries, so those two go.)
+                    // (The KX3 has no SPKRS menu entry, so that button goes.)
                     let k3 = self.config.radio == Radio::K3;
                     let group_w = if k3 {
                         2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
                     } else {
-                        2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap
+                        2.0 * widgets::VFO_CARD_W + 4.0 * widgets::PILL_W + 5.0 * gap
                     };
                     ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
-                    if k3 && widgets::pill_button(
+                    if widgets::pill_button(
                         ui,
                         match line_in {
                             Some(true) => "LINE",
@@ -3452,11 +3830,19 @@ impl eframe::App for ElecraftP3App {
                         },
                         line_in == Some(true),
                         &format!(
-                            "{}\nThe K3 cannot report its mic input, so a change made at the radio is not shown here.",
+                            "{}\n{}",
                             match line_in {
                                 Some(true) => "Last set from this app: LINE IN. Click for the mic.",
                                 Some(false) => "Last set from this app: MIC. Click for LINE IN.",
                                 None => "Not set from this app yet. Click for LINE IN.",
+                            },
+                            if k3 {
+                                "The K3 cannot report its mic input, so a change made at the radio \
+                                 is not shown here."
+                            } else {
+                                "KX3: LINE turns MIC BIAS and the mic's PTT off, MIC turns them on \
+                                 (the mic's UP/DN buttons are left off). A change made at the \
+                                 radio is not shown here."
                             }
                         ),
                     )
@@ -3490,6 +3876,7 @@ impl eframe::App for ElecraftP3App {
                         self.vfo_locked(TuneTarget::A),
                     );
                     let (a_resp, a_step) = (a_card.resp, a_card.wheel_step);
+                    a_card_rect = a_resp.rect;
                     if a_card.lock_clicked {
                         self.toggle_lock(TuneTarget::A);
                     }
@@ -3508,7 +3895,7 @@ impl eframe::App for ElecraftP3App {
                     // Two rows of buttons between the VFO cards
                     let sw = self.config.radio.switches();
                     let kx3 = self.config.radio == Radio::KX3;
-                    ui.vertical(|ui| {
+                    centre_col_rect = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
                         // Row 1: A/B, A=B, SPLIT
@@ -3578,7 +3965,9 @@ impl eframe::App for ElecraftP3App {
                                 self.send_cat(if self.sub_on { "SB0;SB;" } else { "SB1;SB;" });
                             }
                         });
-                    });
+                    })
+                    .response
+                    .rect;
 
                     let b_card = widgets::vfo_card(
                         ui,
@@ -3628,6 +4017,29 @@ impl eframe::App for ElecraftP3App {
                     }
                 },
             );
+
+            // Row 1b: the filter control under VFO A (when the K3 LCD, which has its own, is
+            // not shown), and NR / NB / NTCH under the centre buttons
+            if a_card_rect.is_positive() && centre_col_rect.is_positive() {
+                ui.add_space(3.0);
+                let (row, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), widgets::PILL_H),
+                    egui::Sense::hover(),
+                );
+                if !self.config.lcd_shown() {
+                    let rect = egui::Rect::from_center_size(
+                        egui::pos2(a_card_rect.center().x, row.center().y),
+                        egui::vec2(a_card_rect.width(), 18.0),
+                    );
+                    self.filter_control(ui, ctx, rect, dark);
+                }
+                let mut btn_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_x_y_ranges(centre_col_rect.x_range(), row.y_range()))
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                self.noise_buttons(&mut btn_ui);
+            }
 
             ui.add_space(2.0);
 
@@ -4266,6 +4678,16 @@ impl eframe::App for ElecraftP3App {
                 let avail = ui.available_size();
                 let (rect, response) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
 
+                // The display centre: VFO A, or on the I/Q display the VFO being tuned (the
+                // P3 picture always follows VFO A). Everything that maps the screen to a
+                // frequency -- spot flags, markers, the pointer readout, click and drag
+                // tuning -- uses this.
+                let pan_center = if self.config.iq_active() && self.tune_target == TuneTarget::B {
+                    freq_b
+                } else {
+                    freq
+                };
+
                 if self.config.iq_active() {
                     if let Some(update) = self.iq.take_coef_update() {
                         self.config.iq_image = update;
@@ -4274,12 +4696,15 @@ impl eframe::App for ElecraftP3App {
                     self.iq.set_trims(self.iq_trims());
                     let spec = self.iq.spectrum();
                     let (status, _) = self.iq.status();
+                    // The I/Q data is centred on VFO A; centring the view elsewhere moves the
+                    // I/Q zero by the difference.
                     let params = iq::ViewParams {
-                        center_hz: freq,
+                        center_hz: pan_center,
                         half_span_hz: self.span_hz as f64,
-                        offset_hz: self.config.iq_offset() as f64,
+                        offset_hz: self.config.iq_offset() as f64 - (pan_center - freq) as f64,
                         ref_db: self.config.iq_ref_db,
                         range_db: self.config.iq_range_db,
+                        bars: self.passband_bars(freq, freq_b),
                     };
                     self.iq_view.draw(ui, rect, spec.as_deref(), &params, &status);
                     for (idx, mk) in [(0usize, ActiveMarker::A), (1, ActiveMarker::B)] {
@@ -4287,7 +4712,8 @@ impl eframe::App for ElecraftP3App {
                             continue;
                         };
                         let x = rect.center().x
-                            + ((hz - freq) as f32 / (2 * self.span_hz.max(1)) as f32) * rect.width();
+                            + ((hz - pan_center) as f32 / (2 * self.span_hz.max(1)) as f32)
+                                * rect.width();
                         if x < rect.left() || x > rect.right() {
                             continue;
                         }
@@ -4345,14 +4771,15 @@ impl eframe::App for ElecraftP3App {
                 }
 
                 // DX spot flags. The video shows the P3 centred on VFO A (the polled
-                // frequency), so the flags use that, not the frozen drag anchor.
+                // frequency), so the flags use that (the I/Q display, its own centre), not
+                // the frozen drag anchor.
                 let spot_filter = self.config.spot_filter();
                 let hovered_spot = if spot_filter.any_shown() {
                     let list = self.spots.visible(self.config.spot_max_age(), &spot_filter);
                     spots::draw_spots(
                         ui.painter(),
                         rect,
-                        freq,
+                        pan_center,
                         self.span_hz,
                         &list,
                         response.hover_pos(),
@@ -4395,7 +4822,7 @@ impl eframe::App for ElecraftP3App {
                     let mode_offset_hz = self.mode_offset_hz();
 
                     // While dragging, use the centre frequency frozen at drag start
-                    let center_freq = self.drag_anchor.unwrap_or(freq);
+                    let center_freq = self.drag_anchor.unwrap_or(pan_center);
                     let target_freq = center_freq + offset + mode_offset_hz;
                     self.hover_freq = Some(target_freq);
 
@@ -4487,9 +4914,9 @@ impl eframe::App for ElecraftP3App {
                 if response.drag_started_by(egui::PointerButton::Primary)
                     && !self.mouse_target_locked()
                 {
-                    // The P3 re-centres on VFO A as it moves, so freeze the centre
+                    // The display re-centres as the VFO moves, so freeze the centre
                     // frequency for the whole drag to avoid a feedback loop.
-                    self.drag_anchor = Some(freq);
+                    self.drag_anchor = Some(pan_center);
                     self.drag_wanted = None;
                     self.drag_last_freq = None;
                 }

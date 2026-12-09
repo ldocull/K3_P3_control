@@ -1028,6 +1028,9 @@ pub struct ViewParams {
     pub ref_db: f32,
     /// dB from the top to the bottom of the spectrum (and the waterfall's colour range).
     pub range_db: f32,
+    /// Passband bars, shaded over the spectrum behind the trace: (low Hz, high Hz, colour),
+    /// absolute frequencies. The last one is drawn on top.
+    pub bars: Vec<(f64, f64, egui::Color32)>,
 }
 
 /// Drawing state on the UI side: the waterfall image.
@@ -1140,6 +1143,25 @@ impl IqView {
             painter.line_segment([egui::pos2(x, spec_rect.top()), egui::pos2(x, spec_rect.bottom())], (1.0, grid));
         }
 
+        // Passband bars (like the P3's), behind the trace
+        let hz_per_px = 2.0 * p.half_span_hz / rect.width().max(1.0) as f64;
+        let x_of = |hz: f64| rect.center().x + ((hz - p.center_hz as f64) / hz_per_px) as f32;
+        for &(lo, hi, col) in &p.bars {
+            let (mut x0, mut x1) = (x_of(lo), x_of(hi));
+            if x1 - x0 < 2.0 {
+                let mid = (x0 + x1) / 2.0;
+                (x0, x1) = (mid - 1.0, mid + 1.0);
+            }
+            if x1 < rect.left() || x0 > rect.right() {
+                continue;
+            }
+            let band = egui::Rect::from_x_y_ranges(x0..=x1, spec_rect.y_range());
+            painter.rect_filled(band, 0.0, col.gamma_multiply(0.55));
+            let edge = egui::Stroke::new(1.0_f32, col.gamma_multiply(0.8));
+            painter.vline(x0, spec_rect.y_range(), edge);
+            painter.vline(x1, spec_rect.y_range(), edge);
+        }
+
         // Spectrum trace with a filled area beneath it
         if let Some(s) = spec {
             let cols = (spec_rect.width().round() as usize).clamp(2, 4096);
@@ -1181,7 +1203,7 @@ impl IqView {
             painter.galley(r.min, galley, egui::Color32::from_gray(210));
         }
 
-        // VFO A at the centre
+        // The tuned VFO at the centre
         let cx = rect.center().x;
         painter.line_segment(
             [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
