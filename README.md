@@ -96,16 +96,43 @@ Between the cards are the front-panel buttons:
 | TUNE | Click on, click off. Transmits a carrier at the PWR setting, and is always turned off when you exit the app |
 | SUB | Sub receiver on / off (needs the KRX3 sub receiver) |
 
+Under the centre buttons:
+
+| Button | What it does |
+|---|---|
+| NR | Noise reduction on / off (K3: taps NR; KX3: holds PRE) |
+| NB | Noise blanker on / off (`NB0` / `NB1`) |
+| NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
+
+All three light from the radio's own state, so a change made at the radio shows too. They
+are read when the radio connects, on every band or mode change, and after each click.
+
+### Filter control (under VFO A)
+
+When the K3 LCD is not on screen, a bar under VFO A shows the receive filter, like the
+passband on the radio's own display: audio frequency, higher to the right, over 2 kHz in
+CW and 4 kHz in other modes. The tick marks the unshifted centre (the CW pitch, 1.5 kHz
+in SSB, 2.2 kHz in DATA), and the width is written in the bar.
+
+- **Drag the middle** to shift the passband.
+- **Drag an edge** to move that edge (in AM / FM, where there is no shift, it sets the
+  width).
+- **Mouse wheel**: up for wider, down for narrower, 50 Hz a click, around the same centre.
+- **Double-click** to re-centre it.
+
+The filter is read again on every band or mode change, because the radio keeps one for
+each.
+
 Either side of the VFO cards:
 
 | Button | What it does |
 |---|---|
-| MIC / LINE (left) | Mic input: the mic or LINE IN, set through the K3 menu |
+| MIC / LINE (left) | Mic input: the mic or LINE IN, set through the radio's menu (KX3: LINE turns MIC BIAS and the mic's PTT off, MIC turns them on) |
 | SPKRS (right) | One or two speakers (CONFIG:SPKRS), set through the K3 menu |
 
-The K3 cannot report either setting over CAT, so these buttons show what the app last
-sent ("MIC ?" until the first click). A change made at the radio is not seen. The K3's
-display flicks into its menu for a moment when you click one.
+The radio cannot report either setting over CAT, so these buttons show what the app last
+sent ("MIC ?" until the first click). A change made at the radio is not seen. The
+radio's display flicks into its menu for a moment when you click one.
 
 ### P3 panadapter (P3 mode)
 
@@ -194,7 +221,10 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 
 - The A/B, A=B, SPLIT and SPOT buttons send the KX3's own switch codes (TUNE is the same).
 - **SUB** becomes **DUAL** (dual watch).
-- The **MIC/LINE** and **SPKRS** buttons are hidden. The KX3 has no such menu entries.
+- **MIC/LINE** sets MIC BIAS (menu 135) and the mic's PTT (MIC BTN, menu 082): both off
+  for LINE, both on for MIC. The **SPKRS** button is hidden: the KX3 has no such menu
+  entry.
+- **NR** and **NTCH** hold PRE and APF, the KX3's own NR and notch switches.
 - **Meters:** the S-meter comes from `BG`, transmit state from `TQ`, power from `PO`
   (tenths of a watt) on a 0-15 W scale, and SWR from `SW` (KX3 firmware 2.93 or later).
   `TM0` is not sent.
@@ -220,9 +250,16 @@ step 1 and connect the I/Q converter's output instead.
 4. Use **AUTO** above the REF slider to bring the noise floor near the bottom. **REF**
    sets the level at the top, in dBFS. **RANGE** sets the dB from top to bottom.
 
-The display is centred on VFO A, like the P3. Spot flags, click and drag tuning, and the
-wheel work the same way, and the **SPAN** buttons change the view. The kHz scale runs
-along the top of the spectrum.
+The display is centred on the VFO the mouse is tuning (click a VFO card to choose): VFO A
+as on the P3, or VFO B. Spot flags, click and drag tuning, and the wheel work as on the
+P3, and the **SPAN** buttons change the view. The kHz scale runs along the top of the
+spectrum.
+
+**Passband bars**, like the P3's, show where each receiver is listening: green for VFO A,
+violet for VFO B. They are placed by mode (above the dial in USB and DATA, below it in LSB,
+centred in CW, AM and FM) and sized from the radio's filter, so they follow the filter
+control and the radio's own WIDTH and SHIFT. The VFO being tuned always has one; the other
+VFO's bar shows too in split, or with the K3 sub receiver on.
 
 ![The I/Q panadapter on a KX3: spectrum and waterfall across 50 kHz of 20 m CW, with spot flags and the KX3 meters](docs/iq-panadapter.jpg)
 
@@ -502,6 +539,7 @@ src/
 | Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
+| Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;` MIC: `MN135;MP016;MN082;MP001;MN255;` |
 | Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
 | Tuning steps | `UP` / `DN`, `UPB` / `DNB` |
 | Meters | `BG` (bargraph), `SW` (SWR), `TQ` (TX state), `TM0` (SWR/RF meter mode); KX3: `PO` (power), no `TM0` |
