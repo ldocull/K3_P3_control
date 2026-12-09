@@ -1049,7 +1049,7 @@ impl ElecraftP3App {
                         } else {
                             2
                         };
-                        let names = ["P3 (video)", "I/Q (sound card)", "None (radio display)"];
+                        let names = ["P3 (video)", "I/Q (sound card)", "None"];
                         let mut pick = before;
                         egui::ComboBox::from_id_salt("p3_combo")
                             .width(150.0)
@@ -1625,9 +1625,46 @@ impl ElecraftP3App {
     ) {
         let area = ui.available_rect_before_wrap().shrink(8.0);
         let gap = 8.0;
+        let deck = self.config.deck_view();
+        let screen = ctx.screen_rect();
+        let chrome_w = screen.width() - area.width();
+        let chrome_h = screen.height() - area.height();
+        match deck {
+            // Nothing: the window may shrink to just the controls
+            DeckView::None => {
+                self.min_win_h = MIN_WIN_H_FLOOR;
+                return;
+            }
+            // Meters alone, as large as the width allows, centred in the space
+            DeckView::Meters => {
+                let col_w = (area.width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
+                let max_h = (meters::METER_HEIGHT * col_w / 170.0).max(90.0);
+                let meter_h = area.height().clamp(90.0, max_h);
+                self.min_win_h = (chrome_h + 90.0).ceil().clamp(MIN_WIN_H_FLOOR, MIN_WIN_H);
+                let meter_rect = egui::Rect::from_center_size(
+                    area.center(),
+                    egui::vec2(area.width(), meter_h),
+                );
+                let mut meter_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(meter_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                meters::draw_meter_row_sized(
+                    &mut meter_ui,
+                    self.config.dark_mode,
+                    &self.meters,
+                    readings,
+                    meter_h,
+                );
+                return;
+            }
+            _ => {}
+        }
+        let with_meters = deck == DeckView::LcdMeters;
         // The meters grow with the window, up to what their column width allows; the LCD
         // takes the rest.
-        let meter_h = if self.config.show_meters {
+        let meter_h = if with_meters {
             let col_w = (area.width() - 2.0 * ui.spacing().item_spacing.x) / 3.0;
             let max_h = meters::METER_HEIGHT * col_w / 170.0;
             let lcd_natural_h = area.width() * 0.24 + 20.0;
@@ -1635,14 +1672,11 @@ impl ElecraftP3App {
         } else {
             0.0
         };
-        let lcd_h = if self.config.show_meters {
+        let lcd_h = if with_meters {
             (area.height() - meter_h - gap).max(60.0)
         } else {
             // LCD alone: let the window shrink until the glass fills the height at the
             // minimum width, so the margins above and below match those at the sides.
-            let screen = ctx.screen_rect();
-            let chrome_w = screen.width() - area.width();
-            let chrome_h = screen.height() - area.height();
             let lcd_min_h = lcd::natural_height(MIN_WIN_W - chrome_w);
             self.min_win_h = (chrome_h + lcd_min_h).ceil().clamp(MIN_WIN_H_FLOOR, MIN_WIN_H);
             area.height()
@@ -1651,7 +1685,7 @@ impl ElecraftP3App {
         let lcd_rect = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), lcd_h));
         self.lcd_widget(ui, ctx, lcd_rect, live);
 
-        if self.config.show_meters {
+        if with_meters {
             let meter_rect = egui::Rect::from_min_max(
                 egui::pos2(area.left(), lcd_rect.bottom() + gap),
                 area.max,
@@ -3671,31 +3705,27 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
-                    if self.config.pan_shown() {
-                        // With a panadapter the bottom deck shows the meters, the LCD, or nothing
-                        let current = self.config.deck_view();
-                        let mut chosen = current;
-                        egui::ComboBox::from_id_salt("deck_combo")
-                            .width(96.0)
-                            .selected_text(current.label())
-                            .show_ui(ui, |ui| {
-                                for v in [DeckView::None, DeckView::Meters, DeckView::Lcd] {
-                                    ui.selectable_value(&mut chosen, v, v.label());
-                                }
-                            });
-                        ui.label("Deck:");
-                        if chosen != current {
-                            self.config.p3_deck = Some(chosen);
-                            self.sync_display_flags();
-                            self.config.save();
-                        }
-                    } else if ui
-                        .checkbox(
-                            &mut self.config.show_meters,
-                            format!("{} Meters", self.config.radio.name()),
-                        )
-                        .changed()
-                    {
+                    // The deck: under a panadapter, the meters, the LCD or nothing; without
+                    // one, what fills the window. None polls no meters, so the radio is
+                    // asked the least (best for digital modes).
+                    let current = self.config.deck_view();
+                    let mut chosen = current;
+                    egui::ComboBox::from_id_salt("deck_combo")
+                        .width(110.0)
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for &v in self.config.deck_choices() {
+                                ui.selectable_value(&mut chosen, v, v.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "What the deck shows. None turns the meters and the LCD off, so \
+                             the app polls the radio the least (best for digital modes).",
+                        );
+                    ui.label("Deck:");
+                    if chosen != current {
+                        self.config.set_deck_view(chosen);
                         self.sync_display_flags();
                         self.config.save();
                     }
@@ -3732,7 +3762,7 @@ impl eframe::App for ElecraftP3App {
                         meters::draw_meter_row(ui, self.config.dark_mode, &self.meters, &readings);
                         ui.add_space(4.0);
                     }
-                    DeckView::Lcd => {
+                    DeckView::Lcd | DeckView::LcdMeters => {
                         let r = ui.available_rect_before_wrap();
                         let rect = egui::Rect::from_min_size(
                             r.min,
