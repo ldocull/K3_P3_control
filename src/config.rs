@@ -345,8 +345,8 @@ impl Radio {
                 split: 13,
                 spot: 42,
                 tune: 16,
-                nr: "SWT59;",
-                ntch: "SWT57;",
+                nr: "SWT34;",
+                ntch: "SWT32;",
             },
             Radio::KX3 => Switches {
                 swap_ab: 24,

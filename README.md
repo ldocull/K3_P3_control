@@ -496,9 +496,10 @@ src/
 | Band | `BN` (VFO A only; VFO B's band follows its frequency), `BN$` |
 | Mode | `MD` / `MD$` (1 LSB, 2 USB, 3 CW, 4 FM, 5 AM, 6 DATA, 7 CW-R, 9 DATA-R) |
 | Split | `FT` / `FR` |
-| Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE |
-| Buttons (KX3) | `SWT24` A/B, `SWT25` A=B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE |
+| Buttons | `SWT11` A/B, `SWT13` A=B, `SWH13` SPLIT, `SWT42` SPOT, `SWH16` TUNE, `RX` end TUNE, `SWT34` NR, `SWT32` NTCH |
+| Buttons (KX3) | `SWT24` A/B, `SWT25` A=B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE, `SWH19` NR, `SWH20` NTCH |
 | Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
+| Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
 | Speakers | 2: `MN069;UP;MN255;` 1: `MN069;DN;MN255;` |
