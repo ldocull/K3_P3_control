@@ -11,6 +11,8 @@ panadapter.
 - **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
   meters, both, or nothing at all (for the least radio traffic in digital modes).
 
+<img width="1922" height="1048" alt="Capture" src="https://github.com/user-attachments/assets/24d490b6-82be-4206-b577-3193cc71d6a1" />
+
 Every way, it also has:
 
 - the main front-panel buttons (each radio's own switch codes)
@@ -29,6 +31,7 @@ Author: Larry O'Cull, WR9R.
 ---
 
 ![P3 panadapter with the K3 LCD in the bottom deck, tuned to a CW signal on 40 m](docs/p3-deck-lcd.jpg)
+
 
 *P3 mode with **Deck: K3 LCD**. The green and magenta lines are VFO A and VFO B. The
 LCD shows a 150 Hz CW filter centred on the 700 Hz pitch, with VOX, QSK, AGC-S and ANT1
