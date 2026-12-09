@@ -8,6 +8,8 @@ panadapter.
 - **I/Q panadapter (KX3, or a K3 without a P3)**: it draws its own spectrum and waterfall
   from the radio's I/Q output through a PC sound card, with the same click-to-tune, spot
   flags and markers. On the KX3 this is the RX I/Q jack, or the PX3's RX I/Q PC jack.
+- **RTL-SDR panadapter (K3 without a P3)**: the same display from an RTL-SDR dongle on
+  the K3's IF output, the jack the P3 uses.
 - **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
   meters, both, or nothing at all (for the least radio traffic in digital modes).
 
@@ -39,6 +41,19 @@ lit.*
 
 ---
 
+## Download
+
+From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
+
+- **`K3_P3-windows-x64.zip`**: unzip it anywhere and run `K3_P3.exe`. It includes
+  `rtl_tcp` for the [RTL-SDR panadapter](#rtl-sdr-panadapter-k3-if-out) in the
+  `rtl-sdr` folder.
+- **`K3_P3.exe`** on its own, to upgrade an existing install (put it in place of the old
+  one).
+
+Using an RTL-SDR dongle for the first time? Install its WinUSB driver once with
+[Zadig](https://zadig.akeo.ie) (see `rtl-sdr\README.txt` in the zip).
+
 ## What you need
 
 - **Elecraft K3** connected to the PC by a serial (CAT) port. The default is COM4 at
@@ -50,6 +65,8 @@ lit.*
   - the radio's **I/Q output** into a **stereo line input** on the PC (**Panadapter:
     I/Q**). On the KX3: the RX I/Q jack, or the PX3's RX I/Q PC jack. On a K3 without a
     P3, an I/Q converter on the K3's IF output should work the same way (not yet tested).
+  - an **RTL-SDR dongle** on the K3's **IF OUT** (8.215 MHz, part of the KXV3 option), read
+    through the free **rtl_tcp** server (**Panadapter: RTL-SDR**).
   - none: choose **Panadapter: None**, and pick what fills the window with **Deck**.
 - *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
   tuner on the network (TCP port 4627).
@@ -59,7 +76,8 @@ lit.*
 1. Click **Setup...** at the bottom left.
 2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
 3. Under **Panadapter**, pick **P3 (video)**, **I/Q (sound card)** (see
-   [I/Q panadapter](#iq-panadapter-sound-card)) or **None**.
+   [I/Q panadapter](#iq-panadapter-sound-card)), **RTL-SDR (K3 IF out)** (see
+   [RTL-SDR panadapter](#rtl-sdr-panadapter-k3-if-out)) or **None**.
 4. With a P3, pick the **video source** the P3 is connected to. With I/Q, pick the
    **I/Q input** and **sample rate**, then calibrate it as described under
    [I/Q panadapter](#iq-panadapter-sound-card).
@@ -315,6 +333,67 @@ mirror images then.
 A good sound card matters: a cheap input shows a higher noise floor and stronger images.
 Expect a small dip and spike right at the centre; this happens with any I/Q panadapter.
 
+### RTL-SDR panadapter (K3 IF out)
+
+A K3 or K3S without a P3 can feed the same display from an inexpensive **RTL-SDR**
+dongle on its **IF OUT** jack: the 8.215 MHz first IF that the P3 itself uses (part of
+the KXV3 option). The IF stays at 8.215 MHz on every band, so the dongle never retunes;
+the display follows VFO A as before. The dongle makes its own I/Q, so there are no mirror
+images to learn and no gain or phase to trim.
+
+The app talks to the dongle through **rtl_tcp**, the free server that comes with the
+RTL-SDR tools:
+
+1. Install the dongle's **WinUSB** driver once with **Zadig** (the standard step for any
+   RTL-SDR software).
+2. Connect the dongle to the K3's IF OUT.
+3. Get rtl_tcp. The release zip **`K3_P3-windows-x64.zip`** already has it: unzip it
+   and `rtl_tcp.exe` is in the `rtl-sdr` folder beside `K3_P3.exe`. Otherwise, from the
+   **RTL-SDR Blog** driver release for Windows x64 (`rtlsdrblog/rtl-sdr-blog` on GitHub,
+   V1.4.1), copy `rtl_tcp.exe` **and `rtlsdr.dll`** from its `x64` folder into a folder
+   named **`rtl-sdr`** beside `K3_P3.exe`. The app starts it by itself (no window) when the
+   panadapter starts, and closes it again when it stops. (`rtl-sdr\` is ignored by git.)
+4. In Setup, choose **Panadapter: RTL-SDR (K3 IF out)** and set:
+   - **rtl_tcp**: host:port, default `127.0.0.1:1234`. rtl_tcp can also run on another
+     PC: give that PC's address and start it there yourself.
+   - **Start rtl_tcp automatically** (on by default; this PC only). Leave the path empty
+     to use the `rtl-sdr` folder, or give the full path to `rtl_tcp.exe`. Setup shows
+     whether it was found. An rtl_tcp you started yourself is used and left running.
+   - **IF frequency**: 8,215,000 Hz for the K3 (the **K3** button sets it).
+   - **Dongle**: **Direct Q (V3)** for an RTL-SDR Blog V3, which reaches HF through
+     direct sampling on the Q branch; **Tuner (V4)** for a V4, which tunes HF itself.
+   - **RTL AGC**: the RTL2832's own AGC, on by default.
+5. Click **Apply & Save**.
+
+If the connection drops (rtl_tcp closed, dongle unplugged), the app keeps retrying every
+few seconds and carries on when it can; the status bar says what it is waiting for.
+
+Then calibrate:
+
+1. **Swap I/Q** if signals move the wrong way as you tune (the IF may be inverted).
+2. **Calibrate on carrier** (beside the IF frequency in Setup), once: tune VFO A exactly
+   to a steady carrier such as WWV, ideally in CW, and click it. The IF frequency is
+   corrected so the carrier sits on the centre line. This takes up the K3's and the
+   dongle's small frequency errors (often around 100 Hz) for every mode at once.
+3. **Centre on carrier** (per mode) is only for any small difference left in one mode.
+
+The per-mode offsets start at **+1500 Hz** for
+USB and DATA, **-1500 Hz** for LSB and DATA-R, and **0** for CW, AM and FM, and are kept
+separately from the sound card's.
+
+How it works: the dongle samples at 1.024 MS/s, tuned 200 kHz above the IF so its own DC
+spike is off to one side. The app shifts the samples back, filters them, and keeps every
+fourth: 256 kHz of clean I/Q centred on the IF, enough for the 200K span with about 8 Hz
+resolution. The spike is filtered out with everything else outside the band.
+
+⚠ **Keep the dongle's bias tee off.** The V3 can put 4.5 V DC on its antenna jack, which
+would go into the K3's IF output. The app always sends "bias tee off" when it connects.
+
+With a V3 in direct sampling, the 8-bit samples and no tuner gain make it less sensitive
+than in its normal mode. If weak signals barely show, a small broadband preamp (about
+20 dB) between the K3 and the dongle helps. A low-pass filter (10–15 MHz) keeps signals
+near 20.6 MHz from folding onto the display.
+
 ### Other
 
 - **CW / Data decode**: a ticker of the K3's decoded text (`TB;`). Turn it on with the
@@ -492,7 +571,12 @@ To make a release:
 2. Once it is merged, tag the merge on master and push the tag:
    `git checkout master`, `git pull`, `git tag v1.12.0`, `git push origin v1.12.0`.
 3. The build workflow builds the `.exe` and creates the GitHub Release with it attached,
-   with notes listing the pull requests since the last tag.
+   with notes listing the pull requests since the last tag. It also attaches
+   **`K3_P3-windows-x64.zip`**: `K3_P3.exe` plus an `rtl-sdr` folder with `rtl_tcp.exe`
+   and `rtlsdr.dll` from a fixed RTL-SDR Blog release (V1.4.1, checked against its
+   SHA-256 in `.github/workflows/build.yml`), their licences, and
+   `packaging/rtl-sdr/README.txt`. To move to a newer RTL-SDR Blog release, change
+   `RTL_URL` and `RTL_SHA256` there.
 
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
@@ -502,7 +586,7 @@ The app creates these files in the folder it runs from:
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | Radio (K3 / KX3), COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `p3_config.json` | Radio (K3 / KX3), COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table, stay on top |
 
@@ -516,6 +600,7 @@ Default addresses: antenna switch `192.168.1.201`, KAT500 `192.168.1.67`.
 build.rs        Windows icon / version embedding
 Cargo.toml      Dependencies
 make.bat        Build script
+packaging/      Files added to the release zip (rtl-sdr notice and licences)
 wr9r.ico        App icon
 src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
@@ -533,7 +618,7 @@ src/
   dxcc.rs       Callsign -> continent (cty.dat or built-in table)
   cw.rs         CW messages and keyboard sending (KY)
   lightning.rs  Lightning warning (NOAA GOES GLM), QRN in Morse
-  iq.rs         I/Q panadapter: sound-card capture, FFT, spectrum and waterfall
+  iq.rs         I/Q panadapter: sound-card or RTL-SDR (rtl_tcp) input, FFT, spectrum and waterfall
   config.rs     Saved settings (p3_config.json)
 ```
 

@@ -1,6 +1,7 @@
 # Builds K3_P3 on a Windows machine at GitHub.
 #  - Every push to master: builds and saves the .exe (download it from the Actions tab).
-#  - Push a tag like v1.9.0: also creates a GitHub Release with the .exe attached.
+#  - Push a tag like v1.9.0: also creates a GitHub Release with the .exe and the
+#    ready-to-run zip (K3_P3.exe + rtl-sdr\ with rtl_tcp for the RTL-SDR panadapter).
 #  - "Run workflow" button on the Actions tab: build on demand.
 
 name: Build
@@ -31,16 +32,40 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Save the .exe
+      # The ready-to-run zip: K3_P3.exe, plus rtl_tcp from the RTL-SDR Blog drivers (a fixed
+      # release, checked against its SHA-256) with their licences, in K3_P3\rtl-sdr\
+      - name: Package the zip (with rtl_tcp for the RTL-SDR panadapter)
+        shell: pwsh
+        env:
+          RTL_URL: https://github.com/rtlsdrblog/rtl-sdr-blog/releases/download/V1.4.1/Release.zip
+          RTL_SHA256: 33d843f872ff317a43cb95300d011aa44a78ca9cfc1578f40a9b91fa90b88ea5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest $env:RTL_URL -OutFile rtl.zip
+          $hash = (Get-FileHash rtl.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:RTL_SHA256) { throw "RTL-SDR Blog Release.zip has SHA-256 $hash, expected $env:RTL_SHA256" }
+          Expand-Archive rtl.zip -DestinationPath rtl
+          New-Item -ItemType Directory pkg/K3_P3/rtl-sdr -Force | Out-Null
+          Copy-Item target/release/K3_P3.exe pkg/K3_P3/
+          Copy-Item rtl/x64/rtl_tcp.exe, rtl/x64/rtlsdr.dll pkg/K3_P3/rtl-sdr/
+          Copy-Item packaging/rtl-sdr/* pkg/K3_P3/rtl-sdr/
+          Compress-Archive -Path pkg/K3_P3 -DestinationPath K3_P3-windows-x64.zip
+          Get-ChildItem -Recurse pkg | Select-Object FullName, Length
+
+      - name: Save the .exe and the zip
         uses: actions/upload-artifact@v4
         with:
           name: K3_P3-windows
-          path: target/release/K3_P3.exe
+          path: |
+            target/release/K3_P3.exe
+            K3_P3-windows-x64.zip
           retention-days: 30
 
       - name: Create GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/K3_P3.exe
+          files: |
+            target/release/K3_P3.exe
+            K3_P3-windows-x64.zip
           generate_release_notes: true

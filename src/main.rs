@@ -24,7 +24,7 @@ mod video;
 mod widgets;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, DeckView, Radio, VERSION};
+use config::{AppConfig, DeckView, IqSource, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -581,6 +581,10 @@ impl ElecraftP3App {
     }
 
     fn iq_trims(&self) -> iq::Trims {
+        if self.config.iq_source == IqSource::Rtl {
+            // The dongle makes its own I/Q: nothing to balance, only the mirror
+            return iq::Trims { swap: self.config.rtl_swap, gain: 1.0, phase_deg: 0.0, auto: false };
+        }
         iq::Trims {
             swap: self.config.iq_swap,
             gain: self.config.iq_gain,
@@ -591,15 +595,68 @@ impl ElecraftP3App {
 
     /// (Re)start the I/Q panadapter with the Setup choices, and show its span.
     fn start_iq(&mut self) {
+        let source = match self.config.iq_source {
+            IqSource::Sound => iq::Source::Sound {
+                device: self.config.iq_device.clone(),
+                rate: self.config.iq_rate,
+            },
+            IqSource::Rtl => iq::Source::Rtl(iq::rtl::Params {
+                addr: self.config.rtl_addr.trim().to_string(),
+                if_hz: self.config.rtl_if_hz,
+                direct: self.config.rtl_direct,
+                agc: self.config.rtl_agc,
+                launch: if !self.config.rtl_autostart {
+                    iq::rtl::Launch::Off
+                } else {
+                    match iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path) {
+                        Some(exe) => iq::rtl::Launch::Exe(exe),
+                        None => iq::rtl::Launch::NotFound,
+                    }
+                },
+            }),
+        };
         self.iq.start(
-            &self.config.iq_device,
-            self.config.iq_rate,
+            source,
             self.iq_trims(),
             self.config.iq_image.clone(),
             self.egui_ctx.clone(),
         );
         self.iq_view.clear();
         self.set_iq_span(self.config.iq_span_hz);
+    }
+
+    /// RTL-SDR: correct the IF frequency from a carrier VFO A is tuned to, so it lands where
+    /// the mode's default offset puts it; the per-mode offsets go back to their defaults.
+    /// Returns a note for Setup.
+    fn calibrate_rtl_if(&mut self) -> String {
+        let Some(sp) = self.iq.spectrum() else {
+            return "No RTL-SDR signal yet.".into();
+        };
+        let floor = sp.median_db();
+        let Some((f, db)) = sp.strongest(-3_000.0, 3_000.0, 40.0).filter(|&(_, db)| db > floor + 15.0) else {
+            return "No clear carrier within 3 kHz of VFO A.".into();
+        };
+        // The carrier should sit at -default offset (where the display puts VFO A)
+        let mode = self.config.mode.clone();
+        let want = -(config::rtl_default_offset(&mode) as f64);
+        let err = f - want;
+        // Retuning the dongle up moves the samples down (mirrored when swapped)
+        let step = if self.config.rtl_swap { -err } else { err };
+        let old = self.config.rtl_if_hz;
+        self.config.rtl_if_hz = (old as f64 + step).round().clamp(1_000_000.0, 30_000_000.0) as u32;
+        self.config.rtl_offsets.clear();
+        self.config.save();
+        self.start_iq();
+        format!(
+            "{}: carrier {:+.0} Hz from where it belongs, {:.0} dB over the noise. IF {} -> {} Hz \
+             ({:+} Hz); per-mode offsets back to defaults.",
+            mode,
+            err,
+            db - floor,
+            old,
+            self.config.rtl_if_hz,
+            self.config.rtl_if_hz as i64 - old as i64
+        )
     }
 
     /// Show `half_span` (one of PANADAPTER_SPANS) on the I/Q display.
@@ -1148,15 +1205,15 @@ impl ElecraftP3App {
                         ui.end_row();
 
                         ui.label("Panadapter:");
-                        // 0 = P3 video, 1 = I/Q sound card, 2 = none
+                        // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none
                         let before = if self.config.p3_present {
                             0
                         } else if self.config.iq_pan {
-                            1
+                            if self.config.iq_source == IqSource::Rtl { 2 } else { 1 }
                         } else {
-                            2
+                            3
                         };
-                        let names = ["P3 (video)", "I/Q (sound card)", "None"];
+                        let names = ["P3 (video)", "I/Q (sound card)", "RTL-SDR (K3 IF out)", "None"];
                         let mut pick = before;
                         egui::ComboBox::from_id_salt("p3_combo")
                             .width(150.0)
@@ -1168,7 +1225,10 @@ impl ElecraftP3App {
                             });
                         if pick != before {
                             self.config.p3_present = pick == 0;
-                            self.config.iq_pan = pick == 1;
+                            self.config.iq_pan = pick == 1 || pick == 2;
+                            if self.config.iq_pan {
+                                self.config.iq_source = if pick == 2 { IqSource::Rtl } else { IqSource::Sound };
+                            }
                             if pick == 1 && self.iq_devices.is_empty() {
                                 self.iq_devices = iq::input_devices();
                             }
@@ -1176,7 +1236,120 @@ impl ElecraftP3App {
                         }
                         ui.end_row();
 
-                        if self.config.iq_pan && !self.config.p3_present {
+                        let rtl = self.config.iq_source == IqSource::Rtl;
+                        if self.config.iq_pan && !self.config.p3_present && rtl {
+                            ui.label("rtl_tcp:");
+                            ui.add(egui::TextEdit::singleline(&mut self.config.rtl_addr).desired_width(150.0))
+                                .on_hover_text(
+                                    "Where rtl_tcp is running (host:port). Start it with the \
+                                     dongle plugged in, e.g. rtl_tcp -a 127.0.0.1. The dongle needs \
+                                     the WinUSB driver (install it once with Zadig).",
+                                );
+                            ui.end_row();
+
+                            ui.label("Start rtl_tcp:");
+                            ui.vertical(|ui| {
+                                ui.checkbox(&mut self.config.rtl_autostart, "Automatically, when it is not running")
+                                    .on_hover_text(
+                                        "Starts rtl_tcp (with no window) if nothing answers at the \
+                                         address above, and closes it again when the panadapter \
+                                         stops. Only for an address on this PC.",
+                                    );
+                                if self.config.rtl_autostart {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.config.rtl_tcp_path)
+                                                .hint_text("rtl-sdr\\rtl_tcp.exe beside the program")
+                                                .desired_width(230.0),
+                                        )
+                                        .on_hover_text(
+                                            "Full path to rtl_tcp.exe, or leave empty to look in an \
+                                             rtl-sdr folder beside the program, then beside the \
+                                             program. Keep its DLLs (rtlsdr.dll, libusb-1.0.dll, ...) \
+                                             in the same folder.",
+                                        );
+                                    });
+                                    let found = iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path);
+                                    match found {
+                                        Some(p) => ui.label(
+                                            egui::RichText::new(format!("Found: {}", p.display())).small().weak(),
+                                        ),
+                                        None => ui.colored_label(
+                                            egui::Color32::from_rgb(230, 150, 40),
+                                            egui::RichText::new("rtl_tcp.exe not found").small(),
+                                        ),
+                                    };
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("IF frequency:");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.config.rtl_if_hz)
+                                        .range(1_000_000..=30_000_000)
+                                        .speed(10.0)
+                                        .suffix(" Hz"),
+                                )
+                                .on_hover_text(
+                                    "The radio's IF centre: 8,215,000 Hz for the K3's IF OUT. \
+                                     Small errors (the dongle's crystal) are taken up by the \
+                                     per-mode offset below.",
+                                );
+                                if ui.small_button("K3").on_hover_text("8.215 MHz").clicked() {
+                                    self.config.rtl_if_hz = 8_215_000;
+                                }
+                                if ui
+                                    .button("Calibrate on carrier")
+                                    .on_hover_text(
+                                        "Tune VFO A exactly to a steady carrier (WWV, a beacon), \
+                                         ideally in CW, then click: the IF frequency is corrected \
+                                         so the carrier sits on the centre line. This takes up \
+                                         the K3's and the dongle's frequency errors for every mode \
+                                         at once, and puts the per-mode offsets back to their \
+                                         defaults.",
+                                    )
+                                    .clicked()
+                                {
+                                    self.iq_note = self.calibrate_rtl_if();
+                                }
+                            });
+                            ui.end_row();
+
+                            ui.label("Dongle:");
+                            ui.horizontal(|ui| {
+                                let names = ["Tuner (V4)", "Direct I", "Direct Q (V3)"];
+                                egui::ComboBox::from_id_salt("rtl_direct_combo")
+                                    .width(110.0)
+                                    .selected_text(names[self.config.rtl_direct.min(2) as usize])
+                                    .show_ui(ui, |ui| {
+                                        for (i, n) in names.iter().enumerate() {
+                                            ui.selectable_value(&mut self.config.rtl_direct, i as u8, *n);
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Direct sampling. An RTL-SDR Blog V3 reaches HF through \
+                                         direct sampling on the Q branch; a V4 tunes HF with its \
+                                         own tuner (no direct sampling).",
+                                    );
+                                ui.checkbox(&mut self.config.rtl_agc, "RTL AGC")
+                                    .on_hover_text("The RTL2832's own AGC (helps with direct sampling)");
+                            });
+                            ui.end_row();
+
+                            ui.label("");
+                            ui.label(
+                                egui::RichText::new(
+                                    "⚠ Keep the dongle's bias tee off: it would put DC on the \
+                                     radio's IF output. This app always turns it off.",
+                                )
+                                .small()
+                                .color(egui::Color32::from_rgb(230, 150, 40)),
+                            );
+                            ui.end_row();
+                        }
+                        if self.config.iq_pan && !self.config.p3_present && !rtl {
                             if self.iq_devices.is_empty() {
                                 self.iq_devices = iq::input_devices();
                             }
@@ -1233,10 +1406,11 @@ impl ElecraftP3App {
                                      match.",
                                 );
                             ui.end_row();
-
+                        }
+                        if self.config.iq_pan && !self.config.p3_present {
                             ui.label("I/Q trims:");
                             ui.vertical(|ui| {
-                                ui.checkbox(&mut self.config.iq_swap, "Swap I and Q")
+                                ui.checkbox(self.config.iq_swap_mut(), "Swap I and Q")
                                     .on_hover_text("Use if signals move the wrong way when you tune.");
                                 ui.horizontal(|ui| {
                                     let mode = self.config.mode.clone();
@@ -1256,7 +1430,8 @@ impl ElecraftP3App {
                                         )
                                         .changed()
                                     {
-                                        self.config.iq_offsets.insert(mode.clone(), off); self.config.save();
+                                        self.config.set_iq_offset(&mode, off);
+                                        self.config.save();
                                     }
                                     if ui
                                         .button("Centre on carrier")
@@ -1275,7 +1450,8 @@ impl ElecraftP3App {
                                                 match sp.strongest(-3_000.0, 3_000.0, 40.0) {
                                                     Some((f, db)) if db > floor + 15.0 => {
                                                         let off = -(f.round() as i32);
-                                                        self.config.iq_offsets.insert(mode.clone(), off); self.config.save();
+                                                        self.config.set_iq_offset(&mode, off);
+                                                        self.config.save();
                                                         format!(
                                                             "{}: carrier {:+.0} Hz from the I/Q centre, \
                                                              {:.0} dB over the noise; offset set to {:+} Hz.",
@@ -1290,6 +1466,9 @@ impl ElecraftP3App {
                                 });
                                 if !self.iq_note.is_empty() {
                                     ui.label(egui::RichText::new(&self.iq_note).small());
+                                }
+                                if rtl {
+                                    return;
                                 }
                                 ui.horizontal(|ui| {
                                     ui.label("Gain");
@@ -1317,6 +1496,8 @@ impl ElecraftP3App {
                             });
                             ui.end_row();
 
+                        }
+                        if self.config.iq_pan && !self.config.p3_present && !rtl {
                             ui.label("Input check:");
                             match self.iq.levels() {
                                 None => {
@@ -4631,7 +4812,7 @@ impl eframe::App for ElecraftP3App {
                     if self.config.iq_active() {
                         ui.separator();
                         if ui
-                            .checkbox(&mut self.config.iq_swap, "Swap I/Q")
+                            .checkbox(self.config.iq_swap_mut(), "Swap I/Q")
                             .on_hover_text(
                                 "Mirror the display. Right: signals move left as you tune up, \
                                  and in-band activity shows on the correct side of VFO A.",
@@ -4640,8 +4821,10 @@ impl eframe::App for ElecraftP3App {
                         {
                             self.config.save();
                         }
-                        // Image balance, here while it is being sorted out (also in Setup)
+                        // Image balance (sound card only: an RTL-SDR's I/Q needs none)
+                        let rtl = self.config.iq_source == IqSource::Rtl;
                         let mut trims_changed = false;
+                        if !rtl {
                         let img = self.iq.image();
                         trims_changed |= ui
                             .checkbox(&mut self.config.iq_auto, "Image fix")
@@ -4713,6 +4896,7 @@ impl eframe::App for ElecraftP3App {
                                     .small()
                                     .weak(),
                             );
+                        }
                         }
                         if trims_changed {
                             self.config.save();
