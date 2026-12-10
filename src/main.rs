@@ -1162,625 +1162,642 @@ impl ElecraftP3App {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                // ---- Radio / video ----
-                ui.label(egui::RichText::new("Radio and video").strong());
-                egui::Grid::new("setup_radio_grid")
-                    .num_columns(2)
-                    .spacing([10.0, 6.0])
-                    .show(ui, |ui| {
-                        ui.label("Radio:");
-                        let before = self.config.radio;
-                        egui::ComboBox::from_id_salt("radio_combo")
-                            .width(90.0)
-                            .selected_text(self.config.radio.label())
-                            .show_ui(ui, |ui| {
-                                for r in [Radio::K3, Radio::KX3] {
-                                    ui.selectable_value(&mut self.config.radio, r, r.label());
-                                }
-                            })
-                            .response
-                            .on_hover_text(
-                                "KX3: its own switch codes, power from PO (0-15 W meter), \
-                                 dual watch in place of SUB, MIC/LINE through its MIC BIAS and \
-                                 mic PTT settings, and no SPKRS button.",
-                            );
-                        if self.config.radio != before {
-                            radio_changed = true;
-                        }
-                        ui.end_row();
-
-                        ui.label("Video source:");
-                        egui::ComboBox::from_id_salt("vid_combo")
-                            .width(70.0)
-                            .selected_text(format!("{}", self.config.video_source))
-                            .show_ui(ui, |ui| {
-                                for &cam in &self.available_cameras {
-                                    ui.selectable_value(
-                                        &mut self.config.video_source,
-                                        cam,
-                                        format!("{}", cam),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("Panadapter:");
-                        // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none
-                        let before = if self.config.p3_present {
-                            0
-                        } else if self.config.iq_pan {
-                            if self.config.iq_source == IqSource::Rtl { 2 } else { 1 }
-                        } else {
-                            3
-                        };
-                        let names = ["P3 (video)", "I/Q (sound card)", "RTL-SDR (K3 IF out)", "None"];
-                        let mut pick = before;
-                        egui::ComboBox::from_id_salt("p3_combo")
-                            .width(150.0)
-                            .selected_text(names[before])
-                            .show_ui(ui, |ui| {
-                                for (i, n) in names.iter().enumerate() {
-                                    ui.selectable_value(&mut pick, i, *n);
-                                }
-                            });
-                        if pick != before {
-                            self.config.p3_present = pick == 0;
-                            self.config.iq_pan = pick == 1 || pick == 2;
-                            if self.config.iq_pan {
-                                self.config.iq_source = if pick == 2 { IqSource::Rtl } else { IqSource::Sound };
-                            }
-                            if pick == 1 && self.iq_devices.is_empty() {
-                                self.iq_devices = iq::input_devices();
-                            }
-                            p3_changed = true;
-                        }
-                        ui.end_row();
-
-                        let rtl = self.config.iq_source == IqSource::Rtl;
-                        if self.config.iq_pan && !self.config.p3_present && rtl {
-                            ui.label("rtl_tcp:");
-                            ui.add(egui::TextEdit::singleline(&mut self.config.rtl_addr).desired_width(150.0))
-                                .on_hover_text(
-                                    "Where rtl_tcp is running (host:port). Start it with the \
-                                     dongle plugged in, e.g. rtl_tcp -a 127.0.0.1. The dongle needs \
-                                     the WinUSB driver (install it once with Zadig).",
-                                );
-                            ui.end_row();
-
-                            ui.label("Start rtl_tcp:");
-                            ui.vertical(|ui| {
-                                ui.checkbox(&mut self.config.rtl_autostart, "Automatically, when it is not running")
+                // Two columns: radio / panadapter on the left, the network links on the right,
+                // so the window is wide and short rather than taller than most screens.
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        // ---- Radio / video ----
+                        ui.label(egui::RichText::new("Radio and video").strong());
+                        egui::Grid::new("setup_radio_grid")
+                            .num_columns(2)
+                            .spacing([10.0, 6.0])
+                            .show(ui, |ui| {
+                                ui.label("Radio:");
+                                let before = self.config.radio;
+                                egui::ComboBox::from_id_salt("radio_combo")
+                                    .width(90.0)
+                                    .selected_text(self.config.radio.label())
+                                    .show_ui(ui, |ui| {
+                                        for r in [Radio::K3, Radio::KX3] {
+                                            ui.selectable_value(&mut self.config.radio, r, r.label());
+                                        }
+                                    })
+                                    .response
                                     .on_hover_text(
-                                        "Starts rtl_tcp (with no window) if nothing answers at the \
-                                         address above, and closes it again when the panadapter \
-                                         stops. Only for an address on this PC.",
+                                        "KX3: its own switch codes, power from PO (0-15 W meter), \
+                                         dual watch in place of SUB, MIC/LINE through its MIC BIAS and \
+                                         mic PTT settings, and no SPKRS button.",
                                     );
-                                if self.config.rtl_autostart {
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.config.rtl_tcp_path)
-                                                .hint_text("rtl-sdr\\rtl_tcp.exe beside the program")
-                                                .desired_width(230.0),
-                                        )
-                                        .on_hover_text(
-                                            "Full path to rtl_tcp.exe, or leave empty to look in an \
-                                             rtl-sdr folder beside the program, then beside the \
-                                             program. Keep its DLLs (rtlsdr.dll, libusb-1.0.dll, ...) \
-                                             in the same folder.",
-                                        );
+                                if self.config.radio != before {
+                                    radio_changed = true;
+                                }
+                                ui.end_row();
+
+                                ui.label("Video source:");
+                                egui::ComboBox::from_id_salt("vid_combo")
+                                    .width(70.0)
+                                    .selected_text(format!("{}", self.config.video_source))
+                                    .show_ui(ui, |ui| {
+                                        for &cam in &self.available_cameras {
+                                            ui.selectable_value(
+                                                &mut self.config.video_source,
+                                                cam,
+                                                format!("{}", cam),
+                                            );
+                                        }
                                     });
-                                    let found = iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path);
-                                    match found {
-                                        Some(p) => ui.label(
-                                            egui::RichText::new(format!("Found: {}", p.display())).small().weak(),
-                                        ),
-                                        None => ui.colored_label(
-                                            egui::Color32::from_rgb(230, 150, 40),
-                                            egui::RichText::new(format!(
-                                                "rtl_tcp.exe not found. Looked for:\n{}",
-                                                iq::rtl::rtl_tcp_candidates(&self.config.rtl_tcp_path)
-                                                    .iter()
-                                                    .map(|p| format!("  {}", p.display()))
-                                                    .collect::<Vec<_>>()
-                                                    .join("\n")
-                                            ))
-                                            .small(),
-                                        ),
-                                    };
-                                }
-                            });
-                            ui.end_row();
+                                ui.end_row();
 
-                            ui.label("IF frequency:");
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut self.config.rtl_if_hz)
-                                        .range(1_000_000..=30_000_000)
-                                        .speed(10.0)
-                                        .suffix(" Hz"),
-                                )
-                                .on_hover_text(
-                                    "The radio's IF centre: 8,215,000 Hz for the K3's IF OUT. \
-                                     Small errors (the dongle's crystal) are taken up by the \
-                                     per-mode offset below.",
-                                );
-                                if ui.small_button("K3").on_hover_text("8.215 MHz").clicked() {
-                                    self.config.rtl_if_hz = 8_215_000;
-                                }
-                                if ui
-                                    .button("Calibrate on carrier")
-                                    .on_hover_text(
-                                        "Tune VFO A exactly to a steady carrier (WWV, a beacon), \
-                                         ideally in CW, then click: the IF frequency is corrected \
-                                         so the carrier sits on the centre line. This takes up \
-                                         the K3's and the dongle's frequency errors for every mode \
-                                         at once, and puts the per-mode offsets back to their \
-                                         defaults.",
-                                    )
-                                    .clicked()
-                                {
-                                    self.iq_note = self.calibrate_rtl_if();
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label("Dongle:");
-                            ui.horizontal(|ui| {
-                                let names = ["Tuner (V4)", "Direct I", "Direct Q (V3)"];
-                                egui::ComboBox::from_id_salt("rtl_direct_combo")
-                                    .width(110.0)
-                                    .selected_text(names[self.config.rtl_direct.min(2) as usize])
+                                ui.label("Panadapter:");
+                                // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none
+                                let before = if self.config.p3_present {
+                                    0
+                                } else if self.config.iq_pan {
+                                    if self.config.iq_source == IqSource::Rtl { 2 } else { 1 }
+                                } else {
+                                    3
+                                };
+                                let names = ["P3 (video)", "I/Q (sound card)", "RTL-SDR (K3 IF out)", "None"];
+                                let mut pick = before;
+                                egui::ComboBox::from_id_salt("p3_combo")
+                                    .width(150.0)
+                                    .selected_text(names[before])
                                     .show_ui(ui, |ui| {
                                         for (i, n) in names.iter().enumerate() {
-                                            ui.selectable_value(&mut self.config.rtl_direct, i as u8, *n);
+                                            ui.selectable_value(&mut pick, i, *n);
                                         }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "Direct sampling. An RTL-SDR Blog V3 reaches HF through \
-                                         direct sampling on the Q branch; a V4 tunes HF with its \
-                                         own tuner (no direct sampling).",
-                                    );
-                                ui.checkbox(&mut self.config.rtl_agc, "RTL AGC")
-                                    .on_hover_text("The RTL2832's own AGC (helps with direct sampling)");
-                            });
-                            ui.end_row();
-
-                            ui.label("");
-                            ui.label(
-                                egui::RichText::new(
-                                    "⚠ Keep the dongle's bias tee off: it would put DC on the \
-                                     radio's IF output. This app always turns it off.",
-                                )
-                                .small()
-                                .color(egui::Color32::from_rgb(230, 150, 40)),
-                            );
-                            ui.end_row();
-                        }
-                        if self.config.iq_pan && !self.config.p3_present && !rtl {
-                            if self.iq_devices.is_empty() {
-                                self.iq_devices = iq::input_devices();
-                            }
-                            ui.label("I/Q input:");
-                            ui.horizontal(|ui| {
-                                let shown = if self.config.iq_device.is_empty() {
-                                    "Default input".to_string()
-                                } else {
-                                    self.config.iq_device.clone()
-                                };
-                                egui::ComboBox::from_id_salt("iq_dev_combo")
-                                    .width(190.0)
-                                    .selected_text(shown)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.config.iq_device,
-                                            String::new(),
-                                            "Default input",
-                                        );
-                                        for d in &self.iq_devices {
-                                            ui.selectable_value(&mut self.config.iq_device, d.clone(), d);
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(
-                                        "A stereo line input: left = I, right = Q. \
-                                         Mic inputs are usually mono and will not work.",
-                                    );
-                                if ui.button("Rescan").clicked() {
-                                    self.iq_devices = iq::input_devices();
-                                }
-                            });
-                            ui.end_row();
-
-                            ui.label("Sample rate:");
-                            egui::ComboBox::from_id_salt("iq_rate_combo")
-                                .width(150.0)
-                                .selected_text(if self.config.iq_rate == 0 {
-                                    "Device default".to_string()
-                                } else {
-                                    format!("{} Hz", self.config.iq_rate)
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.config.iq_rate, 0, "Device default");
-                                    for r in [48_000u32, 96_000, 192_000] {
-                                        ui.selectable_value(&mut self.config.iq_rate, r, format!("{} Hz", r));
+                                    });
+                                if pick != before {
+                                    self.config.p3_present = pick == 0;
+                                    self.config.iq_pan = pick == 1 || pick == 2;
+                                    if self.config.iq_pan {
+                                        self.config.iq_source = if pick == 2 { IqSource::Rtl } else { IqSource::Sound };
                                     }
-                                })
-                                .response
-                                .on_hover_text(
-                                    "The display is as wide as the sample rate: 48 kHz shows \
-                                     about 48 kHz. Windows usually needs the input's format \
-                                     (Sound settings > Recording > Properties > Advanced) to \
-                                     match.",
-                                );
-                            ui.end_row();
-                        }
-                        if self.config.iq_pan && !self.config.p3_present {
-                            ui.label("I/Q trims:");
-                            ui.vertical(|ui| {
-                                ui.checkbox(self.config.iq_swap_mut(), "Swap I and Q")
-                                    .on_hover_text("Use if signals move the wrong way when you tune.");
-                                ui.horizontal(|ui| {
-                                    let mode = self.config.mode.clone();
-                                    ui.label(format!("Offset ({})", mode));
-                                    let mut off = self.config.iq_offset();
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut off)
-                                                .range(-20_000..=20_000)
+                                    if pick == 1 && self.iq_devices.is_empty() {
+                                        self.iq_devices = iq::input_devices();
+                                    }
+                                    p3_changed = true;
+                                }
+                                ui.end_row();
+
+                                let rtl = self.config.iq_source == IqSource::Rtl;
+                                if self.config.iq_pan && !self.config.p3_present && rtl {
+                                    ui.label("rtl_tcp:");
+                                    ui.add(egui::TextEdit::singleline(&mut self.config.rtl_addr).desired_width(150.0))
+                                        .on_hover_text(
+                                            "Where rtl_tcp is running (host:port). Start it with the \
+                                             dongle plugged in, e.g. rtl_tcp -a 127.0.0.1. The dongle needs \
+                                             the WinUSB driver (install it once with Zadig).",
+                                        );
+                                    ui.end_row();
+
+                                    ui.label("Start rtl_tcp:");
+                                    ui.vertical(|ui| {
+                                        ui.checkbox(&mut self.config.rtl_autostart, "Automatically, when it is not running")
+                                            .on_hover_text(
+                                                "Starts rtl_tcp (with no window) if nothing answers at the \
+                                                 address above, and closes it again when the panadapter \
+                                                 stops. Only for an address on this PC.",
+                                            );
+                                        if self.config.rtl_autostart {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.config.rtl_tcp_path)
+                                                        .hint_text("rtl-sdr\\rtl_tcp.exe beside the program")
+                                                        .desired_width(230.0),
+                                                )
+                                                .on_hover_text(
+                                                    "Full path to rtl_tcp.exe, or leave empty to look in an \
+                                                     rtl-sdr folder beside the program, then beside the \
+                                                     program. Keep its DLLs (rtlsdr.dll, libusb-1.0.dll, ...) \
+                                                     in the same folder.",
+                                                );
+                                            });
+                                            let found = iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path);
+                                            match found {
+                                                Some(p) => ui.label(
+                                                    egui::RichText::new(format!("Found: {}", p.display())).small().weak(),
+                                                ),
+                                                None => ui.colored_label(
+                                                    egui::Color32::from_rgb(230, 150, 40),
+                                                    egui::RichText::new(format!(
+                                                        "rtl_tcp.exe not found. Looked for:\n{}",
+                                                        iq::rtl::rtl_tcp_candidates(&self.config.rtl_tcp_path)
+                                                            .iter()
+                                                            .map(|p| format!("  {}", p.display()))
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n")
+                                                    ))
+                                                    .small(),
+                                                ),
+                                            };
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("IF frequency:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.config.rtl_if_hz)
+                                                .range(1_000_000..=30_000_000)
+                                                .speed(10.0)
                                                 .suffix(" Hz"),
                                         )
                                         .on_hover_text(
-                                            "Where the I/Q centre sits relative to VFO A, kept \
-                                             for each mode (the radio may shift its oscillator by \
-                                             the CW pitch). Adjust until a signal you are tuned \
-                                             to sits on the centre line.",
-                                        )
-                                        .changed()
-                                    {
-                                        self.config.set_iq_offset(&mode, off);
-                                        self.config.save();
-                                    }
-                                    if ui
-                                        .button("Centre on carrier")
-                                        .on_hover_text(
-                                            "Tune VFO A exactly to a steady carrier (WWV, a \
-                                             beacon, a signal generator), then click: the offset \
-                                             for this mode is set so the carrier sits on the \
-                                             centre line.",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.iq_note = match self.iq.spectrum() {
-                                            None => "No I/Q signal yet.".into(),
-                                            Some(sp) => {
-                                                let floor = sp.median_db();
-                                                match sp.strongest(-3_000.0, 3_000.0, 40.0) {
-                                                    Some((f, db)) if db > floor + 15.0 => {
-                                                        let off = -(f.round() as i32);
-                                                        self.config.set_iq_offset(&mode, off);
-                                                        self.config.save();
-                                                        format!(
-                                                            "{}: carrier {:+.0} Hz from the I/Q centre, \
-                                                             {:.0} dB over the noise; offset set to {:+} Hz.",
-                                                            mode, f, db - floor, off
-                                                        )
-                                                    }
-                                                    _ => "No clear carrier within 3 kHz of VFO A.".into(),
-                                                }
-                                            }
-                                        };
-                                    }
-                                });
-                                if !self.iq_note.is_empty() {
-                                    ui.label(egui::RichText::new(&self.iq_note).small());
-                                }
-                                if rtl {
-                                    return;
-                                }
-                                ui.horizontal(|ui| {
-                                    ui.label("Gain");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.config.iq_gain)
-                                            .range(0.5..=2.0)
-                                            .speed(0.001)
-                                            .fixed_decimals(3),
-                                    );
-                                    ui.label("Phase");
-                                    ui.add(
-                                        egui::DragValue::new(&mut self.config.iq_phase_deg)
-                                            .range(-20.0..=20.0)
-                                            .speed(0.02)
-                                            .fixed_decimals(2)
-                                            .suffix("°"),
-                                    );
-                                })
-                                .response
-                                .on_hover_text(
-                                    "Image balance: with a strong signal on screen, adjust \
-                                     Gain then Phase until its mirror image on the other side \
-                                     of the centre is as weak as you can get it.",
-                                );
-                            });
-                            ui.end_row();
-
-                        }
-                        if self.config.iq_pan && !self.config.p3_present && !rtl {
-                            ui.label("Input check:");
-                            match self.iq.levels() {
-                                None => {
-                                    ui.label(egui::RichText::new("no audio yet").small().weak());
-                                }
-                                Some(lv) => {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "Left (I) {:.0} dBFS   Right (Q) {:.0} dBFS   correlation {:+.2}",
-                                                lv.i_db, lv.q_db, lv.corr
-                                            ))
-                                            .small()
-                                            .monospace(),
-                                        )
-                                        .on_hover_text(
-                                            "Real I/Q: both channels at about the same level, \
-                                             correlation near 0. Near +1 or -1 means both \
-                                             channels carry the same signal (a mono input or \
-                                             cable), and no trim can remove the mirror images.",
+                                            "The radio's IF centre: 8,215,000 Hz for the K3's IF OUT. \
+                                             Small errors (the dongle's crystal) are taken up by the \
+                                             per-mode offset below.",
                                         );
-                                        match lv.problem() {
-                                            Some(pr) => ui.colored_label(
-                                                egui::Color32::from_rgb(230, 150, 40),
-                                                format!("⚠ {}", pr),
-                                            ),
-                                            None => ui.colored_label(
-                                                egui::Color32::from_rgb(50, 205, 50),
-                                                "Looks like I/Q",
-                                            ),
-                                        };
+                                        if ui.small_button("K3").on_hover_text("8.215 MHz").clicked() {
+                                            self.config.rtl_if_hz = 8_215_000;
+                                        }
+                                        if ui
+                                            .button("Calibrate on carrier")
+                                            .on_hover_text(
+                                                "Tune VFO A exactly to a steady carrier (WWV, a beacon), \
+                                                 ideally in CW, then click: the IF frequency is corrected \
+                                                 so the carrier sits on the centre line. This takes up \
+                                                 the K3's and the dongle's frequency errors for every mode \
+                                                 at once, and puts the per-mode offsets back to their \
+                                                 defaults.",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.iq_note = self.calibrate_rtl_if();
+                                        }
                                     });
-                                }
-                            }
-                            ui.end_row();
-                        }
+                                    ui.end_row();
 
-                        ui.label("Radio COM port:");
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("port_combo")
-                                .width(90.0)
-                                .selected_text(&self.config.comm_port)
-                                .show_ui(ui, |ui| {
-                                    for port in &self.available_ports {
-                                        ui.selectable_value(
-                                            &mut self.config.comm_port,
-                                            port.clone(),
-                                            port,
+                                    ui.label("Dongle:");
+                                    ui.horizontal(|ui| {
+                                        let names = ["Tuner (V4)", "Direct I", "Direct Q (V3)"];
+                                        egui::ComboBox::from_id_salt("rtl_direct_combo")
+                                            .width(110.0)
+                                            .selected_text(names[self.config.rtl_direct.min(2) as usize])
+                                            .show_ui(ui, |ui| {
+                                                for (i, n) in names.iter().enumerate() {
+                                                    ui.selectable_value(&mut self.config.rtl_direct, i as u8, *n);
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "Direct sampling. An RTL-SDR Blog V3 reaches HF through \
+                                                 direct sampling on the Q branch; a V4 tunes HF with its \
+                                                 own tuner (no direct sampling).",
+                                            );
+                                        ui.checkbox(&mut self.config.rtl_agc, "RTL AGC")
+                                            .on_hover_text("The RTL2832's own AGC (helps with direct sampling)");
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("");
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "⚠ Keep the dongle's bias tee off: it would put DC on the \
+                                             radio's IF output. This app always turns it off.",
+                                        )
+                                        .small()
+                                        .color(egui::Color32::from_rgb(230, 150, 40)),
+                                    );
+                                    ui.end_row();
+                                }
+                                if self.config.iq_pan && !self.config.p3_present && !rtl {
+                                    if self.iq_devices.is_empty() {
+                                        self.iq_devices = iq::input_devices();
+                                    }
+                                    ui.label("I/Q input:");
+                                    ui.horizontal(|ui| {
+                                        let shown = if self.config.iq_device.is_empty() {
+                                            "Default input".to_string()
+                                        } else {
+                                            self.config.iq_device.clone()
+                                        };
+                                        egui::ComboBox::from_id_salt("iq_dev_combo")
+                                            .width(190.0)
+                                            .selected_text(shown)
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(
+                                                    &mut self.config.iq_device,
+                                                    String::new(),
+                                                    "Default input",
+                                                );
+                                                for d in &self.iq_devices {
+                                                    ui.selectable_value(&mut self.config.iq_device, d.clone(), d);
+                                                }
+                                            })
+                                            .response
+                                            .on_hover_text(
+                                                "A stereo line input: left = I, right = Q. \
+                                                 Mic inputs are usually mono and will not work.",
+                                            );
+                                        if ui.button("Rescan").clicked() {
+                                            self.iq_devices = iq::input_devices();
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Sample rate:");
+                                    egui::ComboBox::from_id_salt("iq_rate_combo")
+                                        .width(150.0)
+                                        .selected_text(if self.config.iq_rate == 0 {
+                                            "Device default".to_string()
+                                        } else {
+                                            format!("{} Hz", self.config.iq_rate)
+                                        })
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.config.iq_rate, 0, "Device default");
+                                            for r in [48_000u32, 96_000, 192_000] {
+                                                ui.selectable_value(&mut self.config.iq_rate, r, format!("{} Hz", r));
+                                            }
+                                        })
+                                        .response
+                                        .on_hover_text(
+                                            "The display is as wide as the sample rate: 48 kHz shows \
+                                             about 48 kHz. Windows usually needs the input's format \
+                                             (Sound settings > Recording > Properties > Advanced) to \
+                                             match.",
                                         );
+                                    ui.end_row();
+                                }
+                                if self.config.iq_pan && !self.config.p3_present {
+                                    ui.label("I/Q trims:");
+                                    ui.vertical(|ui| {
+                                        ui.checkbox(self.config.iq_swap_mut(), "Swap I and Q")
+                                            .on_hover_text("Use if signals move the wrong way when you tune.");
+                                        ui.horizontal(|ui| {
+                                            let mode = self.config.mode.clone();
+                                            ui.label(format!("Offset ({})", mode));
+                                            let mut off = self.config.iq_offset();
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut off)
+                                                        .range(-20_000..=20_000)
+                                                        .suffix(" Hz"),
+                                                )
+                                                .on_hover_text(
+                                                    "Where the I/Q centre sits relative to VFO A, kept \
+                                                     for each mode (the radio may shift its oscillator by \
+                                                     the CW pitch). Adjust until a signal you are tuned \
+                                                     to sits on the centre line.",
+                                                )
+                                                .changed()
+                                            {
+                                                self.config.set_iq_offset(&mode, off);
+                                                self.config.save();
+                                            }
+                                            if ui
+                                                .button("Centre on carrier")
+                                                .on_hover_text(
+                                                    "Tune VFO A exactly to a steady carrier (WWV, a \
+                                                     beacon, a signal generator), then click: the offset \
+                                                     for this mode is set so the carrier sits on the \
+                                                     centre line.",
+                                                )
+                                                .clicked()
+                                            {
+                                                self.iq_note = match self.iq.spectrum() {
+                                                    None => "No I/Q signal yet.".into(),
+                                                    Some(sp) => {
+                                                        let floor = sp.median_db();
+                                                        match sp.strongest(-3_000.0, 3_000.0, 40.0) {
+                                                            Some((f, db)) if db > floor + 15.0 => {
+                                                                let off = -(f.round() as i32);
+                                                                self.config.set_iq_offset(&mode, off);
+                                                                self.config.save();
+                                                                format!(
+                                                                    "{}: carrier {:+.0} Hz from the I/Q centre, \
+                                                                     {:.0} dB over the noise; offset set to {:+} Hz.",
+                                                                    mode, f, db - floor, off
+                                                                )
+                                                            }
+                                                            _ => "No clear carrier within 3 kHz of VFO A.".into(),
+                                                        }
+                                                    }
+                                                };
+                                            }
+                                        });
+                                        if !self.iq_note.is_empty() {
+                                            ui.label(egui::RichText::new(&self.iq_note).small());
+                                        }
+                                        if rtl {
+                                            return;
+                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label("Gain");
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.config.iq_gain)
+                                                    .range(0.5..=2.0)
+                                                    .speed(0.001)
+                                                    .fixed_decimals(3),
+                                            );
+                                            ui.label("Phase");
+                                            ui.add(
+                                                egui::DragValue::new(&mut self.config.iq_phase_deg)
+                                                    .range(-20.0..=20.0)
+                                                    .speed(0.02)
+                                                    .fixed_decimals(2)
+                                                    .suffix("°"),
+                                            );
+                                        })
+                                        .response
+                                        .on_hover_text(
+                                            "Image balance: with a strong signal on screen, adjust \
+                                             Gain then Phase until its mirror image on the other side \
+                                             of the centre is as weak as you can get it.",
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                }
+                                if self.config.iq_pan && !self.config.p3_present && !rtl {
+                                    ui.label("Input check:");
+                                    match self.iq.levels() {
+                                        None => {
+                                            ui.label(egui::RichText::new("no audio yet").small().weak());
+                                        }
+                                        Some(lv) => {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Left (I) {:.0} dBFS   Right (Q) {:.0} dBFS   correlation {:+.2}",
+                                                        lv.i_db, lv.q_db, lv.corr
+                                                    ))
+                                                    .small()
+                                                    .monospace(),
+                                                )
+                                                .on_hover_text(
+                                                    "Real I/Q: both channels at about the same level, \
+                                                     correlation near 0. Near +1 or -1 means both \
+                                                     channels carry the same signal (a mono input or \
+                                                     cable), and no trim can remove the mirror images.",
+                                                );
+                                                match lv.problem() {
+                                                    Some(pr) => ui.colored_label(
+                                                        egui::Color32::from_rgb(230, 150, 40),
+                                                        format!("⚠ {}", pr),
+                                                    ),
+                                                    None => ui.colored_label(
+                                                        egui::Color32::from_rgb(50, 205, 50),
+                                                        "Looks like I/Q",
+                                                    ),
+                                                };
+                                            });
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+
+                                ui.label("Radio COM port:");
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt("port_combo")
+                                        .width(90.0)
+                                        .selected_text(&self.config.comm_port)
+                                        .show_ui(ui, |ui| {
+                                            for port in &self.available_ports {
+                                                ui.selectable_value(
+                                                    &mut self.config.comm_port,
+                                                    port.clone(),
+                                                    port,
+                                                );
+                                            }
+                                        });
+                                    if ui.button("Rescan").clicked() {
+                                        self.available_ports = serialport::available_ports()
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|p| p.port_name)
+                                            .collect();
                                     }
                                 });
-                            if ui.button("Rescan").clicked() {
-                                self.available_ports = serialport::available_ports()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|p| p.port_name)
-                                    .collect();
+                                ui.end_row();
+
+                                ui.label("Baud rate:");
+                                egui::ComboBox::from_id_salt("baud_combo")
+                                    .width(90.0)
+                                    .selected_text(format!("{}", self.config.comm_rate))
+                                    .show_ui(ui, |ui| {
+                                        for &rate in &[4800, 9600, 19200, 38400, 57600, 115200] {
+                                            ui.selectable_value(
+                                                &mut self.config.comm_rate,
+                                                rate,
+                                                format!("{}", rate),
+                                            );
+                                        }
+                                    });
+                                ui.end_row();
+                            });
+                        ui.add_space(4.0);
+                        if ui.button("Apply & Save").clicked() {
+                            self.config.save();
+                            if self.config.iq_active() {
+                                // New input or rate: restart the capture
+                                self.start_iq();
                             }
-                        });
-                        ui.end_row();
-
-                        ui.label("Baud rate:");
-                        egui::ComboBox::from_id_salt("baud_combo")
-                            .width(90.0)
-                            .selected_text(format!("{}", self.config.comm_rate))
-                            .show_ui(ui, |ui| {
-                                for &rate in &[4800, 9600, 19200, 38400, 57600, 115200] {
-                                    ui.selectable_value(
-                                        &mut self.config.comm_rate,
-                                        rate,
-                                        format!("{}", rate),
-                                    );
-                                }
-                            });
-                        ui.end_row();
-                    });
-                ui.add_space(4.0);
-                if ui.button("Apply & Save").clicked() {
-                    self.config.save();
-                    if self.config.iq_active() {
-                        // New input or rate: restart the capture
-                        self.start_iq();
-                    }
-                    let _ = self.video_source_tx.send(self.config.video_source);
-                    let _ = self.serial_tx.send(SerialCmd::Reconnect(
-                        self.config.comm_port.clone(),
-                        self.config.comm_rate,
-                    ));
-                }
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // ---- Hamlib-compatible network server ----
-                ui.label(egui::RichText::new("Hamlib network server (optional)").strong());
-                ui.label(
-                    egui::RichText::new(
-                        "Lets WSJT-X, N3FJP and other programs share the radio over TCP. \
-                         This app keeps the only serial connection to the K3.",
-                    )
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(4.0);
-
-                let mut enabled = self.rigctl.is_running();
-                if ui
-                    .checkbox(&mut enabled, "Enable Hamlib (rigctld-compatible) server")
-                    .changed()
-                {
-                    self.config.hamlib_enabled = enabled;
-                    if enabled {
-                        self.start_rigctl();
-                    } else {
-                        self.shutdown_rigctl();
-                    }
-                    // stays unchecked (and shows the error) if the port could not be opened
-                    self.config.hamlib_enabled = self.rigctl.is_running();
-                    self.config.save();
-                }
-
-                ui.horizontal(|ui| {
-                    ui.label("Port:");
-                    ui.add(egui::DragValue::new(&mut self.config.hamlib_port).range(1024..=65535));
-                    if ui
-                        .checkbox(
-                            &mut self.config.hamlib_allow_lan,
-                            "Allow other computers on the network",
-                        )
-                        .changed()
-                        && self.rigctl.is_running()
-                    {
-                        self.start_rigctl();
-                        self.config.save();
-                    }
-                });
-                if self.rigctl.is_running()
-                    && ui.button("Apply port (restarts the server)").clicked()
-                {
-                    self.start_rigctl();
-                    self.config.save();
-                }
-
-                ui.add_space(4.0);
-                let status = self.rigctl.status();
-                let ok = self.rigctl.is_running();
-                let color = if ok {
-                    egui::Color32::from_rgb(60, 190, 110)
-                } else if status.starts_with("Cannot") {
-                    egui::Color32::from_rgb(230, 70, 70)
-                } else {
-                    egui::Color32::GRAY
-                };
-                ui.horizontal(|ui| {
-                    ui.colored_label(color, "●");
-                    ui.label(format!(
-                        "{}   |   clients: {}",
-                        status,
-                        self.rigctl.client_count()
-                    ));
-                });
-                ui.label(
-                    egui::RichText::new(format!(
-                        "WSJT-X: Settings > Radio > Rig = \"Hamlib NET rigctl\", \
-                         Network Server = 127.0.0.1:{}, PTT Method = CAT.",
-                        self.config.hamlib_port
-                    ))
-                    .small()
-                    .weak(),
-                );
-
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Activity log")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.rigctl.clear_log();
+                            let _ = self.video_source_tx.send(self.config.video_source);
+                            let _ = self.serial_tx.send(SerialCmd::Reconnect(
+                                self.config.comm_port.clone(),
+                                self.config.comm_rate,
+                            ));
                         }
-                        egui::ScrollArea::vertical()
-                            .max_height(140.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for line in self.rigctl.log_lines() {
-                                    ui.label(egui::RichText::new(line).monospace().size(11.0));
-                                }
-                            });
+
                     });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
-
-                // ---- N3FJP logger link (N3FJP TCP API) ----
-                ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
-                ui.label(
-                    egui::RichText::new(
-                        "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
-                         click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
-                         its rig interface set to None.",
-                    )
-                    .small()
-                    .weak(),
-                );
-                ui.add_space(4.0);
-
-                let mut link_on = self.n3fjp.is_running();
-                if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
-                    self.config.n3fjp_enabled = link_on;
-                    if link_on {
-                        self.start_n3fjp();
-                    } else {
-                        self.shutdown_n3fjp();
-                    }
-                    self.config.save();
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Host:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.config.n3fjp_host)
-                            .desired_width(110.0),
-                    );
-                    ui.label("Port:");
-                    ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
-                });
-                if self.n3fjp.is_running()
-                    && ui.button("Apply host / port (reconnects)").clicked()
-                {
-                    self.start_n3fjp();
-                    self.config.save();
-                }
-
-                ui.add_space(4.0);
-                let n3_color = if self.n3fjp.is_connected() {
-                    egui::Color32::from_rgb(60, 190, 110)
-                } else if self.n3fjp.is_running() {
-                    egui::Color32::from_rgb(230, 170, 40)
-                } else {
-                    egui::Color32::GRAY
-                };
-                ui.horizontal(|ui| {
-                    ui.colored_label(n3_color, "●");
-                    ui.label(self.n3fjp.status());
-                });
-
-                // DX spots: N3FJP is one of several feeds, set up in their own window
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui.button("DX spot feeds & filters…").clicked() {
-                        self.spot_settings_open = true;
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
+                    // A divider only as tall as the columns (ui.separator() here would
+                    // stretch the window to the full height available)
+                    ui.add_space(8.0);
+                    let divider_x = ui.cursor().left();
+                    ui.add_space(8.0);
+                    let right = ui.vertical(|ui| {
+                        ui.set_max_width(400.0);
+                        // ---- Hamlib-compatible network server ----
+                        ui.label(egui::RichText::new("Hamlib network server (optional)").strong());
+                        ui.label(
+                            egui::RichText::new(
+                                "Lets WSJT-X, N3FJP and other programs share the radio over TCP. \
+                                 This app keeps the only serial connection to the K3.",
+                            )
                             .small()
                             .weak(),
-                    );
-                });
+                        );
+                        ui.add_space(4.0);
 
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("N3FJP activity log")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.n3fjp.clear_log();
+                        let mut enabled = self.rigctl.is_running();
+                        if ui
+                            .checkbox(&mut enabled, "Enable Hamlib (rigctld-compatible) server")
+                            .changed()
+                        {
+                            self.config.hamlib_enabled = enabled;
+                            if enabled {
+                                self.start_rigctl();
+                            } else {
+                                self.shutdown_rigctl();
+                            }
+                            // stays unchecked (and shows the error) if the port could not be opened
+                            self.config.hamlib_enabled = self.rigctl.is_running();
+                            self.config.save();
                         }
-                        egui::ScrollArea::vertical()
-                            .id_salt("n3fjp_log_scroll")
-                            .max_height(140.0)
-                            .stick_to_bottom(true)
+
+                        ui.horizontal(|ui| {
+                            ui.label("Port:");
+                            ui.add(egui::DragValue::new(&mut self.config.hamlib_port).range(1024..=65535));
+                            if ui
+                                .checkbox(
+                                    &mut self.config.hamlib_allow_lan,
+                                    "Allow other computers on the network",
+                                )
+                                .changed()
+                                && self.rigctl.is_running()
+                            {
+                                self.start_rigctl();
+                                self.config.save();
+                            }
+                        });
+                        if self.rigctl.is_running()
+                            && ui.button("Apply port (restarts the server)").clicked()
+                        {
+                            self.start_rigctl();
+                            self.config.save();
+                        }
+
+                        ui.add_space(4.0);
+                        let status = self.rigctl.status();
+                        let ok = self.rigctl.is_running();
+                        let color = if ok {
+                            egui::Color32::from_rgb(60, 190, 110)
+                        } else if status.starts_with("Cannot") {
+                            egui::Color32::from_rgb(230, 70, 70)
+                        } else {
+                            egui::Color32::GRAY
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(color, "●");
+                            ui.label(format!(
+                                "{}   |   clients: {}",
+                                status,
+                                self.rigctl.client_count()
+                            ));
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "WSJT-X: Settings > Radio > Rig = \"Hamlib NET rigctl\", \
+                                 Network Server = 127.0.0.1:{}, PTT Method = CAT.",
+                                self.config.hamlib_port
+                            ))
+                            .small()
+                            .weak(),
+                        );
+
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("Activity log")
+                            .default_open(false)
                             .show(ui, |ui| {
-                                for line in self.n3fjp.log_lines() {
-                                    ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                if ui.small_button("Clear").clicked() {
+                                    self.rigctl.clear_log();
                                 }
+                                egui::ScrollArea::vertical()
+                                    .max_height(140.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in self.rigctl.log_lines() {
+                                            ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                        }
+                                    });
+                            });
+
+                        ui.add_space(8.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // ---- N3FJP logger link (N3FJP TCP API) ----
+                        ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
+                        ui.label(
+                            egui::RichText::new(
+                                "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
+                                 click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
+                                 its rig interface set to None.",
+                            )
+                            .small()
+                            .weak(),
+                        );
+                        ui.add_space(4.0);
+
+                        let mut link_on = self.n3fjp.is_running();
+                        if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
+                            self.config.n3fjp_enabled = link_on;
+                            if link_on {
+                                self.start_n3fjp();
+                            } else {
+                                self.shutdown_n3fjp();
+                            }
+                            self.config.save();
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Host:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.config.n3fjp_host)
+                                    .desired_width(110.0),
+                            );
+                            ui.label("Port:");
+                            ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
+                        });
+                        if self.n3fjp.is_running()
+                            && ui.button("Apply host / port (reconnects)").clicked()
+                        {
+                            self.start_n3fjp();
+                            self.config.save();
+                        }
+
+                        ui.add_space(4.0);
+                        let n3_color = if self.n3fjp.is_connected() {
+                            egui::Color32::from_rgb(60, 190, 110)
+                        } else if self.n3fjp.is_running() {
+                            egui::Color32::from_rgb(230, 170, 40)
+                        } else {
+                            egui::Color32::GRAY
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(n3_color, "●");
+                            ui.label(self.n3fjp.status());
+                        });
+
+                        // DX spots: N3FJP is one of several feeds, set up in their own window
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("DX spot feeds & filters…").clicked() {
+                                self.spot_settings_open = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("N3FJP activity log")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                if ui.small_button("Clear").clicked() {
+                                    self.n3fjp.clear_log();
+                                }
+                                egui::ScrollArea::vertical()
+                                    .id_salt("n3fjp_log_scroll")
+                                    .max_height(140.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for line in self.n3fjp.log_lines() {
+                                            ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                        }
+                                    });
                             });
                     });
+                    let top = right.response.rect.top();
+                    let bottom = right.response.rect.bottom().max(ui.min_rect().bottom());
+                    ui.painter().vline(
+                        divider_x,
+                        top..=bottom,
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                    );
+                });
             });
         if !open {
             self.setup_open = false;
