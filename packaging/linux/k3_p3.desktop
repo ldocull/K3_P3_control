@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=K3 P3 Control
+GenericName=Elecraft K3/P3 control
+Comment=Elecraft K3 / KX3 control with P3, I/Q or RTL-SDR panadapter
+Exec=K3_P3
+Icon=k3_p3
+Terminal=false
+Categories=HamRadio;Network;Utility;
+Keywords=K3;KX3;P3;Elecraft;CAT;panadapter;ham;

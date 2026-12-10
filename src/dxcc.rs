@@ -156,6 +156,7 @@ fn cty_candidates() -> Vec<PathBuf> {
             v.push(dir.join("cty.dat"));
         }
     }
+    v.extend(crate::platform::data_dirs().into_iter().map(|d| d.join("cty.dat")));
     v
 }
 

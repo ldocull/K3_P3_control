@@ -230,7 +230,7 @@ impl SpotList {
         if !v.is_empty() {
             return;
         }
-        let Ok(data) = fs::read_to_string(SAVE_FILE) else {
+        let Ok(data) = fs::read_to_string(crate::platform::config_read_path(SAVE_FILE)) else {
             return;
         };
         let Ok(saved) = serde_json::from_str::<Vec<SavedSpot>>(&data) else {
@@ -330,7 +330,7 @@ fn save(spots: &[Spot]) {
         })
         .collect();
     if let Ok(json) = serde_json::to_string_pretty(&saved) {
-        let _ = fs::write(SAVE_FILE, json);
+        let _ = fs::write(crate::platform::config_write_path(SAVE_FILE), json);
     }
 }
 

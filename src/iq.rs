@@ -1101,9 +1101,23 @@ pub mod rtl {
                 dirs.push(d);
             }
         }
-        dirs.iter()
-            .flat_map(|d| [d.join("rtl-sdr").join("rtl_tcp.exe"), d.join("rtl_tcp.exe")])
-            .collect()
+        let name = crate::platform::RTL_TCP_NAME;
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut found: Vec<std::path::PathBuf> = dirs
+            .iter()
+            .flat_map(|d| [d.join("rtl-sdr").join(name), d.join(name)])
+            .collect();
+        // Linux: the distro's rtl-sdr package puts rtl_tcp on the PATH
+        #[cfg(not(windows))]
+        if let Some(path) = std::env::var_os("PATH") {
+            for d in std::env::split_paths(&path) {
+                let p = d.join(name);
+                if !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+        }
+        found
     }
 
     /// (host, port) of a host:port address, if the host is this PC.
@@ -1247,9 +1261,13 @@ pub mod rtl {
                                         thread::sleep(Duration::from_millis(300));
                                         if let Some(Ok(Some(st))) = child.as_mut().map(|c| c.try_wait()) {
                                             conn = Err(format!(
-                                                "rtl_tcp stopped ({}): is the dongle plugged in, with \
-                                                 its WinUSB driver (Zadig)?",
-                                                st
+                                                "rtl_tcp stopped ({}): is the dongle plugged in, {}?",
+                                                st,
+                                                if cfg!(windows) {
+                                                    "with its WinUSB driver (Zadig)"
+                                                } else {
+                                                    "with the DVB driver blacklisted and the rtl-sdr udev rules"
+                                                }
                                             ));
                                             child = None;
                                             break;
@@ -1266,9 +1284,11 @@ pub mod rtl {
                         (Launch::NotFound, Some(_)) => {
                             conn = conn.map_err(|e| {
                                 format!(
-                                    "{}; rtl_tcp.exe not found (put it in an rtl-sdr folder beside \
-                                     the program, or set its path in Setup)",
-                                    e
+                                    "{}; {} not found (put it in an rtl-sdr folder beside \
+                                     the program{}, or set its path in Setup)",
+                                    e,
+                                    crate::platform::RTL_TCP_NAME,
+                                    if cfg!(windows) { "" } else { ", or install the rtl-sdr package" }
                                 )
                             });
                         }

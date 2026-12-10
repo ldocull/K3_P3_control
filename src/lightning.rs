@@ -607,29 +607,7 @@ fn morse_code(c: char) -> Option<&'static str> {
     })
 }
 
-/// Play a WAV clip held in memory and wait for it to finish (Windows PlaySound).
-#[cfg(windows)]
-fn play_wav(wav: &[u8]) {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(sound: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
-    }
-    const SND_SYNC: u32 = 0x0000;
-    const SND_NODEFAULT: u32 = 0x0002;
-    const SND_MEMORY: u32 = 0x0004;
-    // SAFETY: with SND_MEMORY the first argument points at a complete WAV image, which
-    // `wav` holds for the whole (synchronous) call.
-    unsafe {
-        PlaySoundW(
-            wav.as_ptr(),
-            std::ptr::null_mut(),
-            SND_SYNC | SND_MEMORY | SND_NODEFAULT,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn play_wav(_wav: &[u8]) {}
+use crate::platform::play_wav;
 
 #[cfg(test)]
 mod tests {

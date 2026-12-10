@@ -1,7 +1,9 @@
-# Builds K3_P3 on a Windows machine at GitHub.
-#  - Every push to master: builds and saves the .exe (download it from the Actions tab).
-#  - Push a tag like v1.9.0: also creates a GitHub Release with the .exe and the
-#    ready-to-run zip (K3_P3.exe + rtl-sdr\ with rtl_tcp for the RTL-SDR panadapter).
+# Builds K3_P3 for Windows and Linux at GitHub.
+#  - Every push to master: builds and saves the .exe, and the Linux .deb and tarball
+#    (download them from the Actions tab).
+#  - Push a tag like v1.9.0: also creates a GitHub Release with the .exe, the
+#    ready-to-run zip (K3_P3.exe + rtl-sdr\ with rtl_tcp for the RTL-SDR panadapter),
+#    the Linux .deb and the Linux tarball.
 #  - "Run workflow" button on the Actions tab: build on demand.
 
 name: Build
@@ -69,3 +71,62 @@ jobs:
             target/release/K3_P3.exe
             K3_P3-windows-x64.zip
           generate_release_notes: true
+
+  build-linux:
+    # The oldest supported Ubuntu runner, so the .deb and the binary also run on newer
+    # Ubuntu, Debian 12+, Mint 21+ and the like (glibc 2.35 or later).
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Install the build packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev libssl-dev clang
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build files (makes later builds much faster)
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Build the .deb
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb --no-build
+          cp target/debian/*.deb .
+          ls -l *.deb
+
+      # A plain tarball for other distros: the program, its menu entry and icon
+      - name: Package the tarball
+        run: |
+          mkdir -p pkg/K3_P3
+          cp target/release/K3_P3 packaging/linux/k3_p3.desktop packaging/linux/k3_p3.png \
+             packaging/linux/install.sh README.md pkg/K3_P3/
+          tar -C pkg -czf K3_P3-linux-x86_64.tar.gz K3_P3
+          tar -tzvf K3_P3-linux-x86_64.tar.gz
+
+      - name: Save the .deb and the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: K3_P3-linux
+          path: |
+            *.deb
+            K3_P3-linux-x86_64.tar.gz
+          retention-days: 30
+
+      - name: Add them to the GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.deb
+            K3_P3-linux-x86_64.tar.gz

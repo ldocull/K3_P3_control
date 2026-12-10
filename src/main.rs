@@ -16,6 +16,7 @@ mod lcd;
 mod lightning;
 mod meters;
 mod n3fjp;
+mod platform;
 mod rigctl;
 mod spotparse;
 mod spots;
@@ -1244,11 +1245,16 @@ impl ElecraftP3App {
                                 if self.config.iq_pan && !self.config.p3_present && rtl {
                                     ui.label("rtl_tcp:");
                                     ui.add(egui::TextEdit::singleline(&mut self.config.rtl_addr).desired_width(150.0))
-                                        .on_hover_text(
+                                        .on_hover_text(if cfg!(windows) {
                                             "Where rtl_tcp is running (host:port). Start it with the \
                                              dongle plugged in, e.g. rtl_tcp -a 127.0.0.1. The dongle needs \
-                                             the WinUSB driver (install it once with Zadig).",
-                                        );
+                                             the WinUSB driver (install it once with Zadig)."
+                                        } else {
+                                            "Where rtl_tcp is running (host:port). Start it with the \
+                                             dongle plugged in, e.g. rtl_tcp -a 127.0.0.1. Install the \
+                                             rtl-sdr package; it brings rtl_tcp and the udev rules, and \
+                                             blacklists the DVB-T driver."
+                                        });
                                     ui.end_row();
 
                                     ui.label("Start rtl_tcp:");
@@ -1263,15 +1269,23 @@ impl ElecraftP3App {
                                             ui.horizontal(|ui| {
                                                 ui.add(
                                                     egui::TextEdit::singleline(&mut self.config.rtl_tcp_path)
-                                                        .hint_text("rtl-sdr\\rtl_tcp.exe beside the program")
+                                                        .hint_text(if cfg!(windows) {
+                                                            "rtl-sdr\\rtl_tcp.exe beside the program"
+                                                        } else {
+                                                            "rtl_tcp on the PATH, or beside the program"
+                                                        })
                                                         .desired_width(230.0),
                                                 )
-                                                .on_hover_text(
+                                                .on_hover_text(if cfg!(windows) {
                                                     "Full path to rtl_tcp.exe, or leave empty to look in an \
                                                      rtl-sdr folder beside the program, then beside the \
                                                      program. Keep its DLLs (rtlsdr.dll, libusb-1.0.dll, ...) \
-                                                     in the same folder.",
-                                                );
+                                                     in the same folder."
+                                                } else {
+                                                    "Full path to rtl_tcp, or leave empty to look in an \
+                                                     rtl-sdr folder beside the program, beside the program, \
+                                                     then on the PATH (the rtl-sdr package)."
+                                                });
                                             });
                                             let found = iq::rtl::find_rtl_tcp(&self.config.rtl_tcp_path);
                                             match found {
@@ -1281,7 +1295,8 @@ impl ElecraftP3App {
                                                 None => ui.colored_label(
                                                     egui::Color32::from_rgb(230, 150, 40),
                                                     egui::RichText::new(format!(
-                                                        "rtl_tcp.exe not found. Looked for:\n{}",
+                                                        "{} not found. Looked for:\n{}",
+                                                        crate::platform::RTL_TCP_NAME,
                                                         iq::rtl::rtl_tcp_candidates(&self.config.rtl_tcp_path)
                                                             .iter()
                                                             .map(|p| format!("  {}", p.display()))

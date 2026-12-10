@@ -1,7 +1,7 @@
 //! Persistent application configuration (p3_config.json).
 
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::fs;
 
 pub const CONFIG_FILE: &str = "p3_config.json";
 /// Shown in the title bar. APP_VERSION comes from the git release tag (see build.rs).
@@ -310,7 +310,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             video_source: 0,
-            comm_port: "COM4".to_string(),
+            comm_port: crate::platform::default_serial_port(),
             comm_rate: 38400,
             stay_on_top: false,
             dark_mode: true,
@@ -580,8 +580,9 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        if Path::new(CONFIG_FILE).exists() {
-            if let Ok(data) = fs::read_to_string(CONFIG_FILE) {
+        let path = crate::platform::config_read_path(CONFIG_FILE);
+        if path.exists() {
+            if let Ok(data) = fs::read_to_string(&path) {
                 if let Ok(cfg) = serde_json::from_str(&data) {
                     return cfg;
                 }
@@ -592,7 +593,7 @@ impl AppConfig {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(CONFIG_FILE, json);
+            let _ = fs::write(crate::platform::config_write_path(CONFIG_FILE), json);
         }
     }
 }

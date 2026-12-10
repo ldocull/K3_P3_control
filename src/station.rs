@@ -120,7 +120,7 @@ impl Default for StationConfig {
 
 impl StationConfig {
     fn load() -> Self {
-        if let Ok(content) = fs::read_to_string(CONFIG_FILE) {
+        if let Ok(content) = fs::read_to_string(crate::platform::config_read_path(CONFIG_FILE)) {
             if let Ok(mut cfg) = serde_json::from_str::<StationConfig>(&content) {
                 cfg.switch_ip = cfg.switch_ip.trim().to_string();
                 cfg.kat500_ip = cfg.kat500_ip.trim().to_string();
@@ -145,7 +145,7 @@ impl StationConfig {
 
     fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(CONFIG_FILE, json);
+            let _ = fs::write(crate::platform::config_write_path(CONFIG_FILE), json);
         }
     }
 }

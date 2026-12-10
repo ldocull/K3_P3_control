@@ -1,7 +1,7 @@
 # K3_P3 Control
 
-A Windows desktop app for the **Elecraft K3 / K3S** and **KX3**, with or without a
-panadapter.
+A Windows and Linux desktop app for the **Elecraft K3 / K3S** and **KX3**, with or without a
+panadapter. (Linux: see [Linux](#linux).)
 
 - **K3 with a P3**: it shows the P3's SVGA video on your PC screen, and you tune the K3 by
   clicking, dragging or scrolling right on the panadapter.
@@ -55,6 +55,79 @@ From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
 
 Using an RTL-SDR dongle for the first time? Install its WinUSB driver once with
 [Zadig](https://zadig.akeo.ie) (see `rtl-sdr\README.txt` in the zip).
+
+On Linux, see [Linux](#linux) for the `.deb` and the tarball.
+
+## Linux
+
+The same program runs on Linux (x86_64; built and tested on Ubuntu 22.04 / 24.04, and
+expected to work on Debian 12+, Mint 21+ and other current distros with X11 or Wayland).
+
+### Install
+
+From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
+
+- **`k3-p3_<version>_amd64.deb`** (Debian, Ubuntu, Mint, Raspberry Pi OS on x86):
+  `sudo apt install ./k3-p3_<version>_amd64.deb`. It puts `K3_P3` in `/usr/bin` and adds
+  **K3 P3 Control** to the menu. It recommends the `rtl-sdr` package.
+- **`K3_P3-linux-x86_64.tar.gz`** (any distro): unpack it and run `./K3_P3`, or run
+  `./install.sh` to put it in `~/.local/bin` with a menu entry (no root needed).
+
+It needs ALSA (`libasound2`), `libudev1` and OpenSSL 3, which every desktop distro has.
+
+### One-time setup
+
+- **Serial port**: the radio's USB serial cable shows up as `/dev/ttyUSB0` (FTDI) or
+  `/dev/ttyACM0`. Pick it in **Setup**. Your user must be in the `dialout` group:
+  `sudo usermod -aG dialout $USER`, then log out and back in. For stable names that
+  don't move when you plug things in, use the `/dev/serial/by-id/...` path instead.
+  If click-to-tune feels slower than on Windows, lower the FTDI latency timer:
+  `echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer`.
+- **P3 video**: the USB capture device is a V4L2 camera (`/dev/videoN`). Many capture
+  dongles make two nodes (video and metadata); if **video source** 0 shows nothing, try
+  the next one. `v4l2-ctl --list-devices` (package `v4l-utils`) shows which is which.
+  Your user must be in the `video` group (most distros do this for desktop users).
+- **I/Q panadapter**: the sound card list shows ALSA devices. For I/Q, pick the card's
+  **`hw:`** device (or `plughw:`) rather than `default` or `pipewire`, so the sound server
+  doesn't resample or mix the I/Q, which spoils the image rejection and the calibration.
+  Close other programs using that card first. Set the input level with `alsamixer`.
+- **RTL-SDR panadapter**: install the `rtl-sdr` package (`sudo apt install rtl-sdr`). It
+  brings `rtl_tcp` (found on the PATH automatically) and the udev rules, and blacklists the
+  DVB-T TV driver; unplug and replug the dongle after installing it. Zadig is a Windows
+  step and is not needed.
+- **Stay on top**: works on X11. Most Wayland desktops ignore "always on top" requests
+  from apps; if you need it, log in to an X11 session, or start the app with
+  `WINIT_UNIX_BACKEND=x11 K3_P3` to run it through XWayland.
+- **Lightning alert sound**: plays through the default output device.
+
+Settings are kept in `~/.config/k3_p3/` (see [Settings files](#settings-files)), so it
+doesn't matter which folder the app is started from. A `cty.dat` can go there too.
+
+### Loggers on Linux
+
+N3FJP's programs are Windows programs, but the [N3FJP link](#sharing-the-radio-with-other-programs)
+is plain TCP, so there are three ways to log:
+
+1. **N3FJP on a Windows PC on the network.** In N3FJP, turn on its API (**Settings >
+   Application Program Interface**, TCP port 1100) and set its rig interface to **None**.
+   In this app's **Setup**, set the N3FJP host to that PC's address. Everything works as
+   on Windows: spots, the Call field, F-keys, serial numbers.
+2. **N3FJP under Wine on the same Linux PC.** N3FJP has its own guides for this:
+   [Getting N3FJP Loggers working on Linux](https://n3fjp.com/N3FJPLinuxWA7NCL.pdf) and
+   [Mounting N3FJP programs on Linux Mint](https://n3fjp.com/LinuxN3FJP.pdf). Wine
+   programs share the Linux network, so once N3FJP runs, turn on its API as above and
+   set this app's N3FJP host to `127.0.0.1`, port 1100. Leave N3FJP's rig interface at
+   **None**: this app owns the serial port, and Wine's COM port mapping isn't needed.
+   This is not supported by N3FJP, and it hasn't been tested with this app yet.
+3. **A Linux logger** (CQRLOG, KLog, TLF and others) through this app's
+   [Hamlib network server](#sharing-the-radio-with-other-programs): in the logger, choose
+   Hamlib rig model **2 (NET rigctl)** at `127.0.0.1:4532`. The logger then follows and
+   sets the frequency and mode. The N3FJP-only features (spot relay, Call field, F-keys,
+   serial numbers) aren't available this way; use this app's own DX cluster and POTA spot
+   feeds instead. WSJT-X uses the same Hamlib server, and logs to your logger directly.
+
+Don't let a separate `rigctld` or flrig open the K3's serial port: this app needs it,
+because the P3, LCD, filter and keyer commands it uses aren't in Hamlib.
 
 ## What you need
 
@@ -552,6 +625,18 @@ cargo build --release
 
 The program ends up in `target\release\`. You can also run `make.bat`.
 
+On Linux, first install the build packages (Debian / Ubuntu names):
+
+```
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev libssl-dev
+cargo build --release
+```
+
+The program is `target/release/K3_P3`. To make the `.deb` as the release does:
+`cargo install cargo-deb`, then `cargo deb`; it ends up in `target/debian/`. The `.deb`
+settings are under `[package.metadata.deb]` in `Cargo.toml`, and the menu entry, icon and
+`install.sh` for the tarball are in `packaging/linux/`.
+
 ### Version number
 
 The version in the title bar comes from the git release tags (see `build.rs`):
@@ -579,12 +664,16 @@ To make a release:
    SHA-256 in `.github/workflows/build.yml`), their licences, and
    `packaging/rtl-sdr/README.txt`. To move to a newer RTL-SDR Blog release, change
    `RTL_URL` and `RTL_SHA256` there.
+   A second job builds on Ubuntu 22.04 and attaches the Linux `.deb` and
+   **`K3_P3-linux-x86_64.tar.gz`** to the same release.
 
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
 ## Settings files
 
-The app creates these files in the folder it runs from:
+The app creates these files in the folder it runs from on Windows, and in
+`~/.config/k3_p3/` on Linux (`$XDG_CONFIG_HOME/k3_p3/` if that is set; a file left in
+the folder it was started from is still read the first time, then saved to the new place):
 
 | File | What it stores |
 |---|---|
@@ -602,7 +691,8 @@ Default addresses: antenna switch `192.168.1.201`, KAT500 `192.168.1.67`.
 build.rs        Windows icon / version embedding
 Cargo.toml      Dependencies
 make.bat        Build script
-packaging/      Files added to the release zip (rtl-sdr notice and licences)
+packaging/      Files added to the release zip (rtl-sdr notice and licences), and
+                linux/ (menu entry, icon, install.sh for the Linux tarball)
 wr9r.ico        App icon
 src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
@@ -622,6 +712,7 @@ src/
   lightning.rs  Lightning warning (NOAA GOES GLM), QRN in Morse
   iq.rs         I/Q panadapter: sound-card or RTL-SDR (rtl_tcp) input, FFT, spectrum and waterfall
   config.rs     Saved settings (p3_config.json)
+  platform.rs   Windows / Linux differences (settings folder, sound, rtl_tcp name)
 ```
 
 ## K3 / P3 commands used

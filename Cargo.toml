@@ -1,6 +1,6 @@
 [package]
 name = "K3_P3"
-version = "1.18.0"
+version = "1.19.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -27,3 +27,25 @@ winres = "0.1"
 # code stays quick to compile. Release builds (`cargo run --release`) are faster still.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Linux .deb package: `cargo install cargo-deb`, then `cargo deb` (see the Linux section of
+# the README). Depends are worked out from the binary's shared libraries.
+[package.metadata.deb]
+name = "k3-p3"
+maintainer = "Larry O'Cull, WR9R"
+copyright = "2026, Larry O'Cull, WR9R"
+license-file = ["LICENSE", "0"]
+extended-description = """\
+Desktop control for the Elecraft K3 / K3S and KX3: P3 SVGA video, or an I/Q or RTL-SDR \
+panadapter, with click-to-tune, meters, CW decode and keying, DX spot flags, and a \
+Hamlib-compatible rigctld server so WSJT-X and loggers can share the radio."""
+section = "hamradio"
+priority = "optional"
+depends = "$auto"
+recommends = "rtl-sdr"
+assets = [
+    ["target/release/K3_P3", "usr/bin/", "755"],
+    ["packaging/linux/k3_p3.desktop", "usr/share/applications/", "644"],
+    ["packaging/linux/k3_p3.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["README.md", "usr/share/doc/k3-p3/README.md", "644"],
+]
