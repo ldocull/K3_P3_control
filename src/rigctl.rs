@@ -134,7 +134,7 @@ impl RigctlServer {
         if let Some(sh) = self.shared.take() {
             sh.stop.store(true, Ordering::SeqCst);
             if sh.keyed.swap(0, Ordering::SeqCst) > 0 {
-                let _ = sh.tx.send(SerialCmd::Write("RX;".to_string()));
+                let _ = sh.tx.send(SerialCmd::Ptt(false));
                 // let the serial thread write it before the app shuts down
                 thread::sleep(Duration::from_millis(150));
             }
@@ -221,7 +221,7 @@ fn client_loop(mut stream: TcpStream, peer: SocketAddr, sh: Shared) {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                 Some(v.saturating_sub(1))
             });
-        let _ = sh.tx.send(SerialCmd::Write("RX;".to_string()));
+        let _ = sh.tx.send(SerialCmd::Ptt(false));
         push_log(&sh.log, format!("{} left while keyed: sent RX;", peer));
     }
     sh.clients.fetch_sub(1, Ordering::SeqCst);
@@ -418,7 +418,8 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
             };
             let on = *v != "0";
             set_keyed(sh, keyed, on);
-            send(sh, if on { "TX;" } else { "RX;" }.to_string());
+            // Ahead of anything queued, so the radio keys / unkeys at once
+            let _ = sh.tx.send(SerialCmd::Ptt(on));
             (rprt(0), false)
         }
 

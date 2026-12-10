@@ -471,8 +471,10 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
-- **CW / Data decode**: a ticker of the K3's decoded text (`TB;`). Turn it on with the
-  **CW Decode** button.
+- **CW decode**: a ticker of the K3's decoded CW (`TB;`), shown in CW and CW-REV only.
+  Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
+  turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
+  the decoder comes back on if it was on before.
 - **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
   the KAT500 tuner remote. **Stay on top** keeps the window above other windows.
   - **Direct connect to the K3** (ticked by default): the switch and KAT500 are wired to
@@ -744,6 +746,13 @@ command. Polling speeds up while something is changing (or while transmitting) a
 to one status burst a second when the radio is idle. Without a P3, no P3 commands are
 sent: on the I/Q panadapter the app keeps the span and markers itself, and QSY sends
 `FA` / `FB`.
+
+**PTT** from WSJT-X and other programs (Hamlib `T`) goes to the radio ahead of anything
+queued. For a quarter of a second after it, no polls are sent, so the radio switches
+without a backlog of queries to answer first, and the app reports the new state at once
+(then confirms it with `TQ;`). While transmitting, only the meters (or `TQ;`) are polled.
+In DATA modes the meters are polled less often (every 150 ms transmitting, 250 ms
+receiving), leaving the line clear for the digital-mode program.
 
 ---
 

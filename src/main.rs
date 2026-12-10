@@ -401,7 +401,9 @@ impl ElecraftP3App {
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
 
         let running = Arc::new(AtomicBool::new(true));
-        let cw_decode_active = Arc::new(AtomicBool::new(config.cw_decode_enabled));
+        // The decoder runs only in CW mode (see sync_cw_decode), so it starts off until the
+        // radio has reported its mode
+        let cw_decode_active = Arc::new(AtomicBool::new(false));
         // The K3 display (no P3) shows the rig's bargraph, so it needs meter polling too
         let meter_poll_active = Arc::new(AtomicBool::new(config.meters_polled()));
         let p3_active = Arc::new(AtomicBool::new(config.p3_present));
@@ -3081,6 +3083,32 @@ impl ElecraftP3App {
         )
     }
 
+    /// VFO A is in CW or CW-REV: where the CW decode line and the decoder belong.
+    fn cw_decode_mode(&self) -> bool {
+        matches!(self.rig_state.lock().unwrap().mode_a, Some(3) | Some(7))
+    }
+
+    /// Run the K3's text decoder only in CW mode, and only when CW Decode is on: leaving CW
+    /// turns it off (TT0;, no more TB; polls) and clears the line; coming back turns it on
+    /// again if it was on before.
+    fn sync_cw_decode(&mut self) {
+        let want = self.config.cw_decode_enabled && self.cw_decode_mode();
+        if self.cw_decode_active.load(Ordering::SeqCst) == want {
+            return;
+        }
+        self.cw_decode_active.store(want, Ordering::SeqCst);
+        if want {
+            // Drain stale text from the K3's buffer
+            self.send_cat("TT0;TB;");
+        } else {
+            // Stop any unsolicited K3 text streaming
+            self.send_cat("TT0;");
+        }
+        if !self.cw_decode_mode() {
+            self.rig_state.lock().unwrap().cw_text.clear();
+        }
+    }
+
     /// Enter logs the QSO in N3FJP: when turned on, the link is up and no text box or
     /// dialog is taking the key. Any mode.
     fn enter_log_frame(&mut self, ctx: &egui::Context) {
@@ -4186,6 +4214,7 @@ impl eframe::App for ElecraftP3App {
         if read_filter_b {
             self.read_filter_b();
         }
+        self.sync_cw_decode();
         self.bset_tick();
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
@@ -4634,87 +4663,83 @@ impl eframe::App for ElecraftP3App {
                 ui.add_space(2.0);
             }
 
-            // CW / Data Text Decode Ticker Bar (TB; Command) — strictly bounded inside window width
-            ui.horizontal(|ui| {
-                let cw_btn = ui.selectable_label(self.config.cw_decode_enabled, "CW Decode");
-                if cw_btn.clicked() {
-                    self.config.cw_decode_enabled = !self.config.cw_decode_enabled;
-                    self.cw_decode_active
-                        .store(self.config.cw_decode_enabled, Ordering::SeqCst);
-                    if self.config.cw_decode_enabled {
-                        // Drain stale K3 buffer on activation
-                        self.send_cat("TT0;TB;");
+            // CW Decode Ticker Bar (TB; Command), in CW mode only — strictly bounded inside
+            // window width
+            if self.cw_decode_mode() {
+                ui.horizontal(|ui| {
+                    let cw_btn = ui.selectable_label(self.config.cw_decode_enabled, "CW Decode");
+                    if cw_btn.clicked() {
+                        // sync_cw_decode turns the decoder on or off to match
+                        self.config.cw_decode_enabled = !self.config.cw_decode_enabled;
+                        self.sync_cw_decode();
+                        self.config.save();
+                    }
+
+                    let clear_btn_width = 52.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let frame_h_margin = 8.0; // 8.0 left + 8.0 right = 16.0 total
+
+                    // Account for the Clear button, spacing before it, and the frame's left/right inner margins
+                    let ticker_width =
+                        (ui.available_width() - clear_btn_width - spacing - (frame_h_margin * 2.0))
+                            .max(100.0);
+
+                    let ticker_bg = if self.config.dark_mode {
+                        egui::Color32::from_rgb(16, 18, 22)
                     } else {
-                        // Disable unsolicited K3 terminal streaming (TT0;) when toggled off
-                        self.send_cat("TT0;");
-                    }
-                    self.config.save();
-                }
-
-                let clear_btn_width = 52.0;
-                let spacing = ui.spacing().item_spacing.x;
-                let frame_h_margin = 8.0; // 8.0 left + 8.0 right = 16.0 total
-
-                // Account for the Clear button, spacing before it, and the frame's left/right inner margins
-                let ticker_width =
-                    (ui.available_width() - clear_btn_width - spacing - (frame_h_margin * 2.0))
-                        .max(100.0);
-
-                let ticker_bg = if self.config.dark_mode {
-                    egui::Color32::from_rgb(16, 18, 22)
-                } else {
-                    egui::Color32::from_rgb(230, 234, 240)
-                };
-                let ticker_fg = if !self.config.cw_decode_enabled {
-                    egui::Color32::GRAY
-                } else if self.config.dark_mode {
-                    egui::Color32::from_rgb(110, 235, 150)
-                } else {
-                    egui::Color32::from_rgb(15, 100, 45)
-                };
-
-                // Dynamically trim tail characters to fit available pixel width (~7.5 px/char)
-                let max_chars = (ticker_width / 7.5).max(12.0) as usize;
-                let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
-                    "CW / Data text decode OFF".to_string()
-                } else if cw_text.is_empty() {
-                    "Waiting for decoded CW/Data text (TB;)...".to_string()
-                } else {
-                    let char_count = cw_text.chars().count();
-                    if char_count > max_chars {
-                        cw_text.chars().skip(char_count - max_chars).collect()
+                        egui::Color32::from_rgb(230, 234, 240)
+                    };
+                    let ticker_fg = if !self.config.cw_decode_enabled {
+                        egui::Color32::GRAY
+                    } else if self.config.dark_mode {
+                        egui::Color32::from_rgb(110, 235, 150)
                     } else {
-                        cw_text
-                    }
-                };
+                        egui::Color32::from_rgb(15, 100, 45)
+                    };
 
-                egui::Frame::none()
-                    .fill(ticker_bg)
-                    .rounding(4.0)
-                    .inner_margin(egui::Margin::symmetric(frame_h_margin, 5.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ticker_width);
-                        ui.set_max_width(ticker_width);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(display_cw)
-                                    .monospace()
-                                    .size(12.5)
-                                    .color(ticker_fg),
-                            )
-                            .truncate(),
-                        );
-                    });
+                    // Dynamically trim tail characters to fit available pixel width (~7.5 px/char)
+                    let max_chars = (ticker_width / 7.5).max(12.0) as usize;
+                    let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
+                        "CW decode OFF".to_string()
+                    } else if cw_text.is_empty() {
+                        "Waiting for decoded CW text (TB;)...".to_string()
+                    } else {
+                        let char_count = cw_text.chars().count();
+                        if char_count > max_chars {
+                            cw_text.chars().skip(char_count - max_chars).collect()
+                        } else {
+                            cw_text
+                        }
+                    };
 
-                if ui
-                    .add_sized([clear_btn_width, 22.0], egui::Button::new("Clear"))
-                    .clicked()
-                {
-                    if let Ok(mut st) = self.rig_state.lock() {
-                        st.cw_text.clear();
+                    egui::Frame::none()
+                        .fill(ticker_bg)
+                        .rounding(4.0)
+                        .inner_margin(egui::Margin::symmetric(frame_h_margin, 5.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ticker_width);
+                            ui.set_max_width(ticker_width);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(display_cw)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(ticker_fg),
+                                )
+                                .truncate(),
+                            );
+                        });
+
+                    if ui
+                        .add_sized([clear_btn_width, 22.0], egui::Button::new("Clear"))
+                        .clicked()
+                    {
+                        if let Ok(mut st) = self.rig_state.lock() {
+                            st.cw_text.clear();
+                        }
                     }
-                }
-            });
+                });
+            }
 
             ui.separator();
 
