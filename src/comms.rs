@@ -20,7 +20,18 @@ pub enum SerialCmd {
     Pause(u64),
     /// Send nothing, but switch to fast polling for a while (e.g. a KAT500 tune is starting)
     Wake,
+    /// Key (true) or unkey the transmitter: sent ahead of anything queued, with polling
+    /// held off for a moment so the radio acts on it at once
+    Ptt(bool),
 }
+
+/// After a PTT change: no polls for this long (the radio switches without a backlog of
+/// queries to answer first), and TX / RX replies to older polls are not believed.
+const PTT_HOLD: Duration = Duration::from_millis(250);
+/// Meter polling in DATA modes, where the meters need not swing smoothly: lighter, so PTT
+/// and the digital-mode program's own commands get through quickly.
+const METER_STEP_DATA: Duration = Duration::from_millis(150);
+const METER_STEP_RX_DATA: Duration = Duration::from_millis(250);
 
 /// How long polling stays fast after the last command or the last change seen at the rig.
 const ACTIVE_HOLD: Duration = Duration::from_millis(3000);
@@ -321,7 +332,7 @@ pub fn serial_worker(
 
     let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
         let mut p = serialport::new(name, rate)
-            .timeout(Duration::from_millis(35))
+            .timeout(Duration::from_millis(10))
             .open()
             .ok()?;
         let _ = p.write_data_terminal_ready(false);
@@ -379,12 +390,41 @@ pub fn serial_worker(
     let mut active_until = Instant::now() + ACTIVE_HOLD;
     // Send nothing until this time: the K3 is settling after a band change
     let mut quiet_until = Instant::now();
+    // Commands waiting their turn (PTT skips the line)
+    let mut pending: std::collections::VecDeque<SerialCmd> = std::collections::VecDeque::new();
+    // After a PTT change: no polls, and no TX / RX state from replies, until then; then one
+    // TQ; confirms the radio's state
+    let mut ptt_hold_until = Instant::now();
+    let mut ptt_confirm = false;
 
     while running.load(Ordering::SeqCst) {
+        // PTT goes straight out, ahead of anything queued (even while settling after a band
+        // change); everything else joins the queue
+        while let Ok(cmd) = rx.try_recv() {
+            if let SerialCmd::Ptt(on) = cmd {
+                if let Some(p) = port.as_mut() {
+                    let _ = p.write_all(if on { b"TX;" } else { b"RX;" });
+                }
+                let mut st = rig_state.lock().unwrap();
+                st.is_tx = on;
+                if !on {
+                    st.pwr_bars = 0.0;
+                    st.pwr_watts = 0.0;
+                    st.swr_val = 1.0;
+                }
+                drop(st);
+                ptt_hold_until = Instant::now() + PTT_HOLD;
+                ptt_confirm = true;
+                active_until = Instant::now() + ACTIVE_HOLD;
+            } else {
+                pending.push_back(cmd);
+            }
+        }
         // Queued commands wait while the K3 settles after a band change
         while Instant::now() >= quiet_until {
-            let Ok(cmd) = rx.try_recv() else { break };
+            let Some(cmd) = pending.pop_front() else { break };
             match cmd {
+                SerialCmd::Ptt(_) => {} // handled above
                 SerialCmd::Write(s) => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                     let (fa, fb) = {
@@ -461,9 +501,12 @@ pub fn serial_worker(
                         // the radio) wakes fast polling so the UI follows it closely.
                         let mut changed = false;
 
+                        // Just after a PTT change, replies to older polls still carry the old
+                        // TX / RX state: ignore that part of them until the confirming TQ;
+                        let ptt_settled = Instant::now() >= ptt_hold_until;
                         if let Some(m) = re_tq.find(&msg) {
                             // TQ0; = receive, TQ1; = transmit (cheap TX query when meters are off)
-                            let tx = m.as_str().as_bytes()[2] == b'1';
+                            let tx = if ptt_settled { m.as_str().as_bytes()[2] == b'1' } else { st.is_tx };
                             changed |= st.is_tx != tx;
                             st.is_tx = tx;
                             if !tx {
@@ -481,7 +524,7 @@ pub fn serial_worker(
                                     st.s_meter_bars = val;
                                 }
                             } else {
-                                let tx = s.contains('T');
+                                let tx = if ptt_settled { s.contains('T') } else { st.is_tx };
                                 changed |= st.is_tx != tx;
                                 st.is_tx = tx;
                                 if tx {
@@ -737,11 +780,21 @@ pub fn serial_worker(
             let lcd = lcd_active.load(Ordering::Relaxed);
             // The LCD poll already carries BW / IS / CW
             let passband = !lcd && passband_active.load(Ordering::Relaxed);
-            let is_tx = rig_state.lock().unwrap().is_tx;
+            let (is_tx, data_mode) = {
+                let st = rig_state.lock().unwrap();
+                (st.is_tx, matches!(st.mode_a, Some(6) | Some(9)))
+            };
             // Fast while something is changing (our commands, rig-side changes) or transmitting.
             let active = is_tx || Instant::now() < active_until;
-            // While the K3 settles after a band change, send no polls at all
-            let quiet = Instant::now() < quiet_until;
+            // While the K3 settles after a band change, or just after a PTT change, send no
+            // polls at all
+            let ptt_held = Instant::now() < ptt_hold_until;
+            let quiet = Instant::now() < quiet_until || ptt_held;
+            // The PTT hold is over: one TQ; to confirm what the radio is doing
+            if ptt_confirm && !ptt_held {
+                ptt_confirm = false;
+                let _ = p.write_all(b"TQ;");
+            }
 
             // 1. TX / meter poll.
             //    Meters shown: BG; (S-meter / power) at 45 ms, plus SW; while transmitting.
@@ -754,13 +807,18 @@ pub fn serial_worker(
             prev_tx = is_tx;
 
             let kx3 = kx3_active.load(Ordering::Relaxed);
+            let (step_tx, step_rx) = if data_mode {
+                (METER_STEP_DATA, METER_STEP_RX_DATA)
+            } else {
+                (METER_STEP, METER_STEP_RX)
+            };
             let tx_poll: Option<(Duration, &[u8])> = if meters_active {
                 match (kx3, is_tx) {
-                    (false, true) => Some((METER_STEP, b"BG;SW;" as &[u8])),
-                    (false, false) => Some((METER_STEP_RX, b"BG;" as &[u8])),
+                    (false, true) => Some((step_tx, b"BG;SW;" as &[u8])),
+                    (false, false) => Some((step_rx, b"BG;" as &[u8])),
                     // KX3: BG carries no TX flag, so TQ goes with every meter read
-                    (true, true) => Some((METER_STEP, b"TQ;PO;SW;" as &[u8])),
-                    (true, false) => Some((METER_STEP_RX, b"TQ;BG;" as &[u8])),
+                    (true, true) => Some((step_tx, b"TQ;PO;SW;" as &[u8])),
+                    (true, false) => Some((step_rx, b"TQ;BG;" as &[u8])),
                 }
             } else if active {
                 Some((ACTIVE_TX_STEP, b"TQ;" as &[u8]))
@@ -809,8 +867,9 @@ pub fn serial_worker(
             //    Active: 250 ms rotation incl. P3 #REF / #SCL (for slider and band changes).
             //    Idle:   one burst per second -- VFO A/B, band, mode (+ TX when meters are off),
             //            alternating VFO B band/mode with split/sub status. No #REF / #SCL.
+            // Not while transmitting: nothing here changes then, and the radio has enough to do
             let state_step = if active { ACTIVE_STATE_STEP } else { IDLE_STATE_STEP };
-            if !quiet && last_slow_poll.elapsed() >= state_step {
+            if !quiet && !is_tx && last_slow_poll.elapsed() >= state_step {
                 last_slow_poll = Instant::now();
                 let state_cmd: Vec<u8> = if active {
                     slow_step = (slow_step + 1) % 6;
