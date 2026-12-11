@@ -178,8 +178,15 @@ struct SharedState {
     /// Last VFO A frequency (kHz) sent to the KAT500; cleared on each new connection
     /// so it is sent again.
     kat_freq_khz: Option<i64>,
+    /// Last band sent to the KAT500 ("40m"); cleared on each new connection.
+    kat_band: Option<String>,
     /// Some while "Log KAT500 traffic" is on: when logging started (log times count from it).
     kat_log_start: Option<Instant>,
+}
+
+/// K3 band as the KAT500 names it: "40 M" -> "40m". None for transverter bands.
+fn kat_band_name(band: Option<u8>) -> Option<String> {
+    crate::comms::band_name_of(band).map(|n| n.replace(' ', "").to_lowercase())
 }
 
 /// Append one KAT500 line to the traffic log, if logging is on.
@@ -222,6 +229,7 @@ impl SharedState {
             tune_started_at: None,
             kat_conn_status: "KAT500 Link: Connecting...".to_string(),
             kat_freq_khz: None,
+            kat_band: None,
             kat_log_start: None,
         }
     }
@@ -379,6 +387,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                         );
                         // New session: send the VFO A frequency again
                         st.kat_freq_khz = None;
+                        st.kat_band = None;
                     }
                     kat_log(&state, "--", &format!("connected to {}:{}", host, KAT500_PORT));
 
@@ -627,6 +636,8 @@ pub struct StationPanel {
     follow_status: String,
     /// VFO A frequency (kHz) waiting to settle before it goes to the KAT500.
     freq_pending: Option<(i64, Instant)>,
+    /// The K3's current band (VFO A), as last given to follow_band.
+    cur_band: Option<u8>,
 }
 
 impl StationPanel {
@@ -645,6 +656,7 @@ impl StationPanel {
             last_band: None,
             follow_status: "Band follow: waiting for the K3 band".to_string(),
             freq_pending: None,
+            cur_band: None,
         }
     }
 
@@ -660,6 +672,7 @@ impl StationPanel {
     /// and KAT500 are IP connected only, a band change sets them to what the band
     /// table says, sending the KAT500 the new frequency first.
     pub fn follow_band(&mut self, band: Option<u8>, freq_hz: Option<i64>) {
+        self.cur_band = band;
         if self.config.direct_connect {
             return;
         }
@@ -699,10 +712,20 @@ impl StationPanel {
         }
     }
 
-    /// Queue the KAT500 frequency command, replacing one not yet sent.
+    /// Queue the KAT500 band (when it changed) and frequency commands, replacing
+    /// ones not yet sent.
     fn send_freq(&mut self, khz: i64) {
         self.freq_pending = None;
+        let band = kat_band_name(self.cur_band);
         let mut st = self.state.lock().unwrap();
+        if band.is_some() && st.kat_band != band {
+            let band = band.unwrap();
+            st.kat_tx_queue
+                .retain(|c| !c.starts_with("tuner::meter::Band::"));
+            st.kat_tx_queue
+                .push(format!("tuner::meter::Band::{}", band));
+            st.kat_band = Some(band);
+        }
         st.kat_tx_queue
             .retain(|c| !c.starts_with("tuner::meter::Frequency::"));
         st.kat_tx_queue
