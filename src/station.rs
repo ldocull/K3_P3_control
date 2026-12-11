@@ -41,6 +41,8 @@ const SWITCH_POLL_SEC: u64 = 3;
 const TUNE_FAILSAFE_SEC: u64 = 6;
 /// VFO A must sit still this long before its frequency is sent to the KAT500.
 const FREQ_SETTLE: Duration = Duration::from_millis(400);
+/// KAT500 traffic log, written next to station_config.json while logging is on.
+const KAT_LOG_FILE: &str = "kat500_log.txt";
 
 /// KAT500 antenna ports: (name the KAT500 uses, number shown here)
 const KAT_PORTS: [(&str, u8); 3] = [("One", 1), ("Two", 2), ("Three", 3)];
@@ -176,6 +178,24 @@ struct SharedState {
     /// Last VFO A frequency (kHz) sent to the KAT500; cleared on each new connection
     /// so it is sent again.
     kat_freq_khz: Option<i64>,
+    /// Some while "Log KAT500 traffic" is on: when logging started (log times count from it).
+    kat_log_start: Option<Instant>,
+}
+
+/// Append one KAT500 line to the traffic log, if logging is on.
+/// `dir` is "->" for sent, "<-" for received, "--" for link events.
+fn kat_log(state: &Arc<Mutex<SharedState>>, dir: &str, line: &str) {
+    let Some(start) = state.lock().ok().and_then(|st| st.kat_log_start) else {
+        return;
+    };
+    let t = start.elapsed().as_secs_f64();
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(crate::platform::config_write_path(KAT_LOG_FILE))
+    {
+        let _ = writeln!(f, "{:9.3} {} {}", t, dir, line);
+    }
 }
 
 impl SharedState {
@@ -202,6 +222,7 @@ impl SharedState {
             tune_started_at: None,
             kat_conn_status: "KAT500 Link: Connecting...".to_string(),
             kat_freq_khz: None,
+            kat_log_start: None,
         }
     }
 
@@ -359,6 +380,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                         // New session: send the VFO A frequency again
                         st.kat_freq_khz = None;
                     }
+                    kat_log(&state, "--", &format!("connected to {}:{}", host, KAT500_PORT));
 
                     let login_cmd = format!("server::login::{}::{}\n", KAT500_USER, KAT500_PASS);
                     if stream.write_all(login_cmd.as_bytes()).is_err() {
@@ -392,6 +414,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                         }
 
                         for cmd in cmds {
+                            kat_log(&state, "->", &cmd);
                             let msg = format!("{}\n", cmd);
                             if stream.write_all(msg.as_bytes()).is_err() {
                                 break;
@@ -403,6 +426,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                             Ok(0) => break, // EOF
                             Ok(_) => {
                                 let trimmed = line.trim();
+                                kat_log(&state, "<-", trimmed);
                                 let parts: Vec<&str> = trimmed.split("::").collect();
                                 if parts.len() >= 4 && parts[0] == "tuner" {
                                     let mut st = state.lock().unwrap();
@@ -441,6 +465,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                     }
                 }
                 Err(e) => {
+                    kat_log(&state, "--", &format!("connect failed: {}", e));
                     let mut st = state.lock().unwrap();
                     st.is_tuning = false;
                     st.tune_started_at = None;
@@ -688,6 +713,12 @@ impl StationPanel {
     /// Select the switch output, KAT500 antenna and KAT500 mode set for this band.
     fn apply_band(&mut self, band: u8, freq_hz: Option<i64>) {
         let band_name = crate::comms::band_name_of(Some(band)).unwrap_or("?");
+        // The KAT500 keeps antenna and mode per band: give it the new frequency
+        // (so it changes band) first, without waiting for VFO A to settle.
+        self.ensure_started();
+        if let Some(hz) = freq_hz.filter(|&f| f > 0) {
+            self.send_freq(hz / 1000);
+        }
         let Some(col) = self
             .config
             .band_plan
@@ -707,11 +738,6 @@ impl StationPanel {
             .unwrap_or("One");
 
         self.select_antenna_switch(ANTENNA_ENDPOINTS[col]);
-        // The KAT500 keeps antenna and mode per band: give it the new frequency
-        // (so it changes band) before them, without waiting for VFO A to settle.
-        if let Some(hz) = freq_hz.filter(|&f| f > 0) {
-            self.send_freq(hz / 1000);
-        }
         {
             let mut st = self.state.lock().unwrap();
             st.antenna = port.to_string();
@@ -975,6 +1001,7 @@ impl StationPanel {
             is_tuning,
             kat_conn_status,
             kat_freq_khz,
+            kat_logging,
         ) = {
             let st = self.state.lock().unwrap();
             (
@@ -990,6 +1017,7 @@ impl StationPanel {
                 st.is_tuning,
                 st.kat_conn_status.clone(),
                 st.kat_freq_khz,
+                st.kat_log_start.is_some(),
             )
         };
 
@@ -1124,7 +1152,30 @@ impl StationPanel {
                 });
 
             ui.add_space(4.0);
-            ui.label(egui::RichText::new(kat_conn_status).small().weak());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(kat_conn_status).small().weak());
+                let mut logging = kat_logging;
+                if ui
+                    .checkbox(&mut logging, egui::RichText::new("Log KAT500 traffic").small())
+                    .on_hover_text(format!(
+                        "Write every line sent to and received from the KAT500 to {} \
+                         (next to station_config.json). Starts a new log each time.",
+                        KAT_LOG_FILE
+                    ))
+                    .changed()
+                {
+                    let path = crate::platform::config_write_path(KAT_LOG_FILE);
+                    if logging {
+                        let _ = fs::write(&path, "");
+                    }
+                    if let Ok(mut st) = self.state.lock() {
+                        st.kat_log_start = if logging { Some(Instant::now()) } else { None };
+                    }
+                    if logging {
+                        kat_log(&self.state, "--", "log started");
+                    }
+                }
+            });
         });
 
         // ---------------------------------------------------------
