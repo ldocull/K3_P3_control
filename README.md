@@ -485,6 +485,18 @@ near 20.6 MHz from folding onto the display.
     it. When the K3's band (VFO A) changes, the app selects that antenna and sets the
     KAT500. The current band and its antenna are highlighted, and a status line shows
     the last change.
+  - IP connected, the app also sends the KAT500 the band (`tuner::meter::Band::40m`) and
+    VFO A in kHz (`tuner::meter::Frequency::7074`). The band and frequency go first on a
+    band change, and the frequency again once VFO A has been still for 0.4 s.
+    Elecraft's KAT500 remote server ignores these two lines. With
+    [KAT500 Server](https://github.com/ldocull/KAT500_Server) instead, the KAT500 switches
+    band and recalls its tuning memory for the frequency at once, with no RF.
+  - **KAT500** IP and **Port**, then **Save**: port 4627 (the default) for Elecraft's
+    KAT500 remote server, 4628 for KAT500 Server. The KAT500 section's title shows which
+    one is connected. With KAT500 Server, a KAT500 fault shows in red, and the status
+    line says if the tuner is not answering.
+  - **Log KAT500 traffic** writes every line sent and received to `kat500_log.txt`, next
+    to `station_config.json`.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
