@@ -33,6 +33,8 @@ const ANTENNA_ENDPOINTS: [&str; 5] = ["ONE", "TWO", "THREE", "FOUR", "FIVE"];
 const SWITCH_HTTP_METHOD: &str = "POST"; // Change to "GET" if switch expects GET
 
 const DEFAULT_KAT500_IP: &str = "192.168.1.67";
+/// Elecraft's KAT500 remote server. KAT500 Server (github.com/ldocull/KAT500_Server)
+/// uses 4628; give it as "host:4628" in the KAT500 address.
 const KAT500_PORT: u16 = 4627;
 const KAT500_USER: &str = "admin";
 const KAT500_PASS: &str = "admin";
@@ -85,6 +87,9 @@ impl Default for SwitchPlan {
 struct StationConfig {
     switch_ip: String,
     kat500_ip: String,
+    /// KAT500 server TCP port: 4627 Elecraft's KAT500 remote server, 4628 KAT500 Server.
+    #[serde(default = "default_kat_port")]
+    kat500_port: u16,
     // Not used here (the theme follows the main app) but kept so the standalone
     // StationControl app can still read the file.
     #[serde(default = "default_theme")]
@@ -105,6 +110,10 @@ fn default_theme() -> String {
     "dark".to_string()
 }
 
+fn default_kat_port() -> u16 {
+    KAT500_PORT
+}
+
 fn default_true() -> bool {
     true
 }
@@ -114,6 +123,7 @@ impl Default for StationConfig {
         Self {
             switch_ip: DEFAULT_SWITCH_IP.to_string(),
             kat500_ip: DEFAULT_KAT500_IP.to_string(),
+            kat500_port: KAT500_PORT,
             theme: default_theme(),
             direct_connect: true,
             band_plan: vec![SwitchPlan::default(); ANTENNA_ENDPOINTS.len()],
@@ -128,6 +138,16 @@ impl StationConfig {
             if let Ok(mut cfg) = serde_json::from_str::<StationConfig>(&content) {
                 cfg.switch_ip = cfg.switch_ip.trim().to_string();
                 cfg.kat500_ip = cfg.kat500_ip.trim().to_string();
+                // An address typed as "ip:port": move the port to its own setting
+                if let Some((h, p)) = cfg.kat500_ip.clone().rsplit_once(':') {
+                    if let Ok(port) = p.parse::<u16>() {
+                        cfg.kat500_ip = h.to_string();
+                        cfg.kat500_port = port;
+                    }
+                }
+                if cfg.kat500_port == 0 {
+                    cfg.kat500_port = KAT500_PORT;
+                }
                 if cfg.theme != "dark" && cfg.theme != "light" {
                     cfg.theme = default_theme();
                 }
@@ -166,6 +186,7 @@ struct SharedState {
 
     // KAT500 state
     kat500_ip: String,
+    kat500_port: u16,
     kat_reconnect_flag: bool,
     kat_tx_queue: Vec<String>,
     vswr: String,
@@ -180,8 +201,28 @@ struct SharedState {
     kat_freq_khz: Option<i64>,
     /// Last band sent to the KAT500 ("40m"); cleared on each new connection.
     kat_band: Option<String>,
+    /// True once the server has sent a server::link line, so it is KAT500 Server
+    /// rather than Elecraft's remote server.
+    kat_custom_server: bool,
+    /// Fault reported by KAT500 Server (None when clear or not reported).
+    kat_fault: Option<String>,
     /// Some while "Log KAT500 traffic" is on: when logging started (log times count from it).
     kat_log_start: Option<Instant>,
+}
+
+const KAT_ADDR_HELP: &str = "KAT500 server IP address and TCP port.\n\
+    Port 4627 (the default): Elecraft's KAT500 remote server.\n\
+    Port 4628: KAT500 Server, which also recalls the KAT500's memory for the band and\n\
+    frequency without RF (github.com/ldocull/KAT500_Server).\n\
+    Click Save to connect.";
+
+/// KAT500 address as "host:port". A port typed in the address wins over `port`.
+fn kat_addr(addr: &str, port: u16) -> String {
+    let a = addr.trim();
+    match a.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => a.to_string(),
+        _ => format!("{}:{}", a, port),
+    }
 }
 
 /// K3 band as the KAT500 names it: "40 M" -> "40m". None for transverter bands.
@@ -219,6 +260,7 @@ impl SharedState {
             switch_status: "Switch Status: Polling...".to_string(),
 
             kat500_ip: cfg.kat500_ip.clone(),
+            kat500_port: cfg.kat500_port,
             kat_reconnect_flag: false,
             kat_tx_queue: Vec::new(),
             vswr: "--".to_string(),
@@ -230,6 +272,8 @@ impl SharedState {
             kat_conn_status: "KAT500 Link: Connecting...".to_string(),
             kat_freq_khz: None,
             kat_band: None,
+            kat_fault: None,
+            kat_custom_server: false,
             kat_log_start: None,
         }
     }
@@ -353,13 +397,13 @@ fn spawn_switch_poller(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
 fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
     thread::spawn(move || {
         while running.load(Ordering::SeqCst) {
-            let host = {
+            let (host, port) = {
                 let mut st = state.lock().unwrap();
                 st.kat_reconnect_flag = false;
-                st.kat500_ip.clone()
+                (st.kat500_ip.clone(), st.kat500_port)
             };
 
-            let addr_str = format!("{}:{}", host, KAT500_PORT);
+            let addr_str = kat_addr(&host, port);
             let socket_addr = match addr_str.to_socket_addrs() {
                 Ok(mut iter) => iter.next(),
                 Err(_) => None,
@@ -368,7 +412,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
             let Some(addr) = socket_addr else {
                 {
                     let mut st = state.lock().unwrap();
-                    st.kat_conn_status = format!("KAT500 Link: Invalid host ({})", host);
+                    st.kat_conn_status = format!("KAT500 Link: Invalid host ({})", addr_str);
                 }
                 thread::sleep(Duration::from_secs(2));
                 continue;
@@ -381,15 +425,15 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
 
                     {
                         let mut st = state.lock().unwrap();
-                        st.kat_conn_status = format!(
-                            "WR9R V1.0 -- KAT500 Link: Connected ({}:{})",
-                            host, KAT500_PORT
-                        );
+                        st.kat_conn_status =
+                            format!("WR9R V1.0 -- KAT500 Link: Connected ({})", addr_str);
+                        st.kat_fault = None;
+                        st.kat_custom_server = false;
                         // New session: send the VFO A frequency again
                         st.kat_freq_khz = None;
                         st.kat_band = None;
                     }
-                    kat_log(&state, "--", &format!("connected to {}:{}", host, KAT500_PORT));
+                    kat_log(&state, "--", &format!("connected to {}", addr_str));
 
                     let login_cmd = format!("server::login::{}::{}\n", KAT500_USER, KAT500_PASS);
                     if stream.write_all(login_cmd.as_bytes()).is_err() {
@@ -437,6 +481,34 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                                 let trimmed = line.trim();
                                 kat_log(&state, "<-", trimmed);
                                 let parts: Vec<&str> = trimmed.split("::").collect();
+                                // KAT500 Server: login result and its serial link to the KAT500
+                                if parts.len() >= 3 && parts[0] == "server" {
+                                    let mut st = state.lock().unwrap();
+                                    if parts[1] == "link" {
+                                        st.kat_custom_server = true;
+                                    }
+                                    match (parts[1], parts[2]) {
+                                        ("login", "Failed") => {
+                                            st.kat_conn_status = format!(
+                                                "KAT500 Link: login refused by {}",
+                                                addr_str
+                                            )
+                                        }
+                                        ("link", "Disconnected") => {
+                                            st.kat_conn_status = format!(
+                                                "KAT500 Link: server {} connected, KAT500 not answering",
+                                                addr_str
+                                            )
+                                        }
+                                        ("link", "Connected") => {
+                                            st.kat_conn_status = format!(
+                                                "WR9R V1.0 -- KAT500 Link: Connected ({})",
+                                                addr_str
+                                            )
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 if parts.len() >= 4 && parts[0] == "tuner" {
                                     let mut st = state.lock().unwrap();
                                     match (parts[1], parts[2]) {
@@ -447,6 +519,13 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                                             st.vswr_num = numeric;
                                         }
                                         ("dropdown", "Mode") => st.mode = parts[3].to_string(),
+                                        // KAT500 Server only
+                                        ("meter", "Fault") => {
+                                            let f = parts[3].trim();
+                                            st.kat_fault = (!f.is_empty()
+                                                && !f.eq_ignore_ascii_case("none"))
+                                            .then(|| f.to_string());
+                                        }
                                         ("dropdown", "Antenna") => {
                                             st.antenna = parts[3].to_string()
                                         }
@@ -487,7 +566,7 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
             }
             {
                 let mut st = state.lock().unwrap();
-                st.kat_conn_status = format!("KAT500 Link: Reconnecting to {}...", host);
+                st.kat_conn_status = format!("KAT500 Link: Reconnecting to {}...", kat_addr(&host, port));
             }
             thread::sleep(Duration::from_secs(2));
         }
@@ -628,6 +707,7 @@ pub struct StationPanel {
     config: StationConfig,
     switch_ip_input: String,
     kat500_ip_input: String,
+    kat500_port_input: String,
     state: Arc<Mutex<SharedState>>,
     running: Arc<AtomicBool>,
     /// K3 band the switch / KAT500 were last set for (IP connected only).
@@ -650,6 +730,7 @@ impl StationPanel {
             started: false,
             switch_ip_input: config.switch_ip.clone(),
             kat500_ip_input: config.kat500_ip.clone(),
+            kat500_port_input: config.kat500_port.to_string(),
             config,
             state,
             running,
@@ -941,8 +1022,14 @@ impl StationPanel {
                 ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0));
 
                 ui.add_space(4.0);
-                ui.label(egui::RichText::new("KAT500 IP:").strong());
-                ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(110.0));
+                ui.label(egui::RichText::new("KAT500:").strong())
+                    .on_hover_text(KAT_ADDR_HELP);
+                ui.add(egui::TextEdit::singleline(&mut self.kat500_ip_input).desired_width(110.0))
+                    .on_hover_text(KAT_ADDR_HELP);
+                ui.label(egui::RichText::new("Port:").strong())
+                    .on_hover_text(KAT_ADDR_HELP);
+                ui.add(egui::TextEdit::singleline(&mut self.kat500_port_input).desired_width(40.0))
+                    .on_hover_text(KAT_ADDR_HELP);
 
                 ui.add_space(4.0);
                 if ui.button("Save").clicked() {
@@ -953,11 +1040,18 @@ impl StationPanel {
                         self.config.switch_ip = new_sw.clone();
                         self.state.lock().unwrap().switch_ip = new_sw;
                     }
+                    let new_port = match self.kat500_port_input.trim().parse::<u16>() {
+                        Ok(p) if p > 0 => p,
+                        _ => self.config.kat500_port,
+                    };
+                    self.kat500_port_input = new_port.to_string();
                     if !new_kat.is_empty() {
                         self.config.kat500_ip = new_kat.clone();
+                        self.config.kat500_port = new_port;
                         let mut st = self.state.lock().unwrap();
-                        if st.kat500_ip != new_kat {
+                        if st.kat500_ip != new_kat || st.kat500_port != new_port {
                             st.kat500_ip = new_kat;
+                            st.kat500_port = new_port;
                             st.kat_reconnect_flag = true;
                         }
                     }
@@ -1017,6 +1111,7 @@ impl StationPanel {
             active_ep,
             switch_status,
             kat_ip,
+            kat_custom,
             vswr,
             vswr_num,
             mode,
@@ -1025,6 +1120,7 @@ impl StationPanel {
             kat_conn_status,
             kat_freq_khz,
             kat_logging,
+            kat_fault,
         ) = {
             let st = self.state.lock().unwrap();
             (
@@ -1032,7 +1128,8 @@ impl StationPanel {
                 st.button_labels.clone(),
                 st.active_endpoint.clone(),
                 st.switch_status.clone(),
-                st.kat500_ip.clone(),
+                kat_addr(&st.kat500_ip, st.kat500_port),
+                st.kat_custom_server,
                 st.vswr.clone(),
                 st.vswr_num,
                 st.mode.clone(),
@@ -1041,6 +1138,7 @@ impl StationPanel {
                 st.kat_conn_status.clone(),
                 st.kat_freq_khz,
                 st.kat_log_start.is_some(),
+                st.kat_fault.clone(),
             )
         };
 
@@ -1081,8 +1179,9 @@ impl StationPanel {
             ui.set_width(ui.available_width());
             ui.label(
                 egui::RichText::new(format!(
-                    "Elecraft KAT500 Remote ({}:{})",
-                    kat_ip, KAT500_PORT
+                    "{} ({})",
+                    if kat_custom { "KAT500 Server" } else { "Elecraft KAT500 Remote" },
+                    kat_ip
                 ))
                 .strong(),
             );
@@ -1175,6 +1274,13 @@ impl StationPanel {
                 });
 
             ui.add_space(4.0);
+            if let Some(f) = &kat_fault {
+                ui.label(
+                    egui::RichText::new(format!("KAT500 FAULT: {}", f))
+                        .color(egui::Color32::from_rgb(220, 60, 60))
+                        .strong(),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(kat_conn_status).small().weak());
                 let mut logging = kat_logging;
@@ -1450,5 +1556,20 @@ impl StationPanel {
             }
             self.config.save();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kat500_address() {
+        assert_eq!(kat_addr("192.168.1.67", 4627), "192.168.1.67:4627");
+        assert_eq!(kat_addr("192.168.1.67", 4628), "192.168.1.67:4628");
+        assert_eq!(kat_addr(" 192.168.1.67:4628 ", 4627), "192.168.1.67:4628");
+        assert_eq!(kat_addr("shack-pc", 4628), "shack-pc:4628");
+        assert_eq!(kat_band_name(Some(3)).as_deref(), Some("40m"));
+        assert_eq!(kat_band_name(Some(0)).as_deref(), Some("160m"));
     }
 }
