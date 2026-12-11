@@ -1,6 +1,6 @@
 [package]
 name = "K3_P3"
-version = "1.19.1"
+version = "1.19.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
