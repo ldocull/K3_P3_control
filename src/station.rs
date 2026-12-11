@@ -631,9 +631,10 @@ impl StationPanel {
         }
     }
 
-    /// Call every frame with the K3's current band. When the switch and KAT500 are
-    /// IP connected only, a band change sets them to what the band table says.
-    pub fn follow_band(&mut self, band: Option<u8>) {
+    /// Call every frame with the K3's current band and VFO A (Hz). When the switch
+    /// and KAT500 are IP connected only, a band change sets them to what the band
+    /// table says, sending the KAT500 the new frequency first.
+    pub fn follow_band(&mut self, band: Option<u8>, freq_hz: Option<i64>) {
         if self.config.direct_connect {
             return;
         }
@@ -642,7 +643,7 @@ impl StationPanel {
             return;
         }
         self.last_band = Some(b);
-        self.apply_band(b);
+        self.apply_band(b, freq_hz);
     }
 
     /// Call every frame with VFO A in Hz. When the KAT500 is IP connected only, its
@@ -685,7 +686,7 @@ impl StationPanel {
     }
 
     /// Select the switch output, KAT500 antenna and KAT500 mode set for this band.
-    fn apply_band(&mut self, band: u8) {
+    fn apply_band(&mut self, band: u8, freq_hz: Option<i64>) {
         let band_name = crate::comms::band_name_of(Some(band)).unwrap_or("?");
         let Some(col) = self
             .config
@@ -706,6 +707,11 @@ impl StationPanel {
             .unwrap_or("One");
 
         self.select_antenna_switch(ANTENNA_ENDPOINTS[col]);
+        // The KAT500 keeps antenna and mode per band: give it the new frequency
+        // (so it changes band) before them, without waiting for VFO A to settle.
+        if let Some(hz) = freq_hz.filter(|&f| f > 0) {
+            self.send_freq(hz / 1000);
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.antenna = port.to_string();
