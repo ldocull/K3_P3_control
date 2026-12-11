@@ -39,6 +39,8 @@ const KAT500_PASS: &str = "admin";
 
 const SWITCH_POLL_SEC: u64 = 3;
 const TUNE_FAILSAFE_SEC: u64 = 6;
+/// VFO A must sit still this long before its frequency is sent to the KAT500.
+const FREQ_SETTLE: Duration = Duration::from_millis(400);
 
 /// KAT500 antenna ports: (name the KAT500 uses, number shown here)
 const KAT_PORTS: [(&str, u8); 3] = [("One", 1), ("Two", 2), ("Three", 3)];
@@ -171,6 +173,9 @@ struct SharedState {
     is_tuning: bool,
     tune_started_at: Option<Instant>,
     kat_conn_status: String,
+    /// Last VFO A frequency (kHz) sent to the KAT500; cleared on each new connection
+    /// so it is sent again.
+    kat_freq_khz: Option<i64>,
 }
 
 impl SharedState {
@@ -196,6 +201,7 @@ impl SharedState {
             is_tuning: false,
             tune_started_at: None,
             kat_conn_status: "KAT500 Link: Connecting...".to_string(),
+            kat_freq_khz: None,
         }
     }
 
@@ -350,6 +356,8 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                             "WR9R V1.0 -- KAT500 Link: Connected ({}:{})",
                             host, KAT500_PORT
                         );
+                        // New session: send the VFO A frequency again
+                        st.kat_freq_khz = None;
                     }
 
                     let login_cmd = format!("server::login::{}::{}\n", KAT500_USER, KAT500_PASS);
@@ -592,6 +600,8 @@ pub struct StationPanel {
     last_band: Option<u8>,
     /// What band following last did, shown under the band table.
     follow_status: String,
+    /// VFO A frequency (kHz) waiting to settle before it goes to the KAT500.
+    freq_pending: Option<(i64, Instant)>,
 }
 
 impl StationPanel {
@@ -609,6 +619,7 @@ impl StationPanel {
             running,
             last_band: None,
             follow_status: "Band follow: waiting for the K3 band".to_string(),
+            freq_pending: None,
         }
     }
 
@@ -632,6 +643,45 @@ impl StationPanel {
         }
         self.last_band = Some(b);
         self.apply_band(b);
+    }
+
+    /// Call every frame with VFO A in Hz. When the KAT500 is IP connected only, its
+    /// frequency is sent as tuner::meter::Frequency::<kHz> once VFO A has settled, so
+    /// the KAT500 recalls its tuning memory for that frequency.
+    pub fn follow_freq(&mut self, freq_hz: Option<i64>) {
+        if self.config.direct_connect || !self.started {
+            self.freq_pending = None;
+            return;
+        }
+        let Some(hz) = freq_hz.filter(|&f| f > 0) else {
+            self.freq_pending = None;
+            return;
+        };
+        let khz = hz / 1000;
+        let sent = self.state.lock().map(|st| st.kat_freq_khz).unwrap_or(None);
+        if sent == Some(khz) {
+            self.freq_pending = None;
+            return;
+        }
+        match self.freq_pending {
+            Some((k, since)) if k == khz => {
+                if since.elapsed() >= FREQ_SETTLE {
+                    self.send_freq(khz);
+                }
+            }
+            _ => self.freq_pending = Some((khz, Instant::now())),
+        }
+    }
+
+    /// Queue the KAT500 frequency command, replacing one not yet sent.
+    fn send_freq(&mut self, khz: i64) {
+        self.freq_pending = None;
+        let mut st = self.state.lock().unwrap();
+        st.kat_tx_queue
+            .retain(|c| !c.starts_with("tuner::meter::Frequency::"));
+        st.kat_tx_queue
+            .push(format!("tuner::meter::Frequency::{}", khz));
+        st.kat_freq_khz = Some(khz);
     }
 
     /// Select the switch output, KAT500 antenna and KAT500 mode set for this band.
@@ -918,6 +968,7 @@ impl StationPanel {
             antenna,
             is_tuning,
             kat_conn_status,
+            kat_freq_khz,
         ) = {
             let st = self.state.lock().unwrap();
             (
@@ -932,6 +983,7 @@ impl StationPanel {
                 st.antenna.clone(),
                 st.is_tuning,
                 st.kat_conn_status.clone(),
+                st.kat_freq_khz,
             )
         };
 
@@ -1043,6 +1095,10 @@ impl StationPanel {
                         ui.add_space(10.0);
 
                         if styled_tune_button(ui, is_tuning, is_dark).clicked() {
+                            // A frequency still settling goes out before the tune
+                            if let Some((khz, _)) = self.freq_pending {
+                                self.send_freq(khz);
+                            }
                             let mut st = self.state.lock().unwrap();
                             st.is_tuning = true;
                             st.tune_started_at = Some(Instant::now());
@@ -1050,7 +1106,13 @@ impl StationPanel {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(format!("Mode: {}  |  Ant: {}", mode, antenna));
+                            let freq = match kat_freq_khz {
+                                Some(k) if !self.config.direct_connect => {
+                                    format!("  |  Freq: {} kHz", k)
+                                }
+                                _ => String::new(),
+                            };
+                            ui.label(format!("Mode: {}  |  Ant: {}{}", mode, antenna, freq));
                         });
                     });
                 });

@@ -5440,6 +5440,13 @@ impl eframe::App for ElecraftP3App {
             .ok()
             .and_then(|st| if st.connected { st.band_a } else { None });
         self.station.follow_band(k3_band);
+        // ...and send it VFO A (kHz) once the VFO settles
+        let vfo_a = self
+            .rig_state
+            .lock()
+            .ok()
+            .and_then(|st| if st.connected { Some(st.frequency) } else { None });
+        self.station.follow_freq(vfo_a);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
         if self.station.is_tuning() {
             let _ = self.serial_tx.send(SerialCmd::Wake);
