@@ -43,6 +43,8 @@ const SWITCH_POLL_SEC: u64 = 3;
 const TUNE_FAILSAFE_SEC: u64 = 6;
 /// VFO A must sit still this long before its frequency is sent to the KAT500.
 const FREQ_SETTLE: Duration = Duration::from_millis(400);
+/// After a band change, the KAT500 antenna and mode are sent again this much later.
+const KAT_REASSERT: Duration = Duration::from_millis(1500);
 /// KAT500 traffic log, written next to station_config.json while logging is on.
 const KAT_LOG_FILE: &str = "kat500_log.txt";
 
@@ -189,6 +191,8 @@ struct SharedState {
     kat500_port: u16,
     kat_reconnect_flag: bool,
     kat_tx_queue: Vec<String>,
+    /// Commands held back until a time (antenna / mode sent again after a band change)
+    kat_delayed: Vec<(Instant, String)>,
     vswr: String,
     vswr_num: Option<f64>,
     mode: String,
@@ -263,6 +267,7 @@ impl SharedState {
             kat500_port: cfg.kat500_port,
             kat_reconnect_flag: false,
             kat_tx_queue: Vec::new(),
+            kat_delayed: Vec::new(),
             vswr: "--".to_string(),
             vswr_num: None,
             mode: "--".to_string(),
@@ -458,6 +463,11 @@ fn spawn_kat500_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>)
                                     }
                                 }
                             }
+                            let now = Instant::now();
+                            let (due, later): (Vec<_>, Vec<_>) =
+                                st.kat_delayed.drain(..).partition(|(t, _)| *t <= now);
+                            st.kat_delayed = later;
+                            st.kat_tx_queue.extend(due.into_iter().map(|(_, c)| c));
                             let cmds: Vec<String> = st.kat_tx_queue.drain(..).collect();
                             (st.kat_reconnect_flag, cmds)
                         };
@@ -846,10 +856,15 @@ impl StationPanel {
             let mut st = self.state.lock().unwrap();
             st.antenna = port.to_string();
             st.mode = plan.kat_mode.clone();
-            st.kat_tx_queue
-                .push(format!("tuner::dropdown::Antenna::{}", port));
-            st.kat_tx_queue
-                .push(format!("tuner::dropdown::Mode::{}", plan.kat_mode));
+            let ant_cmd = format!("tuner::dropdown::Antenna::{}", port);
+            let mode_cmd = format!("tuner::dropdown::Mode::{}", plan.kat_mode);
+            st.kat_tx_queue.push(ant_cmd.clone());
+            st.kat_tx_queue.push(mode_cmd.clone());
+            // The KAT500 recalls its own antenna and mode for a band once it has changed
+            // band, which can come after the commands above: send them again when the band
+            // change is done. A newer band change replaces these.
+            let at = Instant::now() + KAT_REASSERT;
+            st.kat_delayed = vec![(at, ant_cmd), (at, mode_cmd)];
         }
 
         let mode_label = KAT_MODES
@@ -1205,6 +1220,7 @@ impl StationPanel {
                     {
                         let mut st = self.state.lock().unwrap();
                         st.mode = m.to_string();
+                        st.kat_delayed.clear();
                         st.kat_tx_queue
                             .push(format!("tuner::dropdown::Mode::{}", m));
                     }
@@ -1226,6 +1242,7 @@ impl StationPanel {
                     {
                         let mut st = self.state.lock().unwrap();
                         st.antenna = name.to_string();
+                        st.kat_delayed.clear();
                         st.kat_tx_queue
                             .push(format!("tuner::dropdown::Antenna::{}", name));
                     }

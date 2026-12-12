@@ -13,6 +13,32 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// CAT traffic log (cat_log.txt beside the config), on when the program is started with
+/// the environment variable K3P3_CAT_LOG=1. For diagnosing what the radio sends back.
+fn cat_log(dir: &str, s: &str) {
+    use std::sync::OnceLock;
+    static LOG: OnceLock<Option<Mutex<(std::fs::File, Instant)>>> = OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        if std::env::var("K3P3_CAT_LOG").map_or(true, |v| v.is_empty() || v == "0") {
+            return None;
+        }
+        std::fs::File::create(crate::platform::config_write_path("cat_log.txt"))
+            .ok()
+            .map(|f| Mutex::new((f, Instant::now())))
+    });
+    if let Some(m) = log {
+        if let Ok(mut g) = m.lock() {
+            let t = g.1.elapsed().as_secs_f64();
+            // Show non-ASCII bytes (IC / DS flag bytes) as <hex>
+            let shown: String = s
+                .chars()
+                .map(|c| if (' '..='~').contains(&c) { c.to_string() } else { format!("<{:02X}>", c as u32) })
+                .collect();
+            let _ = writeln!(g.0, "{:9.3} {} {}", t, dir, shown);
+        }
+    }
+}
+
 pub enum SerialCmd {
     Write(String),
     Reconnect(String, u32),
@@ -351,6 +377,7 @@ pub fn serial_worker(
         if cw_on {
             init_cmd.extend_from_slice(b"TB;");
         }
+        cat_log("->", &String::from_utf8_lossy(&init_cmd));
         let _ = p.write_all(&init_cmd);
         Some(p)
     };
@@ -396,6 +423,12 @@ pub fn serial_worker(
     // TQ; confirms the radio's state
     let mut ptt_hold_until = Instant::now();
     let mut ptt_confirm = false;
+    let mut last_status_log = Instant::now();
+    // VFO A's band as last read back from the radio (FA;). When it changes, VFO B is moved
+    // onto the same band: the KX3 cannot work cross-band, and A / B on different bands
+    // confuses band follow and A>B. Kept here (not in RigState) so a change a client has
+    // already written into RigState is still seen when the radio confirms it.
+    let mut fa_band_seen: Option<u8> = None;
 
     while running.load(Ordering::SeqCst) {
         // PTT goes straight out, ahead of anything queued (even while settling after a band
@@ -403,6 +436,7 @@ pub fn serial_worker(
         while let Ok(cmd) = rx.try_recv() {
             if let SerialCmd::Ptt(on) = cmd {
                 if let Some(p) = port.as_mut() {
+                    cat_log("->", if on { "TX;" } else { "RX;" });
                     let _ = p.write_all(if on { b"TX;" } else { b"RX;" });
                 }
                 let mut st = rig_state.lock().unwrap();
@@ -432,6 +466,7 @@ pub fn serial_worker(
                         (st.frequency, st.frequency_b)
                     };
                     if let Some(p) = port.as_mut() {
+                        cat_log("->", &s);
                         let _ = p.write_all(s.as_bytes());
                     }
                     if is_band_change(&s, fa, fb) {
@@ -496,6 +531,7 @@ pub fn serial_worker(
                     }
                     while let Some(semi_idx) = read_buf.find(';') {
                         let msg: String = read_buf.drain(..=semi_idx).collect();
+                        cat_log("<-", &msg);
                         let mut st = rig_state.lock().unwrap();
                         // Any change reported by the rig (knob turned, band/mode/TX switched at
                         // the radio) wakes fast polling so the UI follows it closely.
@@ -560,6 +596,19 @@ pub fn serial_worker(
                                 if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
                                     changed |= st.frequency != f;
                                     st.frequency = f;
+                                    let band = crate::rigctl::band_of_hz(f);
+                                    if band.is_some() && band != fa_band_seen {
+                                        let first = fa_band_seen.is_none();
+                                        fa_band_seen = band;
+                                        // Not at start-up: only when A actually changes band
+                                        if !first && crate::rigctl::band_of_hz(st.frequency_b) != band {
+                                            st.frequency_b = f;
+                                            pending.push_back(SerialCmd::Write(format!(
+                                                "FB000{:08};FB;BN$;",
+                                                f
+                                            )));
+                                        }
+                                    }
                                 }
                             }
                         } else if let Some(m) = re_fb.find(&msg) {
@@ -790,9 +839,21 @@ pub fn serial_worker(
             // polls at all
             let ptt_held = Instant::now() < ptt_hold_until;
             let quiet = Instant::now() < quiet_until || ptt_held;
+            if last_status_log.elapsed() >= Duration::from_secs(2) {
+                last_status_log = Instant::now();
+                cat_log("--", &format!(
+                    "is_tx={} quiet={} active={} kx3={} meters={}",
+                    is_tx,
+                    quiet,
+                    active,
+                    kx3_active.load(Ordering::Relaxed),
+                    meter_poll_active.load(Ordering::Relaxed)
+                ));
+            }
             // The PTT hold is over: one TQ; to confirm what the radio is doing
             if ptt_confirm && !ptt_held {
                 ptt_confirm = false;
+                cat_log("->", "TQ; (PTT confirm)");
                 let _ = p.write_all(b"TQ;");
             }
 
@@ -839,6 +900,7 @@ pub fn serial_worker(
                     } else {
                         b""
                     };
+                    cat_log("->", &String::from_utf8_lossy(&[tm0, cmd].concat()));
                     if p.write_all(&[tm0, cmd].concat()).is_err() {
                         port = None;
                         let mut st = rig_state.lock().unwrap();
@@ -853,6 +915,7 @@ pub fn serial_worker(
             if !quiet && last_cw_poll.elapsed() >= Duration::from_millis(110) {
                 last_cw_poll = Instant::now();
                 if cw_decode_active.load(Ordering::Relaxed) {
+                    cat_log("->", "TB;");
                     if p.write_all(b"TB;").is_err() {
                         port = None;
                         let mut st = rig_state.lock().unwrap();
@@ -909,6 +972,7 @@ pub fn serial_worker(
                     }
                     c
                 };
+                cat_log("->", &String::from_utf8_lossy(&state_cmd));
                 if p.write_all(&state_cmd).is_err() {
                     port = None;
                     let mut st = rig_state.lock().unwrap();
