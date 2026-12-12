@@ -5,3 +5,6 @@ p3_config.json
 dx_spots.json
 *.bak
 /rtl-sdr/
+station_config.json
+cat_log.txt
+kat500_log.txt
