@@ -5433,13 +5433,18 @@ impl eframe::App for ElecraftP3App {
 
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
-        // IP connected switch / KAT500: set them for the K3's band when it changes
+        // IP connected switch / KAT500: set them for VFO A's band when it changes.
+        // The band comes from VFO A's frequency (never VFO B), falling back to the
+        // radio's BN only when VFO A is outside the ham bands.
         let (k3_band, vfo_a) = self
             .rig_state
             .lock()
             .ok()
             .filter(|st| st.connected)
-            .map(|st| (st.band_a, Some(st.frequency)))
+            .map(|st| {
+                let band = rigctl::band_of_hz(st.frequency).or(st.band_a);
+                (band, Some(st.frequency))
+            })
             .unwrap_or((None, None));
         self.station.follow_band(k3_band, vfo_a);
         // ...and send it VFO A (kHz) once the VFO settles
