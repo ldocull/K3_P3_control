@@ -320,18 +320,29 @@ fn set_keyed(sh: &Shared, keyed: &mut bool, on: bool) {
 /// Set a VFO's frequency. Updates the cached state at once (so the client's read-back sees
 /// it) and gives the K3 time to settle if the band changed.
 fn set_frequency(sh: &Shared, vfo_b: bool, hz: i64) {
-    let old = {
+    let (old, move_b) = {
         let mut st = sh.rig.lock().unwrap();
         let old = if vfo_b { st.frequency_b } else { st.frequency };
+        // VFO A to a new band: VFO B goes with it (the KX3 cannot work cross-band)
+        let move_b = !vfo_b
+            && band_of_hz(hz).is_some()
+            && band_of_hz(old) != band_of_hz(hz)
+            && band_of_hz(st.frequency_b) != band_of_hz(hz);
         if vfo_b {
             st.frequency_b = hz;
         } else {
             st.frequency = hz;
+            if move_b {
+                st.frequency_b = hz;
+            }
         }
-        old
+        (old, move_b)
     };
     let reg = if vfo_b { "FB" } else { "FA" };
     send(sh, format!("{}000{:08};{};", reg, hz, reg));
+    if move_b {
+        send(sh, format!("FB000{:08};FB;", hz));
+    }
     if band_of_hz(old) != band_of_hz(hz) {
         let _ = sh.tx.send(SerialCmd::Pause(500));
     }
