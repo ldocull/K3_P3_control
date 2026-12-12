@@ -25,7 +25,7 @@ mod video;
 mod widgets;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, DeckView, IqSource, Radio, VERSION};
+use config::{AppConfig, CatLink, DeckView, IqSource, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -433,13 +433,11 @@ impl ElecraftP3App {
         let lcd_serial = Arc::clone(&lcd_active);
         let passband_serial = Arc::clone(&passband_active);
         let kx3_serial = Arc::clone(&kx3_active);
-        let init_port = config.comm_port.clone();
-        let init_rate = config.comm_rate;
+        let init_target = config.cat_target();
 
         thread::spawn(move || {
             serial_worker(
-                init_port,
-                init_rate,
+                init_target,
                 serial_rx,
                 rig_clone,
                 cw_flag_clone,
@@ -1564,6 +1562,49 @@ impl ElecraftP3App {
                                     ui.end_row();
                                 }
 
+                                ui.label("Radio connection:");
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut self.config.cat_link, CatLink::Hamlib, "Hamlib")
+                                        .on_hover_text(
+                                            "Through a Hamlib rigctld server that has the radio \
+                                             (rig model Elecraft K3 or KX3)",
+                                        );
+                                    ui.radio_value(&mut self.config.cat_link, CatLink::ComPort, "Comm Port")
+                                        .on_hover_text("This app opens the radio's COM port itself");
+                                });
+                                ui.end_row();
+
+                                if self.config.cat_link == CatLink::Hamlib {
+                                    ui.label("rigctld host:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.config.rigctld_host)
+                                            .desired_width(120.0),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("rigctld port:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.config.rigctld_port)
+                                                .range(1024..=65535),
+                                        );
+                                        // This app's own Hamlib server on the same port would be
+                                        // talking to itself
+                                        let host = self.config.rigctld_host.trim();
+                                        let local = host == "127.0.0.1"
+                                            || host.eq_ignore_ascii_case("localhost");
+                                        if local
+                                            && self.config.hamlib_enabled
+                                            && self.config.rigctld_port == self.config.hamlib_port
+                                        {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(255, 165, 0),
+                                                "Same port as this app's own Hamlib server",
+                                            );
+                                        }
+                                    });
+                                    ui.end_row();
+                                } else {
                                 ui.label("Radio COM port:");
                                 ui.horizontal(|ui| {
                                     egui::ComboBox::from_id_salt("port_combo")
@@ -1602,6 +1643,7 @@ impl ElecraftP3App {
                                         }
                                     });
                                 ui.end_row();
+                                }
                             });
                         ui.add_space(4.0);
                         if ui.button("Apply & Save").clicked() {
@@ -1611,10 +1653,9 @@ impl ElecraftP3App {
                                 self.start_iq();
                             }
                             let _ = self.video_source_tx.send(self.config.video_source);
-                            let _ = self.serial_tx.send(SerialCmd::Reconnect(
-                                self.config.comm_port.clone(),
-                                self.config.comm_rate,
-                            ));
+                            let _ = self
+                                .serial_tx
+                                .send(SerialCmd::Reconnect(self.config.cat_target()));
                         }
 
                     });

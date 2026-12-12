@@ -126,8 +126,26 @@ is plain TCP, so there are three ways to log:
    serial numbers) aren't available this way; use this app's own DX cluster and POTA spot
    feeds instead. WSJT-X uses the same Hamlib server, and logs to your logger directly.
 
-Don't let a separate `rigctld` or flrig open the K3's serial port: this app needs it,
-because the P3, LCD, filter and keyer commands it uses aren't in Hamlib.
+Normally this app opens the radio's COM port itself, because the P3, LCD, filter and
+keyer commands it uses aren't in Hamlib. Don't let flrig or another program open that
+port at the same time. If a Hamlib `rigctld` must own the port, this app can connect
+through it instead (see [Connecting through rigctld](#connecting-through-rigctld)).
+
+### Connecting through rigctld
+
+In **Setup**, set **Radio connection** to **Hamlib** and give the **rigctld host** and
+**port** (on the same PC: `127.0.0.1`). Start rigctld with the Elecraft model for your
+radio, for example:
+
+```
+rigctld -m 2029 -r COM4 -s 38400 -t 4532     (K3;  K3S: -m 2043;  KX3: -m 2045)
+```
+
+This app sends its usual Elecraft commands through rigctld's raw command (`w`), so every
+feature keeps working, and keys the transmitter with Hamlib's own PTT command. Commands
+that the radio doesn't answer (button presses, settings) make rigctld wait for its
+timeout, so they can feel slower than over the COM port. If this app's own Hamlib
+server is also on, give the two different ports (Setup warns when they match).
 
 ## What you need
 
@@ -149,7 +167,9 @@ because the P3, LCD, filter and keyer commands it uses aren't in Hamlib.
 ## First run
 
 1. Click **Setup...** at the bottom left.
-2. Pick the **Radio** (K3 / K3S or KX3), its **COM port** and **baud rate**.
+2. Pick the **Radio** (K3 / K3S or KX3), then under **Radio connection** either
+   **Comm Port** with its **COM port** and **baud rate**, or **Hamlib** (see
+   [Connecting through rigctld](#connecting-through-rigctld)).
 3. Under **Panadapter**, pick **P3 (video)**, **I/Q (sound card)** (see
    [I/Q panadapter](#iq-panadapter-sound-card)), **RTL-SDR (K3 IF out)** (see
    [RTL-SDR panadapter](#rtl-sdr-panadapter-k3-if-out)) or **None**.

@@ -51,6 +51,13 @@ pub struct AppConfig {
     pub hamlib_port: u16,
     #[serde(default)]
     pub hamlib_allow_lan: bool,
+    // How this app reaches the radio: its COM port, or a Hamlib rigctld server that has it
+    #[serde(default)]
+    pub cat_link: CatLink,
+    #[serde(default = "default_rigctld_host")]
+    pub rigctld_host: String,
+    #[serde(default = "default_hamlib_port")]
+    pub rigctld_port: u16,
     // Optional link to N3FJP's TCP API (N3FJP is the server; this app connects to it).
     #[serde(default)]
     pub n3fjp_enabled: bool,
@@ -274,6 +281,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_rigctld_host() -> String {
+    "127.0.0.1".to_string()
+}
+
 fn default_hamlib_port() -> u16 {
     4532
 }
@@ -332,6 +343,9 @@ impl Default for AppConfig {
             hamlib_enabled: false,
             hamlib_port: default_hamlib_port(),
             hamlib_allow_lan: false,
+            cat_link: CatLink::default(),
+            rigctld_host: default_rigctld_host(),
+            rigctld_port: default_hamlib_port(),
             n3fjp_enabled: false,
             n3fjp_host: default_n3fjp_host(),
             n3fjp_port: default_n3fjp_port(),
@@ -474,7 +488,31 @@ impl DeckView {
     }
 }
 
+/// How the app reaches the radio
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum CatLink {
+    /// The radio's COM port (this app has the only connection)
+    #[default]
+    ComPort,
+    /// A Hamlib rigctld server that has the radio (model K3 or KX3)
+    Hamlib,
+}
+
 impl AppConfig {
+    /// Where the CAT worker connects
+    pub fn cat_target(&self) -> crate::comms::CatTarget {
+        match self.cat_link {
+            CatLink::ComPort => crate::comms::CatTarget::Serial {
+                port: self.comm_port.clone(),
+                rate: self.comm_rate,
+            },
+            CatLink::Hamlib => crate::comms::CatTarget::Hamlib {
+                host: self.rigctld_host.trim().to_string(),
+                port: self.rigctld_port,
+            },
+        }
+    }
+
     /// The deck choice for the current panadapter setting (each remembers its own),
     /// falling back to the older meters checkbox.
     pub fn deck_view(&self) -> DeckView {

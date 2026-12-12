@@ -39,9 +39,236 @@ fn cat_log(dir: &str, s: &str) {
     }
 }
 
+/// Where the radio is: a COM port, or a Hamlib rigctld server that has the radio.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CatTarget {
+    Serial { port: String, rate: u32 },
+    Hamlib { host: String, port: u16 },
+}
+
+impl CatTarget {
+    /// For the status line: "COM5" or "Hamlib 127.0.0.1:4532"
+    pub fn label(&self) -> String {
+        match self {
+            CatTarget::Serial { port, .. } => port.clone(),
+            CatTarget::Hamlib { host, port } => format!("Hamlib {}:{}", host, port),
+        }
+    }
+}
+
+/// A CAT connection: bytes out, the radio's reply bytes in.
+trait CatPort: Read + Write + Send {
+    /// Commands written but not yet answered (a Hamlib link paces them; a COM port has none)
+    fn backlog(&self) -> usize {
+        0
+    }
+}
+
+struct SerialLink(Box<dyn SerialPort>);
+
+impl Read for SerialLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Write for SerialLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl CatPort for SerialLink {}
+
+/// Commands sent to rigctld ahead of their answers. rigctld answers in order, so a few
+/// in flight keep the link busy without building a queue at the server.
+const HAMLIB_IN_FLIGHT: usize = 3;
+/// No answer at all for this long: assume the answers were lost and carry on
+const HAMLIB_STALL: Duration = Duration::from_secs(3);
+
+/// The radio through a Hamlib rigctld server (radio model K3 / KX3). Each CAT command
+/// goes out as an extended raw command ("+w FA;"), and the radio's reply is taken out
+/// of rigctld's answer ("Reply: FA00014074000;" ... "RPRT 0"; replies with bytes above
+/// 0x7F come as "\0x49\0x43..."). So the rest of the program sees plain CAT, as from a
+/// COM port. PTT uses Hamlib's own T command, which is answered at once.
+struct HamlibLink {
+    sock: std::net::TcpStream,
+    /// Commands waiting to be sent, each a whole rigctld line without the newline
+    queue: std::collections::VecDeque<String>,
+    in_flight: usize,
+    /// rigctld output not yet split into lines (bytes as Latin-1 chars)
+    text: String,
+    /// The radio's reply bytes, ready for read()
+    out: std::collections::VecDeque<u8>,
+    last_heard: Instant,
+    dead: bool,
+}
+
+impl HamlibLink {
+    fn connect(host: &str, port: u16) -> Option<Self> {
+        use std::net::ToSocketAddrs;
+        let addr = (host, port).to_socket_addrs().ok()?.next()?;
+        let sock = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
+        let _ = sock.set_nodelay(true);
+        sock.set_read_timeout(Some(Duration::from_millis(10))).ok()?;
+        Some(HamlibLink {
+            sock,
+            queue: std::collections::VecDeque::new(),
+            in_flight: 0,
+            text: String::new(),
+            out: std::collections::VecDeque::new(),
+            last_heard: Instant::now(),
+            dead: false,
+        })
+    }
+
+    fn send_queued(&mut self) -> std::io::Result<()> {
+        if self.in_flight > 0 && self.last_heard.elapsed() >= HAMLIB_STALL {
+            self.in_flight = 0;
+        }
+        while self.in_flight < HAMLIB_IN_FLIGHT {
+            let Some(line) = self.queue.pop_front() else { break };
+            if self.in_flight == 0 {
+                self.last_heard = Instant::now();
+            }
+            let mut bytes: Vec<u8> = line.chars().map(|c| c as u8).collect();
+            bytes.push(b'\n');
+            if let Err(e) = self.sock.write_all(&bytes) {
+                self.dead = true;
+                return Err(e);
+            }
+            self.in_flight += 1;
+        }
+        Ok(())
+    }
+
+    /// Take complete lines of rigctld output apart
+    fn take_lines(&mut self) {
+        while let Some(i) = self.text.find('\n') {
+            let raw: String = self.text.drain(..=i).collect();
+            let line: String = raw.chars().filter(|&c| c != '\r' && c != '\0' && c != '\n').collect();
+            if let Some(rest) = line.strip_prefix("Reply: ") {
+                let (data, done) = match rest.find("RPRT") {
+                    Some(k) => (&rest[..k], true),
+                    None => (rest, false),
+                };
+                if data.starts_with("\\0x") {
+                    // Bytes above 0x7F: "\0x49\0x43\0xC0...\0x3B\0x0D 9"
+                    let hex = data.split(' ').next().unwrap_or("");
+                    for h in hex.split("\\0x").filter(|h| !h.is_empty()) {
+                        if let Ok(b) = u8::from_str_radix(h, 16) {
+                            if b != b'\r' && b != b'\n' {
+                                self.out.push_back(b);
+                            }
+                        }
+                    }
+                } else {
+                    self.out.extend(data.chars().map(|c| c as u8));
+                }
+                if done {
+                    self.in_flight = self.in_flight.saturating_sub(1);
+                }
+            } else if line.starts_with("RPRT") {
+                self.in_flight = self.in_flight.saturating_sub(1);
+            }
+            // Anything else is rigctld repeating the command ("send_cmd: FA;", "set_ptt: 1")
+        }
+    }
+}
+
+impl Read for HamlibLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.send_queued()?;
+        if self.out.is_empty() {
+            let mut tmp = [0u8; 1024];
+            match self.sock.read(&mut tmp) {
+                Ok(0) => {
+                    self.dead = true;
+                    return Err(std::io::ErrorKind::ConnectionAborted.into());
+                }
+                Ok(n) => {
+                    self.last_heard = Instant::now();
+                    self.text.extend(tmp[..n].iter().map(|&b| b as char));
+                    self.take_lines();
+                    self.send_queued()?;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Err(std::io::ErrorKind::TimedOut.into());
+                }
+                Err(e) => {
+                    self.dead = true;
+                    return Err(e);
+                }
+            }
+        }
+        let n = buf.len().min(self.out.len());
+        for (i, b) in self.out.drain(..n).enumerate() {
+            buf[i] = b;
+        }
+        Ok(n)
+    }
+}
+
+impl Write for HamlibLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.dead {
+            return Err(std::io::ErrorKind::ConnectionAborted.into());
+        }
+        let text: String = buf.iter().map(|&b| b as char).collect();
+        for cmd in text.split_inclusive(';') {
+            let cmd = cmd.trim_matches(|c| c == '\r' || c == '\n');
+            if cmd.is_empty() || cmd == ";" {
+                continue;
+            }
+            match cmd {
+                // PTT ahead of anything waiting, through Hamlib's own (fast) PTT command
+                "TX;" => self.queue.push_front("+T 1".to_string()),
+                "RX;" => self.queue.push_front("+T 0".to_string()),
+                _ => self.queue.push_back(format!("+w {}", cmd)),
+            }
+        }
+        self.send_queued()?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CatPort for HamlibLink {
+    fn backlog(&self) -> usize {
+        self.queue.len() + self.in_flight
+    }
+}
+
+/// Open the radio's connection. A COM port gets DTR / RTS off (on the K3 they can key
+/// the transmitter).
+fn open_link(target: &CatTarget) -> Option<Box<dyn CatPort>> {
+    match target {
+        CatTarget::Serial { port, rate } => {
+            let mut p = serialport::new(port, *rate)
+                .timeout(Duration::from_millis(10))
+                .open()
+                .ok()?;
+            let _ = p.write_data_terminal_ready(false);
+            let _ = p.write_request_to_send(false);
+            Some(Box::new(SerialLink(p)))
+        }
+        CatTarget::Hamlib { host, port } => {
+            HamlibLink::connect(host, *port).map(|l| Box::new(l) as Box<dyn CatPort>)
+        }
+    }
+}
+
 pub enum SerialCmd {
     Write(String),
-    Reconnect(String, u32),
+    Reconnect(CatTarget),
     /// Wait (ms) before the next command, e.g. the K3 needs time to settle after a band change
     Pause(u64),
     /// Send nothing, but switch to fast polling for a while (e.g. a KAT500 tune is starting)
@@ -301,8 +528,7 @@ pub fn band_default_hz(band_id: u8) -> i64 {
 
 #[allow(clippy::too_many_arguments)]
 pub fn serial_worker(
-    mut port_name: String,
-    mut baud_rate: u32,
+    mut target: CatTarget,
     rx: Receiver<SerialCmd>,
     rig_state: Arc<Mutex<RigState>>,
     cw_decode_active: Arc<AtomicBool>,
@@ -356,13 +582,8 @@ pub fn serial_worker(
     // KX3 power output, tenths of a watt
     let re_po = Regex::new(r"^PO(\d{3});").unwrap();
 
-    let open_port = |name: &str, rate: u32, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn SerialPort>> {
-        let mut p = serialport::new(name, rate)
-            .timeout(Duration::from_millis(10))
-            .open()
-            .ok()?;
-        let _ = p.write_data_terminal_ready(false);
-        let _ = p.write_request_to_send(false);
+    let open_port = |target: &CatTarget, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn CatPort>> {
+        let mut p = open_link(target)?;
         // Disable unsolicited K3 terminal text streaming (TT0;) on startup
         let mut init_cmd = b"TT0;".to_vec();
         if p3 {
@@ -383,8 +604,7 @@ pub fn serial_worker(
     };
 
     let mut port = open_port(
-        &port_name,
-        baud_rate,
+        &target,
         cw_decode_active.load(Ordering::Relaxed),
         p3_active.load(Ordering::Relaxed),
         lcd_active.load(Ordering::Relaxed),
@@ -393,9 +613,9 @@ pub fn serial_worker(
         let mut st = rig_state.lock().unwrap();
         st.connected = port.is_some();
         st.status_msg = if port.is_some() {
-            format!("CAT: {}", port_name)
+            format!("CAT: {}", target.label())
         } else {
-            format!("CAT Offline ({})", port_name)
+            format!("CAT Offline ({})", target.label())
         };
     }
 
@@ -480,13 +700,11 @@ pub fn serial_worker(
                 SerialCmd::Wake => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                 }
-                SerialCmd::Reconnect(new_port, new_rate) => {
-                    port_name = new_port;
-                    baud_rate = new_rate;
+                SerialCmd::Reconnect(new_target) => {
+                    target = new_target;
                     read_buf.clear();
                     port = open_port(
-                        &port_name,
-                        baud_rate,
+                        &target,
                         cw_decode_active.load(Ordering::Relaxed),
                         p3_active.load(Ordering::Relaxed),
                         lcd_active.load(Ordering::Relaxed),
@@ -494,9 +712,9 @@ pub fn serial_worker(
                     let mut st = rig_state.lock().unwrap();
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
-                        format!("CAT: {}", port_name)
+                        format!("CAT: {}", target.label())
                     } else {
-                        format!("CAT Offline ({})", port_name)
+                        format!("CAT Offline ({})", target.label())
                     };
                 }
             }
@@ -505,8 +723,7 @@ pub fn serial_worker(
         if port.is_none() && last_reconnect_try.elapsed() >= Duration::from_secs(3) {
             last_reconnect_try = Instant::now();
             port = open_port(
-                &port_name,
-                baud_rate,
+                &target,
                 cw_decode_active.load(Ordering::Relaxed),
                 p3_active.load(Ordering::Relaxed),
                 lcd_active.load(Ordering::Relaxed),
@@ -514,7 +731,7 @@ pub fn serial_worker(
             let mut st = rig_state.lock().unwrap();
             st.connected = port.is_some();
             if port.is_some() {
-                st.status_msg = format!("CAT: {}", port_name);
+                st.status_msg = format!("CAT: {}", target.label());
                 active_until = Instant::now() + ACTIVE_HOLD;
             }
         }
@@ -838,7 +1055,9 @@ pub fn serial_worker(
             // While the K3 settles after a band change, or just after a PTT change, send no
             // polls at all
             let ptt_held = Instant::now() < ptt_hold_until;
-            let quiet = Instant::now() < quiet_until || ptt_held;
+            // A Hamlib server still working through earlier commands: no new polls
+            let link_busy = p.backlog() > 2;
+            let quiet = Instant::now() < quiet_until || ptt_held || link_busy;
             if last_status_log.elapsed() >= Duration::from_secs(2) {
                 last_status_log = Instant::now();
                 cat_log("--", &format!(
@@ -905,7 +1124,7 @@ pub fn serial_worker(
                         port = None;
                         let mut st = rig_state.lock().unwrap();
                         st.connected = false;
-                        st.status_msg = format!("CAT Lost ({})", port_name);
+                        st.status_msg = format!("CAT Lost ({})", target.label());
                         continue;
                     }
                 }
@@ -920,7 +1139,7 @@ pub fn serial_worker(
                         port = None;
                         let mut st = rig_state.lock().unwrap();
                         st.connected = false;
-                        st.status_msg = format!("CAT Lost ({})", port_name);
+                        st.status_msg = format!("CAT Lost ({})", target.label());
                         continue;
                     }
                 }
@@ -977,7 +1196,7 @@ pub fn serial_worker(
                     port = None;
                     let mut st = rig_state.lock().unwrap();
                     st.connected = false;
-                    st.status_msg = format!("CAT Lost ({})", port_name);
+                    st.status_msg = format!("CAT Lost ({})", target.label());
                 }
             }
         }
@@ -987,5 +1206,64 @@ pub fn serial_worker(
         }
 
         thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+
+    /// A stand-in rigctld that answers the way Hamlib 4.7.2 does
+    #[test]
+    fn hamlib_link_unwraps_rigctld_replies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut w = sock.try_clone().unwrap();
+            let mut got = Vec::new();
+            for line in std::io::BufReader::new(sock).split(b'\n') {
+                let line = line.unwrap();
+                let reply: Vec<u8> = match &line[..] {
+                    b"+w FA;" => b"send_cmd: FA;\nReply: FA00014074000;\r\x00RPRT 0\n".to_vec(),
+                    b"+w IC;" => b"send_cmd: IC;\nReply: \\0x49\\0x43\\0xC0\\0xC1\\0x80\\0x81\\0x82\\0x3B\\0x0D 9\nRPRT 0\n".to_vec(),
+                    b"+T 1" => b"set_ptt: 1\nRPRT 0\n".to_vec(),
+                    // a SET: the radio sends nothing back
+                    b"+w SWT11;" => b"send_cmd: SWT11;\nReply: RPRT 0\n".to_vec(),
+                    b"+w IS 9999;" => b"send_cmd: IS 9999;\nRPRT 0\n".to_vec(),
+                    _ => b"RPRT -1\n".to_vec(),
+                };
+                got.push(String::from_utf8_lossy(&line).to_string());
+                w.write_all(&reply).unwrap();
+                if got.len() == 5 {
+                    break;
+                }
+            }
+            got
+        });
+
+        let mut link = HamlibLink::connect("127.0.0.1", port).unwrap();
+        link.write_all(b"FA;IC;SWT11;IS 9999;").unwrap();
+        link.write_all(b"TX;").unwrap();
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(3) {
+            let mut buf = [0u8; 256];
+            if let Ok(n) = link.read(&mut buf) {
+                out.extend_from_slice(&buf[..n]);
+            }
+            if link.backlog() == 0 && out.len() >= 22 {
+                break;
+            }
+        }
+        let sent = server.join().unwrap();
+        // TX jumps ahead of what had not been sent yet (3 in flight before it)
+        assert_eq!(sent, ["+w FA;", "+w IC;", "+w SWT11;", "+T 1", "+w IS 9999;"]);
+        assert_eq!(
+            out,
+            b"FA00014074000;IC\xC0\xC1\x80\x81\x82;".to_vec()
+        );
+        assert_eq!(link.backlog(), 0);
     }
 }
