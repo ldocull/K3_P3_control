@@ -424,6 +424,11 @@ pub fn serial_worker(
     let mut ptt_hold_until = Instant::now();
     let mut ptt_confirm = false;
     let mut last_status_log = Instant::now();
+    // VFO A's band as last read back from the radio (FA;). When it changes, VFO B is moved
+    // onto the same band: the KX3 cannot work cross-band, and A / B on different bands
+    // confuses band follow and A>B. Kept here (not in RigState) so a change a client has
+    // already written into RigState is still seen when the radio confirms it.
+    let mut fa_band_seen: Option<u8> = None;
 
     while running.load(Ordering::SeqCst) {
         // PTT goes straight out, ahead of anything queued (even while settling after a band
@@ -591,6 +596,19 @@ pub fn serial_worker(
                                 if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
                                     changed |= st.frequency != f;
                                     st.frequency = f;
+                                    let band = crate::rigctl::band_of_hz(f);
+                                    if band.is_some() && band != fa_band_seen {
+                                        let first = fa_band_seen.is_none();
+                                        fa_band_seen = band;
+                                        // Not at start-up: only when A actually changes band
+                                        if !first && crate::rigctl::band_of_hz(st.frequency_b) != band {
+                                            st.frequency_b = f;
+                                            pending.push_back(SerialCmd::Write(format!(
+                                                "FB000{:08};FB;BN$;",
+                                                f
+                                            )));
+                                        }
+                                    }
                                 }
                             }
                         } else if let Some(m) = re_fb.find(&msg) {
