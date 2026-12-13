@@ -517,6 +517,20 @@ near 20.6 MHz from folding onto the display.
     line says if the tuner is not answering.
   - **Log KAT500 traffic** writes every line sent and received to `kat500_log.txt`, next
     to `station_config.json`.
+- **AMP**: a **Xiegu GPA100** amplifier over its built-in Bluetooth follows VFO A's band
+  (the same link as [GPA100 Server](https://github.com/ldocull/gpa100_server), built in).
+  Link it once in **Setup**, under **Amplifier**:
+  1. On the amp, turn Bluetooth on (short-press **BT**) and set its channel to
+     **BLUETOOTH** (in **[A]** automatic mode, long-press **AUTO**, pick BLUETOOTH, **OK**,
+     **EXIT**). Disconnect GPA100 Server, an IC-705 or any phone app from it: the amp
+     takes one Bluetooth connection at a time.
+  2. Click **Scan**. The amp shows in **bold** as `XG_GPA100`. Click **Connect**.
+
+  The **AMP** button then turns the link on and off: green when linked, amber while
+  connecting. The app sends VFO A's frequency at once on a band change, and at most
+  twice a second while tuning. **PTT over Bluetooth** also sends TX on and off; it
+  arrives a little after the radio keys, so for digital modes and anything timing
+  critical wire the amp's **KEY** jack to the radio's PTT output and leave it off.
 - **Stay on Top**, and a **Light / Dark** theme.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
@@ -662,7 +676,7 @@ The program ends up in `target\release\`. You can also run `make.bat`.
 On Linux, first install the build packages (Debian / Ubuntu names):
 
 ```
-sudo apt install build-essential pkg-config libasound2-dev libudev-dev libssl-dev
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev libssl-dev libdbus-1-dev
 cargo build --release
 ```
 
@@ -736,6 +750,8 @@ src/
   meters.rs     Analog S / power / SWR meters and peak hold
   widgets.rs    VFO cards and buttons
   station.rs    Antenna switch and KAT500 pop-out window
+  amp.rs        Xiegu GPA100 amplifier over Bluetooth LE (from gpa100_server)
+  civ.rs        CI-V framing for the GPA100 (IC-705 emulation, from gpa100_server)
   rigctl.rs     Hamlib-compatible network server
   n3fjp.rs      N3FJP logger link
   spots.rs      DX spot list, filters and the flags on the panadapter

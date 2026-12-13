@@ -6,6 +6,8 @@
 */
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod amp;
+mod civ;
 mod comms;
 mod config;
 mod cw;
@@ -199,6 +201,15 @@ fn spot_mode(spot: &spots::Spot) -> String {
     }
 }
 
+
+/// A coloured status dot and its text, wrapped to the column: a long error (such as a
+/// port already in use) must not widen the window.
+fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.colored_label(color, "●");
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
 fn queue_cat(cmds: &mut Vec<SerialCmd>, settle: &mut bool, text: String, changes_band: bool) {
     if *settle {
         cmds.push(SerialCmd::Pause(500));
@@ -335,6 +346,8 @@ struct ElecraftP3App {
     lock_b: bool,
     // WR9R antenna switch + KAT500 tuner pop-out window
     station: station::StationPanel,
+    // Xiegu GPA100 amplifier over Bluetooth (AMP button; set up in Setup)
+    amp: amp::Amp,
     // Setup window (serial / video settings + optional Hamlib server)
     setup_open: bool,
     rigctl: rigctl::RigctlServer,
@@ -423,6 +436,7 @@ impl ElecraftP3App {
             .collect();
 
         let available_cameras = detect_cameras();
+        let amp_ptt_ble = config.amp_ptt_ble;
 
         // Spawn Serial CAT + K3 Meter Background Thread
         let rig_clone = Arc::clone(&rig_state);
@@ -524,6 +538,7 @@ impl ElecraftP3App {
             lock_a: false,
             lock_b: false,
             station: station::StationPanel::new(Arc::clone(&running)),
+            amp: amp::Amp::new(amp_ptt_ble),
             setup_open: false,
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
@@ -560,6 +575,11 @@ impl ElecraftP3App {
             min_win_h_sent: 0.0,
             running,
         };
+        if app.config.amp_enabled {
+            if let Some(addr) = app.config.amp_address.clone() {
+                app.amp.connect(&addr);
+            }
+        }
         if app.config.hamlib_enabled {
             app.start_rigctl();
         }
@@ -1149,6 +1169,134 @@ impl ElecraftP3App {
         }
     }
 
+    /// Setup: link the Xiegu GPA100 over Bluetooth, and choose PTT over Bluetooth
+    fn amp_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Amplifier: Xiegu GPA100 (Bluetooth, optional)").strong());
+        ui.label(
+            egui::RichText::new(
+                "With AMP on (next to Antennas), the amp follows VFO A's band. On the amp: \
+                 Bluetooth on (BT) and its channel set to BLUETOOTH. It takes one Bluetooth \
+                 connection at a time, so disconnect GPA100-Server or any other app from it first.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+
+        let link = self.amp.link();
+        let color = if self.amp.is_ready() {
+            egui::Color32::from_rgb(60, 190, 110)
+        } else if matches!(link, amp::AmpLink::Idle | amp::AmpLink::NoAdapter(_)) {
+            egui::Color32::GRAY
+        } else {
+            egui::Color32::from_rgb(230, 170, 40)
+        };
+        status_line(ui, color, &self.amp.status_text());
+
+        let scanning = link == amp::AmpLink::Scanning;
+        let busy = matches!(
+            link,
+            amp::AmpLink::Connecting(_) | amp::AmpLink::Connected(_) | amp::AmpLink::Retrying(_)
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!scanning && !busy, egui::Button::new("Scan"))
+                .on_hover_text("Look for Bluetooth devices for about 6 seconds")
+                .on_disabled_hover_text("Disconnect the amp before scanning")
+                .clicked()
+            {
+                self.amp.scan();
+            }
+            if busy && ui.button("Disconnect").clicked() {
+                self.amp.disconnect();
+                self.config.amp_enabled = false;
+                self.config.save();
+            }
+        });
+
+        // Devices found by the last scan; a likely GPA100 (XG_GPA100) in bold, first
+        let devices = self.amp.devices();
+        for d in &devices {
+            ui.horizontal(|ui| {
+                let name = d.name.clone().unwrap_or_else(|| "(no name)".to_string());
+                let mut text = egui::RichText::new(format!(
+                    "{}  {}{}",
+                    name,
+                    d.address,
+                    d.rssi.map(|r| format!("  {} dBm", r)).unwrap_or_default()
+                ));
+                if d.likely_amp {
+                    text = text.strong();
+                }
+                ui.label(text);
+                if ui.add_enabled(!scanning, egui::Button::new("Connect")).clicked() {
+                    self.config.amp_address = Some(d.address.clone());
+                    self.config.amp_enabled = true;
+                    self.config.save();
+                    self.amp.connect(&d.address);
+                }
+            });
+        }
+
+        if let Some(addr) = self.config.amp_address.clone() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Linked amp: {}", addr));
+                if ui
+                    .small_button("Forget")
+                    .on_hover_text("Disconnect, and stop reconnecting to this amp")
+                    .clicked()
+                {
+                    self.amp.disconnect();
+                    self.config.amp_address = None;
+                    self.config.amp_enabled = false;
+                    self.config.save();
+                }
+            });
+        } else if devices.is_empty() {
+            ui.label(
+                egui::RichText::new("No amp linked: click Scan, then Connect next to XG_GPA100.")
+                    .small()
+                    .weak(),
+            );
+        }
+
+        ui.add_space(4.0);
+        if ui
+            .checkbox(&mut self.config.amp_ptt_ble, "PTT over Bluetooth (amp keys with TX)")
+            .changed()
+        {
+            self.amp.set_report_ptt(self.config.amp_ptt_ble);
+            self.config.save();
+        }
+        ui.label(
+            egui::RichText::new(
+                "Bluetooth PTT arrives a little after the radio keys, so the amp's relays can \
+                 switch with RF present. For digital modes and anything timing critical, wire \
+                 the amp's KEY jack to the radio's PTT output and leave this off.",
+            )
+            .small()
+            .weak(),
+        );
+
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Amplifier activity log")
+            .default_open(false)
+            .show(ui, |ui| {
+                if ui.small_button("Clear").clicked() {
+                    self.amp.clear_log();
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("amp_log_scroll")
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in self.amp.log_lines() {
+                            ui.label(egui::RichText::new(line).monospace().size(11.0));
+                        }
+                    });
+            });
+    }
+
     /// Setup window: radio serial port, video source and the optional Hamlib server.
     fn show_setup_window(&mut self, ctx: &egui::Context) {
         if !self.setup_open {
@@ -1532,9 +1680,11 @@ impl ElecraftP3App {
                                         }
                                         Some(lv) => {
                                             ui.vertical(|ui| {
+                                                // Narrow: a long line here would widen the window
+                                                ui.set_max_width(240.0);
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "Left (I) {:.0} dBFS   Right (Q) {:.0} dBFS   correlation {:+.2}",
+                                                        "Left (I)    {:.0} dBFS\nRight (Q)   {:.0} dBFS\nCorrelation {:+.2}",
                                                         lv.i_db, lv.q_db, lv.corr
                                                     ))
                                                     .small()
@@ -1547,9 +1697,12 @@ impl ElecraftP3App {
                                                      cable), and no trim can remove the mirror images.",
                                                 );
                                                 match lv.problem() {
-                                                    Some(pr) => ui.colored_label(
-                                                        egui::Color32::from_rgb(230, 150, 40),
-                                                        format!("⚠ {}", pr),
+                                                    Some(pr) => ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("⚠ {}", pr))
+                                                                .color(egui::Color32::from_rgb(230, 150, 40)),
+                                                        )
+                                                        .wrap(),
                                                     ),
                                                     None => ui.colored_label(
                                                         egui::Color32::from_rgb(50, 205, 50),
@@ -1658,6 +1811,93 @@ impl ElecraftP3App {
                                 .send(SerialCmd::Reconnect(self.config.cat_target()));
                         }
 
+                        // N3FJP under Radio and video; narrow, so its text (and the
+                        // separator) cannot widen the window
+                        ui.add_space(8.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(380.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            // ---- N3FJP logger link (N3FJP TCP API) ----
+                            ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
+                            ui.label(
+                                egui::RichText::new(
+                                    "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
+                                     click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
+                                     its rig interface set to None.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(4.0);
+
+                            let mut link_on = self.n3fjp.is_running();
+                            if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
+                                self.config.n3fjp_enabled = link_on;
+                                if link_on {
+                                    self.start_n3fjp();
+                                } else {
+                                    self.shutdown_n3fjp();
+                                }
+                                self.config.save();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Host:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.n3fjp_host)
+                                        .desired_width(110.0),
+                                );
+                                ui.label("Port:");
+                                ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
+                            });
+                            if self.n3fjp.is_running()
+                                && ui.button("Apply host / port (reconnects)").clicked()
+                            {
+                                self.start_n3fjp();
+                                self.config.save();
+                            }
+
+                            ui.add_space(4.0);
+                            let n3_color = if self.n3fjp.is_connected() {
+                                egui::Color32::from_rgb(60, 190, 110)
+                            } else if self.n3fjp.is_running() {
+                                egui::Color32::from_rgb(230, 170, 40)
+                            } else {
+                                egui::Color32::GRAY
+                            };
+                            status_line(ui, n3_color, &self.n3fjp.status());
+
+                            // DX spots: N3FJP is one of several feeds, set up in their own window
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("DX spot feeds & filters…").clicked() {
+                                    self.spot_settings_open = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new("N3FJP activity log")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    if ui.small_button("Clear").clicked() {
+                                        self.n3fjp.clear_log();
+                                    }
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("n3fjp_log_scroll")
+                                        .max_height(140.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for line in self.n3fjp.log_lines() {
+                                                ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                            }
+                                        });
+                                });
+                        });
                     });
                     // A divider only as tall as the columns (ui.separator() here would
                     // stretch the window to the full height available)
@@ -1726,14 +1966,12 @@ impl ElecraftP3App {
                         } else {
                             egui::Color32::GRAY
                         };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(color, "●");
-                            ui.label(format!(
-                                "{}   |   clients: {}",
-                                status,
-                                self.rigctl.client_count()
-                            ));
-                        });
+                        let status = if ok {
+                            format!("{}   |   clients: {}", status, self.rigctl.client_count())
+                        } else {
+                            status
+                        };
+                        status_line(ui, color, &status);
                         ui.label(
                             egui::RichText::new(format!(
                                 "WSJT-X: Settings > Radio > Rig = \"Hamlib NET rigctl\", \
@@ -1761,92 +1999,10 @@ impl ElecraftP3App {
                                     });
                             });
 
-                        ui.add_space(8.0);
+                        ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-
-                        // ---- N3FJP logger link (N3FJP TCP API) ----
-                        ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
-                        ui.label(
-                            egui::RichText::new(
-                                "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
-                                 click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
-                                 its rig interface set to None.",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                        ui.add_space(4.0);
-
-                        let mut link_on = self.n3fjp.is_running();
-                        if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
-                            self.config.n3fjp_enabled = link_on;
-                            if link_on {
-                                self.start_n3fjp();
-                            } else {
-                                self.shutdown_n3fjp();
-                            }
-                            self.config.save();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Host:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.n3fjp_host)
-                                    .desired_width(110.0),
-                            );
-                            ui.label("Port:");
-                            ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
-                        });
-                        if self.n3fjp.is_running()
-                            && ui.button("Apply host / port (reconnects)").clicked()
-                        {
-                            self.start_n3fjp();
-                            self.config.save();
-                        }
-
-                        ui.add_space(4.0);
-                        let n3_color = if self.n3fjp.is_connected() {
-                            egui::Color32::from_rgb(60, 190, 110)
-                        } else if self.n3fjp.is_running() {
-                            egui::Color32::from_rgb(230, 170, 40)
-                        } else {
-                            egui::Color32::GRAY
-                        };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(n3_color, "●");
-                            ui.label(self.n3fjp.status());
-                        });
-
-                        // DX spots: N3FJP is one of several feeds, set up in their own window
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("DX spot feeds & filters…").clicked() {
-                                self.spot_settings_open = true;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
-                                    .small()
-                                    .weak(),
-                            );
-                        });
-
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new("N3FJP activity log")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                if ui.small_button("Clear").clicked() {
-                                    self.n3fjp.clear_log();
-                                }
-                                egui::ScrollArea::vertical()
-                                    .id_salt("n3fjp_log_scroll")
-                                    .max_height(140.0)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        for line in self.n3fjp.log_lines() {
-                                            ui.label(egui::RichText::new(line).monospace().size(11.0));
-                                        }
-                                    });
-                            });
+                        self.amp_setup(ui);
                     });
                     let top = right.response.rect.top();
                     let bottom = right.response.rect.bottom().max(ui.min_rect().bottom());
@@ -4667,6 +4823,43 @@ impl eframe::App for ElecraftP3App {
                     {
                         self.station.toggle();
                     }
+
+                    // GPA100 amplifier: on = follow VFO A's band over Bluetooth. Green when
+                    // linked, amber while connecting.
+                    let amp_on = self.config.amp_enabled;
+                    let mut amp_text = egui::RichText::new(" AMP ");
+                    if amp_on {
+                        amp_text = amp_text.color(if self.amp.is_ready() {
+                            egui::Color32::from_rgb(60, 190, 110)
+                        } else {
+                            egui::Color32::from_rgb(230, 170, 40)
+                        });
+                    }
+                    let amp_tip = match &self.config.amp_address {
+                        None => "Xiegu GPA100 amplifier over Bluetooth: link it in Setup first"
+                            .to_string(),
+                        Some(_) if amp_on => format!(
+                            "Xiegu GPA100: {}{}",
+                            self.amp.status_text(),
+                            if self.config.amp_ptt_ble { " (PTT over Bluetooth)" } else { "" }
+                        ),
+                        Some(_) => "Xiegu GPA100: off. Click to follow VFO A's band".to_string(),
+                    };
+                    if ui.selectable_label(amp_on, amp_text).on_hover_text(amp_tip).clicked() {
+                        match self.config.amp_address.clone() {
+                            // Nothing linked yet: the amp is set up in Setup
+                            None => self.setup_open = true,
+                            Some(addr) => {
+                                self.config.amp_enabled = !amp_on;
+                                if self.config.amp_enabled {
+                                    self.amp.connect(&addr);
+                                } else {
+                                    self.amp.disconnect();
+                                }
+                                self.config.save();
+                            }
+                        }
+                    }
                 });
             });
             ui.add_space(4.0);
@@ -5490,6 +5683,9 @@ impl eframe::App for ElecraftP3App {
         self.station.follow_band(k3_band, vfo_a);
         // ...and send it VFO A (kHz) once the VFO settles
         self.station.follow_freq(vfo_a);
+        // GPA100: VFO A for its band, and the TX state (sent only with PTT over Bluetooth)
+        let is_tx = self.rig_state.lock().map_or(false, |st| st.connected && st.is_tx);
+        self.amp.feed(vfo_a, is_tx);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
         if self.station.is_tuning() {
             let _ = self.serial_tx.send(SerialCmd::Wake);

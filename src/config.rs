@@ -58,6 +58,14 @@ pub struct AppConfig {
     pub rigctld_host: String,
     #[serde(default = "default_hamlib_port")]
     pub rigctld_port: u16,
+    // Xiegu GPA100 amplifier over Bluetooth: follows VFO A's band while amp_enabled (the
+    // AMP button), and keys with the radio over Bluetooth if amp_ptt_ble
+    #[serde(default)]
+    pub amp_enabled: bool,
+    #[serde(default)]
+    pub amp_address: Option<String>,
+    #[serde(default)]
+    pub amp_ptt_ble: bool,
     // Optional link to N3FJP's TCP API (N3FJP is the server; this app connects to it).
     #[serde(default)]
     pub n3fjp_enabled: bool,
@@ -346,6 +354,9 @@ impl Default for AppConfig {
             cat_link: CatLink::default(),
             rigctld_host: default_rigctld_host(),
             rigctld_port: default_hamlib_port(),
+            amp_enabled: false,
+            amp_address: None,
+            amp_ptt_ble: false,
             n3fjp_enabled: false,
             n3fjp_host: default_n3fjp_host(),
             n3fjp_port: default_n3fjp_port(),
