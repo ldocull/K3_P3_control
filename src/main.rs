@@ -1811,6 +1811,93 @@ impl ElecraftP3App {
                                 .send(SerialCmd::Reconnect(self.config.cat_target()));
                         }
 
+                        // N3FJP under Radio and video; narrow, so its text (and the
+                        // separator) cannot widen the window
+                        ui.add_space(8.0);
+                        ui.scope(|ui| {
+                            ui.set_max_width(380.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                            // ---- N3FJP logger link (N3FJP TCP API) ----
+                            ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
+                            ui.label(
+                                egui::RichText::new(
+                                    "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
+                                     click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
+                                     its rig interface set to None.",
+                                )
+                                .small()
+                                .weak(),
+                            );
+                            ui.add_space(4.0);
+
+                            let mut link_on = self.n3fjp.is_running();
+                            if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
+                                self.config.n3fjp_enabled = link_on;
+                                if link_on {
+                                    self.start_n3fjp();
+                                } else {
+                                    self.shutdown_n3fjp();
+                                }
+                                self.config.save();
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Host:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.config.n3fjp_host)
+                                        .desired_width(110.0),
+                                );
+                                ui.label("Port:");
+                                ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
+                            });
+                            if self.n3fjp.is_running()
+                                && ui.button("Apply host / port (reconnects)").clicked()
+                            {
+                                self.start_n3fjp();
+                                self.config.save();
+                            }
+
+                            ui.add_space(4.0);
+                            let n3_color = if self.n3fjp.is_connected() {
+                                egui::Color32::from_rgb(60, 190, 110)
+                            } else if self.n3fjp.is_running() {
+                                egui::Color32::from_rgb(230, 170, 40)
+                            } else {
+                                egui::Color32::GRAY
+                            };
+                            status_line(ui, n3_color, &self.n3fjp.status());
+
+                            // DX spots: N3FJP is one of several feeds, set up in their own window
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("DX spot feeds & filters…").clicked() {
+                                    self.spot_settings_open = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
+                                        .small()
+                                        .weak(),
+                                );
+                            });
+
+                            ui.add_space(4.0);
+                            egui::CollapsingHeader::new("N3FJP activity log")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    if ui.small_button("Clear").clicked() {
+                                        self.n3fjp.clear_log();
+                                    }
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("n3fjp_log_scroll")
+                                        .max_height(140.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for line in self.n3fjp.log_lines() {
+                                                ui.label(egui::RichText::new(line).monospace().size(11.0));
+                                            }
+                                        });
+                                });
+                        });
                     });
                     // A divider only as tall as the columns (ui.separator() here would
                     // stretch the window to the full height available)
@@ -1907,90 +1994,6 @@ impl ElecraftP3App {
                                     .stick_to_bottom(true)
                                     .show(ui, |ui| {
                                         for line in self.rigctl.log_lines() {
-                                            ui.label(egui::RichText::new(line).monospace().size(11.0));
-                                        }
-                                    });
-                            });
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-
-                        // ---- N3FJP logger link (N3FJP TCP API) ----
-                        ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
-                        ui.label(
-                            egui::RichText::new(
-                                "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
-                                 click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
-                                 its rig interface set to None.",
-                            )
-                            .small()
-                            .weak(),
-                        );
-                        ui.add_space(4.0);
-
-                        let mut link_on = self.n3fjp.is_running();
-                        if ui.checkbox(&mut link_on, "Enable N3FJP link").changed() {
-                            self.config.n3fjp_enabled = link_on;
-                            if link_on {
-                                self.start_n3fjp();
-                            } else {
-                                self.shutdown_n3fjp();
-                            }
-                            self.config.save();
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Host:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.config.n3fjp_host)
-                                    .desired_width(110.0),
-                            );
-                            ui.label("Port:");
-                            ui.add(egui::DragValue::new(&mut self.config.n3fjp_port).range(1..=65535));
-                        });
-                        if self.n3fjp.is_running()
-                            && ui.button("Apply host / port (reconnects)").clicked()
-                        {
-                            self.start_n3fjp();
-                            self.config.save();
-                        }
-
-                        ui.add_space(4.0);
-                        let n3_color = if self.n3fjp.is_connected() {
-                            egui::Color32::from_rgb(60, 190, 110)
-                        } else if self.n3fjp.is_running() {
-                            egui::Color32::from_rgb(230, 170, 40)
-                        } else {
-                            egui::Color32::GRAY
-                        };
-                        status_line(ui, n3_color, &self.n3fjp.status());
-
-                        // DX spots: N3FJP is one of several feeds, set up in their own window
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.button("DX spot feeds & filters…").clicked() {
-                                self.spot_settings_open = true;
-                            }
-                            ui.label(
-                                egui::RichText::new(format!("{} spot(s) held", self.spots.len()))
-                                    .small()
-                                    .weak(),
-                            );
-                        });
-
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new("N3FJP activity log")
-                            .default_open(false)
-                            .show(ui, |ui| {
-                                if ui.small_button("Clear").clicked() {
-                                    self.n3fjp.clear_log();
-                                }
-                                egui::ScrollArea::vertical()
-                                    .id_salt("n3fjp_log_scroll")
-                                    .max_height(140.0)
-                                    .stick_to_bottom(true)
-                                    .show(ui, |ui| {
-                                        for line in self.n3fjp.log_lines() {
                                             ui.label(egui::RichText::new(line).monospace().size(11.0));
                                         }
                                     });
