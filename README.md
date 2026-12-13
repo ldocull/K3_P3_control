@@ -569,8 +569,8 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   drives the rotor, set the UDP Control **IP** to the network's broadcast address, e.g.
   `192.168.1.255` for a 192.168.1.x network. Every computer on the network then gets the
   position reports, so this app works on the rotator's computer and on any other at the
-  same time. On the other computers, set the host here to the rotator computer's address
-  (e.g. `192.168.1.67`). If a remote compass shows "no data", allow UDP 12000 in to
+  same time. On the other computers, set the host here to the rotator computer's own
+  address (e.g. `192.168.1.67`), not the broadcast address. If a remote compass shows "no data", allow UDP 12000 in to
   PstRotatorAz on the rotator computer and UDP 12001 in to this app on the remote one, in
   Windows Firewall.
 - In this app's **Setup**, under **Rotator** (below the amplifier): tick **Enable rotator

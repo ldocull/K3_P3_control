@@ -166,6 +166,9 @@ fn worker(
     })?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))
         .map_err(|e| e.to_string())?;
+    // So a broadcast host (e.g. 192.168.1.255) works too: Linux refuses to send to one
+    // without this ("Permission denied")
+    let _ = sock.set_broadcast(true);
     let mut target_addr = None;
     let mut last_poll = Instant::now() - POLL;
     let mut last_heard: Option<Instant> = None;

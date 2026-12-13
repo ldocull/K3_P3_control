@@ -1342,6 +1342,8 @@ impl ElecraftP3App {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            // Scrolls when taller than the screen (small laptop screens)
+            .vscroll(true)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 // Two columns: radio / panadapter on the left, the network links on the right,
@@ -2047,12 +2049,13 @@ impl ElecraftP3App {
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        self.amp_setup(ui);
+                        // The rotator above the amplifier, whose section is the taller one
+                        self.rotator_setup(ui);
 
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(4.0);
-                        self.rotator_setup(ui);
+                        self.amp_setup(ui);
                     });
                     let top = right.response.rect.top();
                     let bottom = right.response.rect.bottom().max(ui.min_rect().bottom());
