@@ -1,0 +1,386 @@
+//! The log line: N3FJP's QSO entry boxes mirrored under the panadapter / meters.
+//!
+//! N3FJP reports every change to its boxes (SETUPDATESTATE, see n3fjp.rs) and each edit
+//! here is written back with UPDATE, so both sides show the same QSO. Typing a call and
+//! leaving the Call box (Tab, Enter or a click) runs N3FJP's call lookup (CALLTAB), which
+//! fills in name, state, country and so on, and gives bearing, distance and continent.
+//!
+//! Keys in the line: Tab / Shift+Tab move right / left and wrap around, Enter logs the QSO,
+//! Esc clears every box (here and in N3FJP).
+
+use crate::n3fjp::N3fjpLink;
+use eframe::egui;
+use std::time::{Duration, Instant};
+
+/// Boxes N3FJP may use for the exchange (label, N3FJP control).
+pub const EXCH_BOXES: [(&str, &str); 10] = [
+    ("Serial #", "TXTENTRYSERIALNOR"),
+    ("Section", "TXTENTRYSECTION"),
+    ("Class", "TXTENTRYCLASS"),
+    ("Check", "TXTENTRYCHECK"),
+    ("SPC #", "TXTENTRYSPCNUM"),
+    ("Grid", "TXTENTRYGRID"),
+    ("Comments", "TXTENTRYCOMMENTS"),
+    ("Other 1", "TXTENTRYOTHER1"),
+    ("Other 2", "TXTENTRYOTHER2"),
+    ("Other 3", "TXTENTRYOTHER3"),
+];
+
+/// The three EXCH columns' boxes until changed: serial, check, section.
+pub const DEFAULT_EXCH_BOXES: [&str; 3] = ["TXTENTRYSERIALNOR", "TXTENTRYCHECK", "TXTENTRYSECTION"];
+
+struct Field {
+    label: &'static str,
+    /// N3FJP control; "" for an exchange column, whose box is chosen in the line.
+    control: &'static str,
+    width: f32,
+    upper: bool,
+    /// False: shown only (N3FJP fills it and asks that it is not written).
+    editable: bool,
+}
+
+const FIELDS: [Field; 12] = [
+    Field { label: "CALL", control: "TXTENTRYCALL", width: 92.0, upper: true, editable: true },
+    Field { label: "SENT", control: "TXTENTRYRSTS", width: 40.0, upper: true, editable: true },
+    Field { label: "REC", control: "TXTENTRYRSTR", width: 40.0, upper: true, editable: true },
+    Field { label: "EXCH", control: "", width: 64.0, upper: true, editable: true },
+    Field { label: "EXCH", control: "", width: 64.0, upper: true, editable: true },
+    Field { label: "EXCH", control: "", width: 64.0, upper: true, editable: true },
+    Field { label: "NAME", control: "TXTENTRYNAMER", width: 90.0, upper: false, editable: true },
+    Field { label: "STATE", control: "TXTENTRYSTATE", width: 40.0, upper: true, editable: true },
+    Field { label: "COUNTY", control: "TXTENTRYCOUNTYR", width: 90.0, upper: false, editable: true },
+    Field { label: "COUNTRY", control: "TXTENTRYCOUNTRYWORKED", width: 110.0, upper: false, editable: false },
+    Field { label: "MODE", control: "TXTENTRYMODE", width: 46.0, upper: true, editable: true },
+    Field { label: "POWER", control: "TXTENTRYPOWER", width: 46.0, upper: false, editable: true },
+];
+/// Text and boxes, relative to egui's normal sizes (for readability across the room).
+const SCALE: f32 = 1.3;
+const CALL: usize = 0;
+/// The first of the three exchange columns.
+const EXCH: usize = 3;
+const EXCH_N: usize = 3;
+/// Room kept at the end of the line for the call's bearing / distance / continent.
+const LOOKUP_W: f32 = 200.0;
+const N: usize = FIELDS.len();
+
+/// After a new call, wait this long for N3FJP's lookup before logging on Enter.
+const LOOKUP_WAIT: Duration = Duration::from_millis(500);
+/// Read every box again this long after a clear or a logged QSO, in case N3FJP did not
+/// report each box it emptied.
+const RESYNC_DELAY: Duration = Duration::from_millis(400);
+
+/// Ignore N3FJP's value for a box this long after it was edited here.
+const ECHO_HOLD: Duration = Duration::from_millis(600);
+
+/// What the line did this frame, for the app.
+#[derive(Default)]
+pub struct LineEvents {
+    /// Enter or Esc was used here: the app's own Enter / Esc handling must skip it.
+    pub took_key: bool,
+    /// Asked N3FJP to log the QSO.
+    pub logging: bool,
+    /// Cleared the entry.
+    pub cleared: bool,
+    /// An exchange column's box was changed (save the setting).
+    pub exch_changed: bool,
+}
+
+#[derive(Default)]
+pub struct LogLine {
+    vals: [String; N],
+    /// When the value shown was last taken from N3FJP (or written to it).
+    seen: [Option<Instant>; N],
+    /// When each box was last edited here: N3FJP's echoes of the keystrokes are ignored
+    /// for a moment after, so the text does not flicker.
+    edited: [Option<Instant>; N],
+    /// The call N3FJP last looked up (or was given with its lookup already run).
+    tabbed_call: String,
+    pending_enter: Option<Instant>,
+    resync_at: Option<Instant>,
+    was_connected: bool,
+    focus_to: Option<usize>,
+}
+
+fn field_id(i: usize) -> egui::Id {
+    egui::Id::new(("n3fjp_log_line", i))
+}
+
+impl LogLine {
+    fn control<'a>(&self, i: usize, exch: &'a [String; EXCH_N]) -> &'a str {
+        if (EXCH..EXCH + EXCH_N).contains(&i) {
+            &exch[i - EXCH]
+        } else {
+            FIELDS[i].control
+        }
+    }
+
+    /// Forget what is shown and read every box from N3FJP again shortly.
+    pub fn reset(&mut self) {
+        self.vals = Default::default();
+        self.seen = Default::default();
+        self.edited = Default::default();
+        self.tabbed_call.clear();
+        self.pending_enter = None;
+        self.resync_at = Some(Instant::now() + RESYNC_DELAY);
+    }
+
+    fn resync(&mut self, n3: &N3fjpLink, exch: &[String; EXCH_N]) {
+        let controls: Vec<&str> = (0..N).map(|i| self.control(i, exch)).collect();
+        n3.request_fields(&controls);
+    }
+
+    fn enter(&mut self, n3: &N3fjpLink, ev: &mut LineEvents) {
+        let call = self.vals[CALL].trim().to_string();
+        if !call.is_empty() && call != self.tabbed_call {
+            // Let N3FJP look the call up first, then log
+            n3.call_tab();
+            self.tabbed_call = call;
+            self.pending_enter = Some(Instant::now() + LOOKUP_WAIT);
+        } else if n3.enter_qso() {
+            ev.logging = true;
+        }
+        self.focus_to = Some(CALL);
+    }
+
+    fn clear(&mut self, n3: &N3fjpLink, ev: &mut LineEvents) {
+        n3.clear_qso();
+        n3.clear_lookup();
+        self.reset();
+        self.focus_to = Some(CALL);
+        ev.cleared = true;
+    }
+
+    /// Draw the line (centred) and handle its keys. `exch` are the N3FJP boxes the three
+    /// EXCH columns fill.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        n3: &N3fjpLink,
+        exch: &mut [String; EXCH_N],
+    ) -> LineEvents {
+        let mut ev = LineEvents::default();
+        let connected = n3.is_connected();
+        if connected && !self.was_connected {
+            self.reset();
+            self.resync_at = Some(Instant::now());
+        }
+        self.was_connected = connected;
+        if self.resync_at.is_some_and(|t| Instant::now() >= t) {
+            self.resync_at = None;
+            self.resync(n3, exch);
+        }
+        if self.pending_enter.is_some_and(|t| Instant::now() >= t) {
+            self.pending_enter = None;
+            if n3.enter_qso() {
+                ev.logging = true;
+            }
+        }
+
+        let focused: Option<usize> =
+            (0..N).find(|&i| ui.memory(|m| m.has_focus(field_id(i))));
+
+        // N3FJP's values, except in the box being typed in
+        for i in 0..N {
+            if focused == Some(i) || self.edited[i].is_some_and(|t| t.elapsed() < ECHO_HOLD) {
+                continue;
+            }
+            if let Some((v, t)) = n3.field(self.control(i, exch)) {
+                if self.seen[i].map_or(true, |s| t > s) {
+                    self.seen[i] = Some(t);
+                    if i == CALL && v != self.vals[CALL] {
+                        // A call put in N3FJP (typed there, or a double-clicked spot) has
+                        // had its lookup run already
+                        self.tabbed_call = v.trim().to_string();
+                    }
+                    self.vals[i] = v;
+                }
+            }
+        }
+
+        // Tab / Shift+Tab: next / previous box, wrapping around (the boxes lock Tab, so
+        // egui does not move the focus itself)
+        if let Some(f) = focused {
+            let (tab, back) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Tab),
+                    i.modifiers.shift || i.modifiers.alt,
+                )
+            });
+            if tab {
+                let mut next = f;
+                loop {
+                    next = if back { (next + N - 1) % N } else { (next + 1) % N };
+                    if FIELDS[next].editable || next == f {
+                        break;
+                    }
+                }
+                self.focus_to = Some(next);
+            }
+        }
+        if let Some(i) = self.focus_to.take() {
+            ui.memory_mut(|m| m.request_focus(field_id(i)));
+        }
+
+        let weak = ui.visuals().weak_text_color();
+        let mono = egui::TextStyle::Monospace.resolve(ui.style()).size * SCALE;
+        let small = egui::TextStyle::Small.resolve(ui.style()).size * SCALE;
+        let body = egui::TextStyle::Body.resolve(ui.style()).size * SCALE;
+        // Centred like the rows above it; wraps on a window too narrow for it
+        let gap = 4.0 * SCALE;
+        let line_w = FIELDS.iter().map(|f| f.width * SCALE + gap).sum::<f32>() + 8.0 + LOOKUP_W;
+        let pad = ((ui.available_width() - line_w) / 2.0).max(0.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.add_space(pad);
+            for i in 0..N {
+                let f = &FIELDS[i];
+                let width = f.width * SCALE;
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    if (EXCH..EXCH + EXCH_N).contains(&i) {
+                        let k = i - EXCH;
+                        let current = EXCH_BOXES
+                            .iter()
+                            .find(|(_, c)| *c == exch[k].as_str())
+                            .map(|(l, _)| *l)
+                            .unwrap_or("EXCH");
+                        egui::ComboBox::from_id_salt(("n3fjp_exch_box", k))
+                            .width(width - 8.0)
+                            .selected_text(egui::RichText::new(current).size(small).color(weak))
+                            .show_ui(ui, |ui| {
+                                for (label, control) in EXCH_BOXES {
+                                    if ui
+                                        .selectable_label(exch[k].as_str() == control, label)
+                                        .clicked()
+                                        && exch[k].as_str() != control
+                                    {
+                                        exch[k] = control.to_string();
+                                        self.vals[i].clear();
+                                        self.seen[i] = None;
+                                        n3.request_fields(&[control]);
+                                        ev.exch_changed = true;
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text("Which N3FJP box EXCH fills: depends on the contest");
+                    } else {
+                        ui.label(egui::RichText::new(f.label).size(small).color(weak));
+                    }
+
+                    if !f.editable {
+                        let text = if self.vals[i].is_empty() {
+                            n3.lookup()
+                                .filter(|l| l.call == self.vals[CALL].trim())
+                                .map(|l| l.country)
+                                .unwrap_or_default()
+                        } else {
+                            self.vals[i].clone()
+                        };
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin::symmetric(2.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).size(body).strong())
+                                        .truncate(),
+                                );
+                            });
+                        return;
+                    }
+
+                    let r = ui.add_enabled(
+                        connected,
+                        egui::TextEdit::singleline(&mut self.vals[i])
+                            .id(field_id(i))
+                            .desired_width(width)
+                            .lock_focus(true)
+                            .font(egui::FontId::monospace(mono)),
+                    );
+                    if r.changed() {
+                        if f.upper {
+                            self.vals[i] = self.vals[i].to_uppercase();
+                        }
+                        if i == CALL {
+                            self.vals[i].retain(|c| c.is_ascii_alphanumeric() || c == '/');
+                        }
+                        let control = self.control(i, exch).to_string();
+                        n3.update_field(&control, &self.vals[i]);
+                        self.edited[i] = Some(Instant::now());
+                        self.seen[i] = n3.field(&control).map(|(_, t)| t);
+                    }
+                    if r.lost_focus() {
+                        let (enter, esc) = ui.input(|inp| {
+                            (inp.key_pressed(egui::Key::Enter), inp.key_pressed(egui::Key::Escape))
+                        });
+                        if esc {
+                            ev.took_key = true;
+                            self.clear(n3, &mut ev);
+                        } else if enter {
+                            ev.took_key = true;
+                            self.enter(n3, &mut ev);
+                        } else if i == CALL {
+                            // Left the Call box (Tab or a click): look the call up
+                            let call = self.vals[CALL].trim().to_string();
+                            if !call.is_empty() && call != self.tabbed_call {
+                                n3.call_tab();
+                                self.tabbed_call = call;
+                            }
+                        }
+                    }
+                });
+            }
+
+            // N3FJP's lookup for the call: bearing, distance, continent
+            let call = self.vals[CALL].trim().to_string();
+            ui.add_space(8.0);
+            ui.allocate_ui(egui::vec2(LOOKUP_W, 0.0), |ui| {
+            ui.set_width(LOOKUP_W);
+            if !call.is_empty() {
+                let lookup = n3.lookup().filter(|l| l.call == call);
+                let cont = lookup
+                    .as_ref()
+                    .map(|l| l.cont.clone())
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| crate::dxcc::continent_of(&call).map(|c| c.code().to_string()));
+                ui.vertical(|ui| {
+                    let accent = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(110, 200, 255)
+                    } else {
+                        egui::Color32::from_rgb(0, 90, 160)
+                    };
+                    match &lookup {
+                        Some(l) if !l.bearing.is_empty() => {
+                            let lp = if l.long_path.is_empty() {
+                                String::new()
+                            } else {
+                                format!("  LP {}°", l.long_path)
+                            };
+                            ui.label(
+                                egui::RichText::new(format!("Bearing {}°{}", l.bearing, lp))
+                                    .size(body)
+                                    .color(accent)
+                                    .strong(),
+                            );
+                        }
+                        _ => {
+                            ui.label(egui::RichText::new("Bearing --").size(small).color(weak));
+                        }
+                    }
+                    let mut parts = Vec::new();
+                    if let Some(l) = lookup.as_ref().filter(|l| !l.distance.is_empty()) {
+                        parts.push(format!("{} mi", l.distance));
+                    }
+                    if let Some(c) = cont {
+                        parts.push(c);
+                    }
+                    if let Some(l) = lookup.as_ref().filter(|l| !l.cq_zone.is_empty()) {
+                        parts.push(format!("CQ {}", l.cq_zone));
+                    }
+                    ui.label(egui::RichText::new(parts.join("  ·  ")).size(body).color(accent));
+                });
+            }
+            });
+        });
+        ev
+    }
+}
