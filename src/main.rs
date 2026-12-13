@@ -3388,8 +3388,9 @@ impl ElecraftP3App {
             egui::RichText::new(
                 "A compass right of SPKRS shows the antenna heading, with AUTO/MAN, GO and STOP. \
                  In PstRotatorAz: Setup > UDP Control on; Communication > UDP Control Port: port \
-                 12000 and IP = this computer (127.0.0.1 if the same one). Its reports come back \
-                 on port + 1, which must be free here.",
+                 12000 and IP = this computer (127.0.0.1 if the same one), or the network's \
+                 broadcast address (e.g. 192.168.1.255) to use the compass from several \
+                 computers. Its reports come back on port + 1, which must be free here.",
             )
             .small()
             .weak(),

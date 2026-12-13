@@ -549,7 +549,10 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
 - **AUTO / MAN**: in AUTO the rotator turns to each new bearing N3FJP looks up. In MAN it
-  turns only on **GO**. **STOP** always stops it.
+  turns only on **GO**. **STOP** always stops it: it sends STOP and also tells PstRotatorAz
+  to turn to the heading the antenna is at now, so it stops even through a PstRotatorAz
+  running as a **TCP client** of the one that drives the rotor (a client does not pass
+  STOP on, but it does pass on a new heading).
 - **Click the compass** to set a bearing by hand: the green needle moves there, then **GO**
   turns to it (in AUTO it turns at once). It holds until N3FJP looks up a new call;
   right-click the compass to go back to N3FJP's bearing. Hover to see the bearing under
@@ -561,9 +564,18 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   `127.0.0.1` when it is the same one. PstRotatorAz sends its position reports to that IP,
   on port + 1 (12001), which must be free here. Keep **Automatically positions reporting
   when the rotor is moving** ticked so the needle follows the antenna as it turns.
+- **From other computers on the network** (remote operation): no PstRotatorAz TCP client is
+  needed, and it does not pass STOP on to the rotor. Instead, in the PstRotatorAz that
+  drives the rotor, set the UDP Control **IP** to the network's broadcast address, e.g.
+  `192.168.1.255` for a 192.168.1.x network. Every computer on the network then gets the
+  position reports, so this app works on the rotator's computer and on any other at the
+  same time. On the other computers, set the host here to the rotator computer's address
+  (e.g. `192.168.1.67`). If a remote compass shows "no data", allow UDP 12000 in to
+  PstRotatorAz on the rotator computer and UDP 12001 in to this app on the remote one, in
+  Windows Firewall.
 - In this app's **Setup**, under **Rotator** (below the amplifier): tick **Enable rotator
-  compass** and set the host (`127.0.0.1` when PstRotatorAz runs on this computer) and the
-  UDP port. The status line says whether PstRotatorAz is answering; "no data" by the
+  compass** and set the host (`127.0.0.1` when PstRotatorAz runs on this computer, else
+  that computer's address) and the UDP port. The status line says whether PstRotatorAz is answering; "no data" by the
   compass means it is not.
 - Commands: `<PST>AZ?</PST>` and `<PST>TGA?</PST>` twice a second, `<PST><AZIMUTH>nnn</AZIMUTH></PST>`
   to turn, `<PST><STOP>1</STOP></PST>`, `<PST><TRACK>0</TRACK></PST>`.

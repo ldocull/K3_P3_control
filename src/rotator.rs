@@ -75,9 +75,18 @@ impl RotatorLink {
         self.send(format!("<PST><AZIMUTH>{}</AZIMUTH></PST>", deg % 360));
     }
 
-    /// Stop the rotator (PstRotatorAz also goes to its manual mode).
+    /// Stop the rotator (PstRotatorAz also goes to its manual mode). A PstRotatorAz running
+    /// as a TCP client of the one driving the rotor does not pass STOP on, but it does
+    /// pass on a new azimuth: so also turn to where the antenna is now, which stops it
+    /// there either way.
     pub fn stop_rotor(&self) {
         self.send("<PST><STOP>1</STOP></PST>".to_string());
+        if let Some(az) = self.azimuth() {
+            self.send(format!(
+                "<PST><AZIMUTH>{}</AZIMUTH></PST>",
+                (az.round() as u32) % 360
+            ));
+        }
     }
 
     /// PstRotatorAz's manual mode: it no longer turns on its own for a logger's call.
@@ -190,7 +199,8 @@ fn worker(
             if quiet && target_addr.is_some() {
                 state.lock().unwrap().status = format!(
                     "No answer from PstRotatorAz at {}:{}. In its Communication > UDP Control \
-                     Port, set IP to this computer (127.0.0.1 if on the same one) and turn on \
+                     Port, set IP to this computer (127.0.0.1 if on the same one, or the network's \
+                     broadcast address such as 192.168.1.255 for several computers) and turn on \
                      UDP Control in Setup.",
                     host, port
                 );
