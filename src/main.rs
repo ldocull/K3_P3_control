@@ -201,6 +201,15 @@ fn spot_mode(spot: &spots::Spot) -> String {
     }
 }
 
+
+/// A coloured status dot and its text, wrapped to the column: a long error (such as a
+/// port already in use) must not widen the window.
+fn status_line(ui: &mut egui::Ui, color: egui::Color32, text: &str) {
+    ui.horizontal_top(|ui| {
+        ui.colored_label(color, "●");
+        ui.add(egui::Label::new(text).wrap());
+    });
+}
 fn queue_cat(cmds: &mut Vec<SerialCmd>, settle: &mut bool, text: String, changes_band: bool) {
     if *settle {
         cmds.push(SerialCmd::Pause(500));
@@ -1182,10 +1191,7 @@ impl ElecraftP3App {
         } else {
             egui::Color32::from_rgb(230, 170, 40)
         };
-        ui.horizontal(|ui| {
-            ui.colored_label(color, "●");
-            ui.label(self.amp.status_text());
-        });
+        status_line(ui, color, &self.amp.status_text());
 
         let scanning = link == amp::AmpLink::Scanning;
         let busy = matches!(
@@ -1674,9 +1680,11 @@ impl ElecraftP3App {
                                         }
                                         Some(lv) => {
                                             ui.vertical(|ui| {
+                                                // Narrow: a long line here would widen the window
+                                                ui.set_max_width(240.0);
                                                 ui.label(
                                                     egui::RichText::new(format!(
-                                                        "Left (I) {:.0} dBFS   Right (Q) {:.0} dBFS   correlation {:+.2}",
+                                                        "Left (I)    {:.0} dBFS\nRight (Q)   {:.0} dBFS\nCorrelation {:+.2}",
                                                         lv.i_db, lv.q_db, lv.corr
                                                     ))
                                                     .small()
@@ -1689,9 +1697,12 @@ impl ElecraftP3App {
                                                      cable), and no trim can remove the mirror images.",
                                                 );
                                                 match lv.problem() {
-                                                    Some(pr) => ui.colored_label(
-                                                        egui::Color32::from_rgb(230, 150, 40),
-                                                        format!("⚠ {}", pr),
+                                                    Some(pr) => ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(format!("⚠ {}", pr))
+                                                                .color(egui::Color32::from_rgb(230, 150, 40)),
+                                                        )
+                                                        .wrap(),
                                                     ),
                                                     None => ui.colored_label(
                                                         egui::Color32::from_rgb(50, 205, 50),
@@ -1868,14 +1879,12 @@ impl ElecraftP3App {
                         } else {
                             egui::Color32::GRAY
                         };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(color, "●");
-                            ui.label(format!(
-                                "{}   |   clients: {}",
-                                status,
-                                self.rigctl.client_count()
-                            ));
-                        });
+                        let status = if ok {
+                            format!("{}   |   clients: {}", status, self.rigctl.client_count())
+                        } else {
+                            status
+                        };
+                        status_line(ui, color, &status);
                         ui.label(
                             egui::RichText::new(format!(
                                 "WSJT-X: Settings > Radio > Rig = \"Hamlib NET rigctl\", \
@@ -1954,10 +1963,7 @@ impl ElecraftP3App {
                         } else {
                             egui::Color32::GRAY
                         };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(n3_color, "●");
-                            ui.label(self.n3fjp.status());
-                        });
+                        status_line(ui, n3_color, &self.n3fjp.status());
 
                         // DX spots: N3FJP is one of several feeds, set up in their own window
                         ui.add_space(4.0);
