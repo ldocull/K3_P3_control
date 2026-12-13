@@ -339,3 +339,28 @@ pub fn pill_button_w(
     ui.add_sized(egui::vec2(width, PILL_H), btn)
         .on_hover_text(tip)
 }
+
+/// A row centred across the available width. Its width is measured as it is drawn and
+/// used to centre it from the next frame on (so the first frame may sit at the left).
+pub fn centered_row<R>(
+    ui: &mut egui::Ui,
+    id: &str,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let key = egui::Id::new(("centered_row", id));
+    let w: f32 = ui.data(|d| d.get_temp(key)).unwrap_or(0.0);
+    let pad = ((ui.available_width() - w) / 2.0).max(0.0);
+    let (r, used) = ui
+        .horizontal(|ui| {
+            ui.add_space(pad);
+            let start = ui.cursor().left();
+            let r = add_contents(ui);
+            (r, ui.min_rect().right() - start)
+        })
+        .inner;
+    if (used - w).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(key, used));
+        ui.ctx().request_repaint();
+    }
+    r
+}

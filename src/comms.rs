@@ -368,6 +368,7 @@ pub struct RigState {
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
     pub vox: Option<bool>,      // VX;
     pub nb: Option<bool>,       // NB; (main receiver)
+    pub dual_pb: Option<bool>,  // IC; byte c bit 5: CW dual passband (K3) or APF on
     pub full_qsk: Option<bool>, // IC; byte c bit 6: full QSK (1) or semi break-in (0)
     // Noise reduction and notch (auto or manual), from DS; read in K3 extended mode (K31)
     pub nr: Option<bool>,
@@ -432,6 +433,7 @@ impl Default for RigState {
             bw_hz: None,
             vox: None,
             nb: None,
+            dual_pb: None,
             full_qsk: None,
             nr: None,
             ntch: None,
@@ -970,11 +972,15 @@ pub fn serial_worker(
                                 changed |= st.bset != Some(v);
                                 st.bset = Some(v);
                             }
-                            // Byte c (third flag byte), bit 6 = full QSK
+                            // Byte c (third flag byte), bit 6 = full QSK, bit 5 = dual
+                            // passband CW or APF in use
                             if let Some(ch) = c[1].chars().nth(2) {
                                 let v = (ch as u32) & 0x40 != 0;
                                 changed |= st.full_qsk != Some(v);
                                 st.full_qsk = Some(v);
+                                let d = (ch as u32) & 0x20 != 0;
+                                changed |= st.dual_pb != Some(d);
+                                st.dual_pb = Some(d);
                             }
                         } else if let Some(c) = re_ky.captures(&msg) {
                             // KY0; = room in the CW text buffer, KY1; = full

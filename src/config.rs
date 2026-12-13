@@ -149,6 +149,22 @@ pub struct AppConfig {
     // Enter (with no text box focused) logs the QSO in N3FJP, in any mode.
     #[serde(default, alias = "cw_enter_logs")]
     pub enter_logs: bool,
+    // The log line under the panadapter / meters: N3FJP's entry boxes, while linked.
+    #[serde(default = "default_true")]
+    pub log_line_shown: bool,
+    // The N3FJP boxes the log line's three EXCH columns fill (they depend on the contest).
+    #[serde(default = "default_exch_boxes")]
+    pub log_exch_boxes: [String; 3],
+    // PstRotatorAz (UDP control port) for the compass: antenna and target headings.
+    #[serde(default)]
+    pub rotator_enabled: bool,
+    #[serde(default = "default_rotator_host")]
+    pub rotator_host: String,
+    #[serde(default = "default_rotator_port")]
+    pub rotator_port: u16,
+    // Rotator AUTO (turn to each new bearing N3FJP looks up) or MAN (only on GO).
+    #[serde(default)]
+    pub rotator_auto: bool,
     // Which Elecraft radio is on the COM port: the KX3 takes the same CAT commands as the
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
@@ -190,6 +206,10 @@ pub struct AppConfig {
     pub iq_range_db: f32,
     #[serde(default = "default_iq_span")]
     pub iq_span_hz: i64,
+    // Share of the I/Q display's height given to the spectrum (the waterfall gets the
+    // rest); set by dragging the line between them
+    #[serde(default = "default_iq_spectrum_frac")]
+    pub iq_spectrum_frac: f32,
     // Where the I/Q panadapter's samples come from: a sound card, or an RTL-SDR on the
     // K3's IF output (through rtl_tcp)
     #[serde(default)]
@@ -297,6 +317,18 @@ fn default_hamlib_port() -> u16 {
     4532
 }
 
+fn default_rotator_host() -> String {
+    "127.0.0.1".to_string()
+}
+
+fn default_rotator_port() -> u16 {
+    12000
+}
+
+fn default_exch_boxes() -> [String; 3] {
+    crate::logline::DEFAULT_EXCH_BOXES.map(|b| b.to_string())
+}
+
 fn default_n3fjp_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -315,6 +347,10 @@ fn default_iq_ref() -> f32 {
 
 fn default_iq_range() -> f32 {
     70.0
+}
+
+fn default_iq_spectrum_frac() -> f32 {
+    crate::iq::SPECTRUM_FRAC
 }
 
 fn default_iq_span() -> i64 {
@@ -387,6 +423,12 @@ impl Default for AppConfig {
             cw_serial_digits: default_serial_digits(),
             cw_serial_cut: false,
             enter_logs: false,
+            log_line_shown: true,
+            log_exch_boxes: default_exch_boxes(),
+            rotator_enabled: false,
+            rotator_host: default_rotator_host(),
+            rotator_port: default_rotator_port(),
+            rotator_auto: false,
             radio: Radio::K3,
             iq_pan: false,
             iq_device: String::new(),
@@ -400,6 +442,7 @@ impl Default for AppConfig {
             iq_offsets: Default::default(),
             iq_ref_db: default_iq_ref(),
             iq_range_db: default_iq_range(),
+            iq_spectrum_frac: default_iq_spectrum_frac(),
             iq_span_hz: default_iq_span(),
             iq_source: IqSource::Sound,
             rtl_addr: default_rtl_addr(),

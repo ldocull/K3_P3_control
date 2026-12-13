@@ -17,9 +17,11 @@ mod iq;
 mod lcd;
 mod lightning;
 mod meters;
+mod logline;
 mod n3fjp;
 mod platform;
 mod rigctl;
+mod rotator;
 mod spotparse;
 mod spots;
 mod station;
@@ -353,6 +355,18 @@ struct ElecraftP3App {
     rigctl: rigctl::RigctlServer,
     // Optional client link to N3FJP's TCP API
     n3fjp: n3fjp::N3fjpLink,
+    // N3FJP's entry boxes, mirrored under the panadapter / meters
+    log_line: logline::LogLine,
+    // The log line used Enter / Esc this frame (the app's own handling skips it)
+    log_line_took_key: bool,
+    // PstRotatorAz link for the compass, the space kept for it right of SPKRS, and the
+    // N3FJP bearing last turned to in AUTO: (call, degrees)
+    rotator: rotator::RotatorLink,
+    compass_slot: Option<egui::Rect>,
+    rotator_auto_sent: Option<(String, u32)>,
+    // A bearing clicked on the compass, and N3FJP's bearing when it was clicked: it is
+    // used in place of N3FJP's until N3FJP gives a new one (or a right-click drops it).
+    rotator_click: Option<(u32, Option<(String, u32)>)>,
     // DX spots from every feed (N3FJP, DX cluster, POTA), drawn as flags on the panadapter
     spots: spots::SpotList,
     cluster: feeds::Feed,
@@ -542,6 +556,12 @@ impl ElecraftP3App {
             setup_open: false,
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
+            log_line: logline::LogLine::default(),
+            log_line_took_key: false,
+            rotator: rotator::RotatorLink::default(),
+            compass_slot: None,
+            rotator_auto_sent: None,
+            rotator_click: None,
             cluster: feeds::Feed::new("DX cluster", spot_list.clone()),
             pota: feeds::Feed::new("POTA", spot_list.clone()),
             spots: spot_list,
@@ -585,6 +605,9 @@ impl ElecraftP3App {
         }
         if app.config.n3fjp_enabled {
             app.start_n3fjp();
+        }
+        if app.config.rotator_enabled {
+            app.start_rotator();
         }
         if app.config.cluster_enabled {
             app.start_cluster();
@@ -719,6 +742,16 @@ impl ElecraftP3App {
 
     fn shutdown_n3fjp(&mut self) {
         self.n3fjp.stop();
+    }
+
+    /// (Re)start polling PstRotatorAz for the compass with the current settings.
+    fn start_rotator(&mut self) {
+        let host = self.config.rotator_host.clone();
+        self.rotator
+            .start(&host, self.config.rotator_port, Arc::clone(&self.running));
+        // Only this app turns the rotator (AUTO / GO): PstRotatorAz's own tracking off
+        self.rotator.manual_mode();
+        self.rotator_auto_sent = None;
     }
 
     /// (Re)connect to the DX cluster node with the current settings.
@@ -1841,6 +1874,18 @@ impl ElecraftP3App {
                                 }
                                 self.config.save();
                             }
+                            if ui
+                                .checkbox(&mut self.config.log_line_shown, "Show log line")
+                                .on_hover_text(
+                                    "N3FJP's entry boxes (call, RST, exchange, name, state, county, \
+                                     country, mode, power) under the panadapter / meters, with the \
+                                     call's bearing, distance and continent. Tab / Shift+Tab move \
+                                     between boxes, Enter logs, Esc clears.",
+                                )
+                                .changed()
+                            {
+                                self.config.save();
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Host:");
                                 ui.add(
@@ -2003,6 +2048,11 @@ impl ElecraftP3App {
                         ui.separator();
                         ui.add_space(4.0);
                         self.amp_setup(ui);
+
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        self.rotator_setup(ui);
                     });
                     let top = right.response.rect.top();
                     let bottom = right.response.rect.bottom().max(ui.min_rect().bottom());
@@ -3061,9 +3111,9 @@ impl ElecraftP3App {
     /// read back with DS (see comms::NR_NTCH_QUERY).
     fn noise_buttons(&mut self, ui: &mut egui::Ui) {
         let sw = self.config.radio.switches();
-        let (nr, nb, ntch) = {
+        let (nr, nb, ntch, dual_pb) = {
             let st = self.rig_state.lock().unwrap();
-            (st.nr, st.nb, st.ntch)
+            (st.nr, st.nb, st.ntch, st.dual_pb)
         };
 
         if widgets::pill_button(ui, "NR", nr == Some(true), "Noise reduction on/off").clicked() {
@@ -3078,6 +3128,25 @@ impl ElecraftP3App {
             self.send_cat(if on { "NB1;NB;" } else { "NB0;NB;" });
         }
 
+        // K3 in CW: XFIL in NTCH's place, as an on/off for DUAL PB (XFIL held at the rig),
+        // lit from the K3's own reading (IC byte c bit 5)
+        if self.config.radio == Radio::K3 && self.cw_decode_mode() {
+            if widgets::pill_button(
+                ui,
+                "XFIL",
+                dual_pb == Some(true),
+                "DUAL PB on/off (holds XFIL on the K3): the CW dual passband filter. \
+                 Lit while it is on.",
+            )
+            .clicked()
+            {
+                self.rig_state.lock().unwrap().dual_pb = Some(dual_pb != Some(true));
+                self.send_cat("SWH29;IC;");
+                self.send_cat(comms::PASSBAND_QUERY);
+            }
+            return;
+        }
+
         if widgets::pill_button(
             ui,
             "NTCH",
@@ -3089,6 +3158,280 @@ impl ElecraftP3App {
             self.rig_state.lock().unwrap().ntch = Some(ntch != Some(true));
             self.send_cat(sw.ntch);
             self.send_cat(comms::NR_NTCH_QUERY);
+        }
+    }
+
+    /// The line between the I/Q spectrum and waterfall: drag it up or down to share the
+    /// height between them (saved). It sits over the tuning area, so it takes the drag
+    /// only right at the line.
+    fn iq_split_handle(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let frac = self
+            .config
+            .iq_spectrum_frac
+            .clamp(iq::SPECTRUM_FRAC_MIN, iq::SPECTRUM_FRAC_MAX);
+        let y = rect.top() + rect.height() * frac;
+        let grab = egui::Rect::from_x_y_ranges(rect.x_range(), (y - 4.0)..=(y + 4.0));
+        let resp = ui
+            .interact(grab, ui.id().with("iq_split"), egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+            .on_hover_text("Drag to share the height between spectrum and waterfall. Double-click: back to the default.");
+        if resp.hovered() || resp.dragged() {
+            ui.painter().line_segment(
+                [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                egui::Stroke::new(2.0_f32, egui::Color32::from_white_alpha(140)),
+            );
+        }
+        if resp.dragged() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                self.config.iq_spectrum_frac = ((p.y - rect.top()) / rect.height().max(1.0))
+                    .clamp(iq::SPECTRUM_FRAC_MIN, iq::SPECTRUM_FRAC_MAX);
+            }
+        }
+        if resp.double_clicked() {
+            self.config.iq_spectrum_frac = iq::SPECTRUM_FRAC;
+        }
+        if resp.drag_stopped() || resp.double_clicked() {
+            self.config.save();
+        }
+    }
+
+    /// The bearing N3FJP looked up for the call being logged: (call, degrees).
+    fn n3fjp_bearing(&self) -> Option<(String, u32)> {
+        if !self.n3fjp.is_connected() {
+            return None;
+        }
+        let l = self.n3fjp.lookup()?;
+        // The leading number, e.g. "47", "47.3" or "47 deg"
+        let num: String = l
+            .bearing
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let deg = num.parse::<f32>().ok()?;
+        Some((l.call, (deg.round() as u32) % 360))
+    }
+
+    /// Rotator: AUTO turns to each new bearing N3FJP looks up; the compass, with
+    /// AUTO/MAN, GO and STOP, is drawn in the space kept right of SPKRS.
+    fn rotator_frame(&mut self, ctx: &egui::Context) {
+        if !self.rotator.is_running() {
+            return;
+        }
+        let n3_bearing = self.n3fjp_bearing();
+        // A clicked bearing holds until N3FJP looks up a new one
+        if matches!(&self.rotator_click, Some((_, at)) if *at != n3_bearing) {
+            self.rotator_click = None;
+        }
+        let bearing = match &self.rotator_click {
+            Some((d, _)) => Some(("compass".to_string(), *d)),
+            None => n3_bearing.clone(),
+        };
+        if self.config.rotator_auto {
+            if let Some(b) = bearing.clone() {
+                if self.rotator_auto_sent.as_ref() != Some(&b) {
+                    self.rotator.turn_to(b.1);
+                    self.rotator_auto_sent = Some(b);
+                }
+            }
+        }
+        let Some(slot) = self.compass_slot else { return };
+
+        let az = self.rotator.azimuth();
+        // Green: where GO would turn (a clicked or N3FJP's bearing), else where the rotator
+        // is going
+        let target = bearing
+            .as_ref()
+            .map(|(_, d)| *d as f32)
+            .or_else(|| self.rotator.target());
+        let status = format!(
+            "{}\nBearing: {}\n{}",
+            self.rotator.status(),
+            match &bearing {
+                Some((call, d)) => format!("{}° ({})", d, call),
+                None => "none".to_string(),
+            },
+            self.rotator.last_sent().unwrap_or_else(|| "Nothing sent yet".to_string())
+        );
+        let dark = self.config.dark_mode;
+        egui::Area::new(egui::Id::new("rotator_compass"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(slot.min)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(COMPASS_D, COMPASS_D), egui::Sense::click());
+                    rotator::paint_compass(ui.painter(), rect, dark, az, target);
+                    // The bearing under the mouse: 0 = N, clockwise
+                    let under = resp.hover_pos().and_then(|p| {
+                        let v = p - rect.center();
+                        (v.length() > 4.0).then(|| {
+                            (v.x.atan2(-v.y).to_degrees().rem_euclid(360.0).round() as u32) % 360
+                        })
+                    });
+                    if let Some(d) = under {
+                        let a = (d as f32).to_radians();
+                        let r = COMPASS_D / 2.0 - 1.0;
+                        ui.painter().line_segment(
+                            [rect.center(), rect.center() + egui::vec2(a.sin(), -a.cos()) * r * 0.9],
+                            egui::Stroke::new(1.0_f32, rotator::TARGET.gamma_multiply(0.5)),
+                        );
+                    }
+                    let clicked = resp.clicked();
+                    let right = resp.secondary_clicked();
+                    resp.on_hover_text(format!(
+                        "{}Click to set the bearing (GO turns to it; AUTO turns at once). \
+                         Right-click: back to N3FJP's bearing.\n\
+                         Orange: antenna heading. Green: the bearing to turn to \
+                         (or the rotator's target).\n{}",
+                        under.map_or(String::new(), |d| format!("{:03}°\n", d)),
+                        status
+                    ));
+                    if clicked {
+                        if let Some(d) = under {
+                            self.rotator_click = Some((d, n3_bearing.clone()));
+                            if self.config.rotator_auto {
+                                self.rotator.turn_to(d);
+                                self.rotator_auto_sent = Some(("compass".to_string(), d));
+                            }
+                        }
+                    }
+                    if right && self.rotator_click.take().is_some() {
+                        // Do not turn back to N3FJP's bearing on its own in AUTO
+                        self.rotator_auto_sent = n3_bearing.clone();
+                    }
+
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(COMPASS_NUM_W, COMPASS_D),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(COMPASS_NUM_W);
+                            ui.add_space(COMPASS_D / 2.0 - 30.0);
+                            ui.label(
+                                egui::RichText::new(rotator::fmt_heading(az))
+                                    .monospace()
+                                    .size(15.0)
+                                    .color(rotator::ACTUAL),
+                            )
+                            .on_hover_text("Antenna heading");
+                            ui.label(
+                                egui::RichText::new(rotator::fmt_heading(target))
+                                    .monospace()
+                                    .size(15.0)
+                                    .color(rotator::TARGET),
+                            )
+                            .on_hover_text("Bearing to turn to");
+                            if az.is_none() {
+                                ui.label(egui::RichText::new("no data").small().weak())
+                                    .on_hover_text(&status);
+                            }
+                        },
+                    );
+
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let auto = self.config.rotator_auto;
+                        if widgets::pill_button(
+                            ui,
+                            if auto { "AUTO" } else { "MAN" },
+                            auto,
+                            "AUTO: turn to each new bearing N3FJP looks up.\n\
+                             MAN: turn only on GO.",
+                        )
+                        .clicked()
+                        {
+                            self.config.rotator_auto = !auto;
+                            // A bearing already showing is not turned to on switching to AUTO
+                            self.rotator_auto_sent = bearing.clone();
+                            self.rotator.manual_mode();
+                            self.config.save();
+                        }
+                        let go = ui.add_enabled_ui(bearing.is_some(), |ui| {
+                            widgets::pill_button(
+                                ui,
+                                "GO",
+                                false,
+                                &match &bearing {
+                                    Some((call, d)) => format!("Turn to {}° ({})", d, call),
+                                    None => "No bearing yet: look up a call in N3FJP".to_string(),
+                                },
+                            )
+                        });
+                        if go.inner.clicked() {
+                            if let Some((_, d)) = &bearing {
+                                self.rotator.turn_to(*d);
+                            }
+                        }
+                        if widgets::pill_button_colored(
+                            ui,
+                            "STOP",
+                            true,
+                            egui::Color32::from_rgb(200, 50, 50),
+                            "Stop the rotator",
+                        )
+                        .clicked()
+                        {
+                            self.rotator.stop_rotor();
+                        }
+                    });
+                });
+            });
+        // Keep the needles moving while the rotator turns
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    /// Setup: PstRotatorAz (UDP) for the rotator compass
+    fn rotator_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Rotator: PstRotatorAz (UDP, optional)").strong());
+        ui.label(
+            egui::RichText::new(
+                "A compass right of SPKRS shows the antenna heading, with AUTO/MAN, GO and STOP. \
+                 In PstRotatorAz: Setup > UDP Control on; Communication > UDP Control Port: port \
+                 12000 and IP = this computer (127.0.0.1 if the same one). Its reports come back \
+                 on port + 1, which must be free here.",
+            )
+            .small()
+            .weak(),
+        );
+        let mut rot_on = self.rotator.is_running();
+        if ui.checkbox(&mut rot_on, "Enable rotator compass").changed() {
+            self.config.rotator_enabled = rot_on;
+            if rot_on {
+                self.start_rotator();
+            } else {
+                self.rotator.stop();
+            }
+            self.config.save();
+        }
+        let mut rot_changed = false;
+        ui.horizontal(|ui| {
+            ui.label("PstRotatorAz host:");
+            rot_changed |= ui
+                .add(egui::TextEdit::singleline(&mut self.config.rotator_host).desired_width(110.0))
+                .lost_focus();
+            ui.label("UDP port:");
+            rot_changed |= ui
+                .add(egui::DragValue::new(&mut self.config.rotator_port).range(1..=65534))
+                .changed();
+        });
+        if rot_changed {
+            self.config.save();
+            if self.rotator.is_running() {
+                self.start_rotator();
+            }
+        }
+        if self.rotator.is_running() {
+            let ok = self.rotator.azimuth().is_some();
+            let col = if ok {
+                egui::Color32::from_rgb(60, 190, 110)
+            } else {
+                egui::Color32::from_rgb(230, 160, 40)
+            };
+            status_line(ui, col, &self.rotator.status());
+            if let Some(sent) = self.rotator.last_sent() {
+                ui.label(egui::RichText::new(sent).small().weak());
+            }
         }
     }
 
@@ -3264,7 +3607,17 @@ const N3_CALL_BOX: &str = "TXTENTRYCALL";
 const N3_NAME_BOX: &str = "TXTENTRYNAMER";
 
 /// The CW row's text and buttons, relative to egui's small size.
-const CW_BAR_SCALE: f32 = 1.25;
+const CW_BAR_SCALE: f32 = 1.625;
+/// The CW decode line's text and buttons, relative to egui's normal size.
+const CW_DECODE_SCALE: f32 = 1.3;
+
+/// The rotator compass: 30% taller than the VFO cards plus the row under them (it hangs
+/// over the menu row, and the spectrum starts below it).
+const COMPASS_D: f32 = (widgets::VFO_CARD_H + 3.0 + widgets::PILL_H) * 1.3;
+/// Headings (actual / target) between the compass and its buttons.
+const COMPASS_NUM_W: f32 = 50.0;
+/// Width kept in the top row for the compass, its headings and buttons.
+const COMPASS_SLOT_W: f32 = COMPASS_D + 6.0 + COMPASS_NUM_W + 6.0 + widgets::PILL_W;
 
 /// Wait this long for N3FJP's Call field before sending a {CALL} message with the last
 /// call known.
@@ -3310,10 +3663,16 @@ impl ElecraftP3App {
     /// dialog is taking the key. Any mode.
     fn enter_log_frame(&mut self, ctx: &egui::Context) {
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
-        if enter && self.log_keys_ok(ctx) && self.n3fjp.enter_qso() {
+        if enter && !self.log_line_took_key && self.log_keys_ok(ctx) && self.n3fjp.enter_qso() {
             self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
         }
         if let Some(n) = self.n3fjp.take_enter_result() {
+            if n > 0 {
+                // N3FJP clears its boxes after logging: so does the log line (and the
+                // bearing it looked up)
+                self.log_line.reset();
+                self.n3fjp.clear_lookup();
+            }
             self.log_note = Some(if n > 0 {
                 ("✔ Logged".to_string(), true, Instant::now())
             } else {
@@ -3451,7 +3810,7 @@ impl ElecraftP3App {
             self.cw_type_open = !self.cw_type_open;
         }
         // Esc stops CW first; with no CW going it clears N3FJP's entry (when turned on)
-        if esc {
+        if esc && !self.log_line_took_key {
             if self.cw.active_within(Duration::from_secs(30)) || self.cw_waiting_call.is_some() {
                 self.cw_stop();
             } else if self.log_keys_ok(ctx) && self.n3fjp.clear_qso() {
@@ -3533,7 +3892,7 @@ impl ElecraftP3App {
     /// The CW row above the decode bar: F1-F10, keyboard, stop, keyer speed, settings.
     fn cw_bar(&mut self, ui: &mut egui::Ui) {
         let wpm = self.rig_state.lock().unwrap().keyer_wpm;
-        ui.horizontal(|ui| {
+        widgets::centered_row(ui, "cw_bar", |ui| {
             // This row is drawn larger than egui's small text and buttons
             let style = ui.style_mut();
             for font in style.text_styles.values_mut() {
@@ -4274,6 +4633,7 @@ impl ElecraftP3App {
 
 impl eframe::App for ElecraftP3App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.log_line_took_key = false;
         // Redraw cadence: the video thread wakes the UI for every new frame by itself.
         // Only the analog meters need smooth animation of their own; otherwise a slow
         // tick is enough to pick up rig state (mouse / keyboard input repaints at once).
@@ -4413,6 +4773,10 @@ impl eframe::App for ElecraftP3App {
         }
         self.sync_cw_decode();
         self.bset_tick();
+        if read_filter && self.config.radio == Radio::K3 && self.cw_decode_mode() {
+            // XFIL's light: DUAL PB on or off for this band / mode
+            self.send_cat("IC;");
+        }
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
         self.meters.full_scale_w = match self.config.radio {
@@ -4458,11 +4822,16 @@ impl eframe::App for ElecraftP3App {
                     let gap = ui.spacing().item_spacing.x;
                     // (The KX3 has no SPKRS menu entry, so that button goes.)
                     let k3 = self.config.radio == Radio::K3;
-                    let group_w = if k3 {
+                    let mut group_w = if k3 {
                         2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
                     } else {
                         2.0 * widgets::VFO_CARD_W + 4.0 * widgets::PILL_W + 5.0 * gap
                     };
+                    // The rotator compass and its buttons go at the right end
+                    let compass = self.rotator.is_running();
+                    if compass {
+                        group_w += gap + COMPASS_SLOT_W;
+                    }
                     ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
@@ -4674,6 +5043,15 @@ impl eframe::App for ElecraftP3App {
                     {
                         self.set_two_speakers(two != Some(true));
                     }
+
+                    // Space for the compass (drawn over this row and the one under it)
+                    self.compass_slot = compass.then(|| {
+                        ui.allocate_exact_size(
+                            egui::vec2(COMPASS_SLOT_W, widgets::VFO_CARD_H),
+                            egui::Sense::hover(),
+                        )
+                        .0
+                    });
                 },
             );
 
@@ -4710,7 +5088,44 @@ impl eframe::App for ElecraftP3App {
 
             ui.add_space(2.0);
 
-            // Row 2: what the mouse is tuning, cursor readout, and view toggles
+            // What the mouse tunes, with the cursor readout above it: at the far left, over
+            // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
+            if self.config.pan_shown() {
+            let (tgt_label, tgt_color) = match self.active_marker {
+                ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
+                ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
+                ActiveMarker::None => {
+                    (self.tune_target.label(), self.tune_target.ui_color(dark))
+                }
+            };
+                let left = ui.max_rect().left() + 2.0;
+                let mut y = ui.cursor().min.y - 3.0;
+                let mouse = if self.mouse_target_locked() {
+                    format!("Mouse tunes: {} (locked)", tgt_label)
+                } else {
+                    format!("Mouse tunes: {} (click / drag / scroll)", tgt_label)
+                };
+                let r = ui.painter().text(
+                    egui::pos2(left, y),
+                    egui::Align2::LEFT_BOTTOM,
+                    mouse,
+                    egui::FontId::proportional(11.0),
+                    tgt_color,
+                );
+                y = r.top() - 1.0;
+                if let Some(h_freq) = self.hover_freq {
+                    ui.painter().text(
+                        egui::pos2(left, y),
+                        egui::Align2::LEFT_BOTTOM,
+                        format!("Cursor: {}", widgets::format_freq(h_freq)),
+                        egui::FontId::monospace(11.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+
+            // Row 2: TX / RX, then the menus and view toggles (the compass hangs over the
+            // right of the row)
             ui.horizontal(|ui| {
                 // TX / RX Indicator Badge
                 let (badge_txt, badge_bg) = if is_tx {
@@ -4728,102 +5143,7 @@ impl eframe::App for ElecraftP3App {
                 );
                 ui.separator();
 
-                let (tgt_label, tgt_color) = match self.active_marker {
-                    ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
-                    ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
-                    ActiveMarker::None => {
-                        (self.tune_target.label(), self.tune_target.ui_color(dark))
-                    }
-                };
-                // Click-to-tune is a panadapter feature (P3 or I/Q)
-                if self.config.pan_shown() {
-                    ui.label(
-                        egui::RichText::new(if self.mouse_target_locked() {
-                            format!("Mouse tunes: {} (locked)", tgt_label)
-                        } else {
-                            format!("Mouse tunes: {} (click / drag / scroll)", tgt_label)
-                        })
-                        .small()
-                        .strong()
-                        .color(tgt_color),
-                    );
-
-                    if let Some(h_freq) = self.hover_freq {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!("Cursor: {}", widgets::format_freq(h_freq)))
-                                .monospace()
-                                .weak(),
-                        );
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let theme_btn = if self.config.dark_mode {
-                        "☀ Light"
-                    } else {
-                        "🌙 Dark"
-                    };
-                    if ui.button(theme_btn).clicked() {
-                        self.config.dark_mode = !self.config.dark_mode;
-                        Self::apply_theme(ctx, self.config.dark_mode);
-                        self.config.save();
-                    }
-
-                    if ui
-                        .checkbox(&mut self.config.stay_on_top, "Stay on Top")
-                        .changed()
-                    {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                            if self.config.stay_on_top {
-                                egui::WindowLevel::AlwaysOnTop
-                            } else {
-                                egui::WindowLevel::Normal
-                            },
-                        ));
-                        self.config.save();
-                    }
-
-                    // The deck: under a panadapter, the meters, the LCD or nothing; without
-                    // one, what fills the window. None polls no meters, so the radio is
-                    // asked the least (best for digital modes).
-                    let current = self.config.deck_view();
-                    let mut chosen = current;
-                    egui::ComboBox::from_id_salt("deck_combo")
-                        .width(110.0)
-                        .selected_text(current.label())
-                        .show_ui(ui, |ui| {
-                            for &v in self.config.deck_choices() {
-                                ui.selectable_value(&mut chosen, v, v.label());
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "What the deck shows. None turns the meters and the LCD off, so \
-                             the app polls the radio the least (best for digital modes).",
-                        );
-                    ui.label("Deck:");
-                    if chosen != current {
-                        self.config.set_deck_view(chosen);
-                        self.sync_display_flags();
-                        self.config.save();
-                    }
-
-                    // DX spot feeds (N3FJP / cluster / POTA) for the panadapter flags
-                    if self.config.pan_shown() {
-                        self.spots_menu(ui);
-                    }
-                    self.lightning_menu(ui);
-                    self.enter_log_toggle(ui);
-
-                    if ui
-                        .selectable_label(self.station.is_open(), " Antennas ")
-                        .on_hover_text("WR9R antenna selector and KAT500 tuner (pop-out window)")
-                        .clicked()
-                    {
-                        self.station.toggle();
-                    }
-
+                ui.horizontal(|ui| {
                     // GPA100 amplifier: on = follow VFO A's band over Bluetooth. Green when
                     // linked, amber while connecting.
                     let amp_on = self.config.amp_enabled;
@@ -4860,8 +5180,79 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
+                    if ui
+                        .selectable_label(self.station.is_open(), " Antennas ")
+                        .on_hover_text("WR9R antenna selector and KAT500 tuner (pop-out window)")
+                        .clicked()
+                    {
+                        self.station.toggle();
+                    }
+
+                    self.enter_log_toggle(ui);
+                    self.lightning_menu(ui);
+                    // DX spot feeds (N3FJP / cluster / POTA) for the panadapter flags
+                    if self.config.pan_shown() {
+                        self.spots_menu(ui);
+                    }
+                    // The deck: under a panadapter, the meters, the LCD or nothing; without
+                    // one, what fills the window. None polls no meters, so the radio is
+                    // asked the least (best for digital modes).
+                    let current = self.config.deck_view();
+                    let mut chosen = current;
+                    ui.label("Deck:");
+                    egui::ComboBox::from_id_salt("deck_combo")
+                        .width(110.0)
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for &v in self.config.deck_choices() {
+                                ui.selectable_value(&mut chosen, v, v.label());
+                            }
+                        })
+                        .response
+                        .on_hover_text(
+                            "What the deck shows. None turns the meters and the LCD off, so \
+                             the app polls the radio the least (best for digital modes).",
+                        );
+                    if chosen != current {
+                        self.config.set_deck_view(chosen);
+                        self.sync_display_flags();
+                        self.config.save();
+                    }
+
+                    if ui
+                        .checkbox(&mut self.config.stay_on_top, "Stay on Top")
+                        .changed()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                            if self.config.stay_on_top {
+                                egui::WindowLevel::AlwaysOnTop
+                            } else {
+                                egui::WindowLevel::Normal
+                            },
+                        ));
+                        self.config.save();
+                    }
+
+                    let theme_btn = if self.config.dark_mode {
+                        "☀ Light"
+                    } else {
+                        "🌙 Dark"
+                    };
+                    if ui.button(theme_btn).clicked() {
+                        self.config.dark_mode = !self.config.dark_mode;
+                        Self::apply_theme(ctx, self.config.dark_mode);
+                        self.config.save();
+                    }
+
                 });
             });
+            // The compass hangs below the top rows: start the spectrum under it
+            if let Some(slot) = self.compass_slot {
+                let short = slot.min.y + COMPASS_D + 2.0 - ui.cursor().min.y;
+                if short > 0.0 {
+                    ui.add_space(short);
+                }
+            }
             ui.add_space(4.0);
         });
 
@@ -4891,6 +5282,26 @@ impl eframe::App for ElecraftP3App {
                 }
             }
 
+            // Log line: N3FJP's entry boxes, while linked to N3FJP
+            if self.config.log_line_shown && self.n3fjp.is_connected() {
+                let ev = self
+                    .log_line
+                    .show(ui, &self.n3fjp, &mut self.config.log_exch_boxes);
+                if ev.took_key {
+                    self.log_line_took_key = true;
+                }
+                if ev.logging {
+                    self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
+                }
+                if ev.cleared {
+                    self.log_note = Some(("Entry cleared".to_string(), true, Instant::now()));
+                }
+                if ev.exch_changed {
+                    self.config.save();
+                }
+                ui.add_space(4.0);
+            }
+
             // CW messages (F1-F10), keyboard sending and keyer speed, in CW / DATA modes
             if self.cw_mode_ok() || self.cw_type_open || self.cw.active_within(Duration::ZERO) {
                 self.cw_bar(ui);
@@ -4901,7 +5312,11 @@ impl eframe::App for ElecraftP3App {
             // window width
             if self.cw_decode_mode() {
                 ui.horizontal(|ui| {
-                    let cw_btn = ui.selectable_label(self.config.cw_decode_enabled, "CW Decode");
+                    let body = egui::TextStyle::Body.resolve(ui.style()).size * CW_DECODE_SCALE;
+                    let cw_btn = ui.selectable_label(
+                        self.config.cw_decode_enabled,
+                        egui::RichText::new("CW Decode").size(body),
+                    );
                     if cw_btn.clicked() {
                         // sync_cw_decode turns the decoder on or off to match
                         self.config.cw_decode_enabled = !self.config.cw_decode_enabled;
@@ -4909,7 +5324,7 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
-                    let clear_btn_width = 52.0;
+                    let clear_btn_width = 52.0 * CW_DECODE_SCALE;
                     let spacing = ui.spacing().item_spacing.x;
                     let frame_h_margin = 8.0; // 8.0 left + 8.0 right = 16.0 total
 
@@ -4932,7 +5347,7 @@ impl eframe::App for ElecraftP3App {
                     };
 
                     // Dynamically trim tail characters to fit available pixel width (~7.5 px/char)
-                    let max_chars = (ticker_width / 7.5).max(12.0) as usize;
+                    let max_chars = (ticker_width / (7.5 * CW_DECODE_SCALE)).max(12.0) as usize;
                     let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
                         "CW decode OFF".to_string()
                     } else if cw_text.is_empty() {
@@ -4949,7 +5364,7 @@ impl eframe::App for ElecraftP3App {
                     egui::Frame::none()
                         .fill(ticker_bg)
                         .rounding(4.0)
-                        .inner_margin(egui::Margin::symmetric(frame_h_margin, 5.0))
+                        .inner_margin(egui::Margin::symmetric(frame_h_margin, 5.0 * CW_DECODE_SCALE))
                         .show(ui, |ui| {
                             ui.set_width(ticker_width);
                             ui.set_max_width(ticker_width);
@@ -4957,7 +5372,7 @@ impl eframe::App for ElecraftP3App {
                                 egui::Label::new(
                                     egui::RichText::new(display_cw)
                                         .monospace()
-                                        .size(12.5)
+                                        .size(12.5 * CW_DECODE_SCALE)
                                         .color(ticker_fg),
                                 )
                                 .truncate(),
@@ -4965,7 +5380,10 @@ impl eframe::App for ElecraftP3App {
                         });
 
                     if ui
-                        .add_sized([clear_btn_width, 22.0], egui::Button::new("Clear"))
+                        .add_sized(
+                            [clear_btn_width, 22.0 * CW_DECODE_SCALE],
+                            egui::Button::new(egui::RichText::new("Clear").size(body)),
+                        )
                         .clicked()
                     {
                         if let Ok(mut st) = self.rig_state.lock() {
@@ -5408,8 +5826,10 @@ impl eframe::App for ElecraftP3App {
                         ref_db: self.config.iq_ref_db,
                         range_db: self.config.iq_range_db,
                         bars: self.passband_bars(freq, freq_b),
+                        spectrum_frac: self.config.iq_spectrum_frac,
                     };
                     self.iq_view.draw(ui, rect, spec.as_deref(), &params, &status);
+                    self.iq_split_handle(ui, rect);
                     for (idx, mk) in [(0usize, ActiveMarker::A), (1, ActiveMarker::B)] {
                         let Some(hz) = self.iq_mkr[idx].filter(|_| self.iq_mkr_shown[idx]) else {
                             continue;
@@ -5665,6 +6085,9 @@ impl eframe::App for ElecraftP3App {
                 }
             });
 
+        // Rotator compass (PstRotatorAz) with AUTO/MAN, GO and STOP, right of SPKRS
+        self.rotator_frame(ctx);
+
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
         // IP connected switch / KAT500: set them for VFO A's band when it changes.
@@ -5714,6 +6137,7 @@ impl eframe::App for ElecraftP3App {
         self.stop_tune_if_active();
         self.shutdown_rigctl();
         self.shutdown_n3fjp();
+        self.rotator.stop();
         self.cluster.stop();
         self.pota.stop();
         self.lightning.stop();

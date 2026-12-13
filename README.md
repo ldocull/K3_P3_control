@@ -219,6 +219,7 @@ Under the centre buttons:
 | NR | Noise reduction on / off (K3: taps NR; KX3: holds PRE) |
 | NB | Noise blanker on / off (`NB0` / `NB1`) |
 | NTCH | Notch on / off (K3: taps NTCH; KX3: holds APF). Lit for the auto or the manual notch |
+| XFIL | K3 in CW / CW-R, in NTCH's place: DUAL PB on / off (holds XFIL on the K3). Lit from the K3's own reading (`IC` byte c bit 5). Fine-tune the width with the slider under VFO A |
 
 All three light from the radio's own state, so a change made at the radio shows too. They
 are read when the radio connects, on every band or mode change, and after each click.
@@ -275,7 +276,7 @@ radio's display flicks into its menu for a moment when you click one.
 
 ### The deck
 
-The **Deck** dropdown at the top right chooses what sits under the panadapter:
+The **Deck** dropdown, in the menu row above the spectrum, chooses what sits under the panadapter:
 
 - **Meters**: analog S-meter, power (with peak hold) and SWR meters.
 - **K3 LCD**: a compact version of the K3 display described below.
@@ -385,6 +386,10 @@ violet for VFO B. They are placed by mode (above the dial in USB and DATA, below
 centred in CW, AM and FM) and sized from the radio's filter, so they follow the filter
 control and the radio's own WIDTH and SHIFT. The VFO being tuned always has one; the other
 VFO's bar shows too in split, or with the K3 sub receiver on.
+
+Drag the line where the spectrum meets the waterfall up or down to share the height between
+them (from 10% to 90% spectrum); the app remembers it. Double-click the line to go back to
+the default, 40% spectrum.
 
 ![The I/Q panadapter on a KX3: spectrum and waterfall across 50 kHz of 20 m CW, with spot flags and the KX3 meters](docs/iq-panadapter.jpg)
 
@@ -535,6 +540,34 @@ near 20.6 MHz from folding onto the display.
 - The status bar shows TX/RX, the CAT connection, and the P3 video or I/Q input
   connection.
 
+### Rotator compass (PstRotatorAz)
+
+A compass to the right of **SPKRS**, above the spectrum, shows where the antenna points,
+with buttons to turn it. It talks to **PstRotatorAz** over UDP:
+
+- **Orange**: the antenna's actual heading. **Green**: the bearing N3FJP looked up for the
+  call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
+  as numbers beside the compass. N is at the top, with degrees marked every 30.
+- **AUTO / MAN**: in AUTO the rotator turns to each new bearing N3FJP looks up. In MAN it
+  turns only on **GO**. **STOP** always stops it.
+- **Click the compass** to set a bearing by hand: the green needle moves there, then **GO**
+  turns to it (in AUTO it turns at once). It holds until N3FJP looks up a new call;
+  right-click the compass to go back to N3FJP's bearing. Hover to see the bearing under
+  the mouse, and the last command sent to PstRotatorAz.
+- So that only these buttons turn it, the app puts PstRotatorAz in its manual mode
+  (`TRACK 0`) when the compass starts: PstRotatorAz no longer tracks the logger itself.
+- In PstRotatorAz, turn on **UDP Control** (Setup). In **Communication > UDP Control
+  Port**, keep the port (default 12000), and set **IP** to the computer running this app:
+  `127.0.0.1` when it is the same one. PstRotatorAz sends its position reports to that IP,
+  on port + 1 (12001), which must be free here. Keep **Automatically positions reporting
+  when the rotor is moving** ticked so the needle follows the antenna as it turns.
+- In this app's **Setup**, under **Rotator** (below the amplifier): tick **Enable rotator
+  compass** and set the host (`127.0.0.1` when PstRotatorAz runs on this computer) and the
+  UDP port. The status line says whether PstRotatorAz is answering; "no data" by the
+  compass means it is not.
+- Commands: `<PST>AZ?</PST>` and `<PST>TGA?</PST>` twice a second, `<PST><AZIMUTH>nnn</AZIMUTH></PST>`
+  to turn, `<PST><STOP>1</STOP></PST>`, `<PST><TRACK>0</TRACK></PST>`.
+
 ## Sharing the radio with other programs
 
 The app keeps the only serial connection to the K3. Other programs reach the radio through
@@ -562,6 +595,26 @@ as N3FJP's rig interface.
   entry without logging it. Both are ignored while a text box is being typed in.
   `✔ Logged`, `Not logged` or `Entry cleared` shows briefly beside the checkbox. If CW
   was sent in the last 30 seconds, the first Esc stops the CW and the next one clears.
+- **Log line** (needs the link; **Show log line** in Setup turns it off): N3FJP's entry
+  boxes, centred under the panadapter / meters: **CALL, SENT, REC, three EXCH columns,
+  NAME, STATE, COUNTY, COUNTRY, MODE, POWER**. N3FJP fills in band, frequency, date and time itself.
+  - The line and N3FJP stay in step both ways: what N3FJP fills in (or you type there)
+    shows here, and what you type here goes to N3FJP. A double-clicked spot fills it as
+    before.
+  - Type a call and leave the box (Tab, Enter or a click): N3FJP looks it up, filling in
+    name, state, county and country from your callbook and history. The call's
+    **bearing** (and long path), **distance** in miles, **continent** and CQ zone show at
+    the right end of the line.
+  - **Tab** moves to the next box and **Shift+Tab** to the previous one, wrapping round
+    at either end (Windows keeps Alt+Tab for switching programs). COUNTRY is filled by
+    N3FJP and is skipped.
+  - **Enter** logs the QSO in N3FJP (after the lookup, for a call just typed) and **Esc**
+    clears every box, here and in N3FJP. Both go back to CALL.
+  - The boxes, the CW message buttons and the CW decode line are drawn 30% larger than
+    the rest of the window, to read from across the shack, and centred like the VFO row.
+  - Each EXCH column's title is a drop-down that picks the N3FJP box it fills, which
+    depends on the contest: Serial #, Section, Class, Check, SPC #, Grid, Comments or
+    Other 1–3. They start as Serial #, Check and Section (e.g. for Sweepstakes).
 
 **DX spot flags**: spots appear as flags across the panadapter. They can come from three
 feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
@@ -777,6 +830,7 @@ src/
 | Buttons (KX3) | `SWT24` A/B, `SWT25` A>B, `SWH25` SPLIT, `SWT28` SPOT, `SWH16` TUNE, `SWH19` NR, `SWH20` NTCH |
 | Sub receiver | `SB0` / `SB1` (dual watch on the KX3) |
 | Noise controls | `NB0` / `NB1` / `NB;` noise blanker; NR and NTCH read back with `K31;DS;K30;` (DS extra icon byte) |
+| XFIL (K3, CW) | `SWH29` holds XFIL (DUAL PB on / off); `IC;` reads it back, on a band / mode change and after each click |
 | VFO lock | `LK` / `LK$` (0 unlocked, 1 locked) |
 | Mic input | LINE: `MN015;MP000;MN053;UP;UP;UP;MN255;` MIC: `MN015;MP000;MN053;DN;DN;DN;MN255;` |
 | Mic input (KX3) | LINE: `MN135;MP000;MN082;MP000;MN255;` MIC: `MN135;MP016;MN082;MP001;MN255;` |

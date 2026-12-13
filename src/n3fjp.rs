@@ -11,6 +11,11 @@
 //!  * DX spots: on connect we send RELAYDXSPOTS, and every DXSPOT N3FJP relays is added to
 //!    the spot list that the panadapter draws as flags (see spots.rs).
 //!
+//!  * QSO entry: on connect we send SETUPDATESTATE TRUE, so N3FJP reports every change to
+//!    its text boxes (UPDATERESPONSE). The app's log line mirrors them and writes back
+//!    with UPDATE; CALLTAB runs N3FJP's call lookup, whose CALLTABEVENT gives country,
+//!    continent, bearing and distance.
+//!
 //! Every message is `<CMD>...</CMD>`, upper case; each one we send ends with CR+LF.
 //! Reconnects automatically, so N3FJP can be started before or after this app.
 
@@ -67,6 +72,45 @@ struct N3Input {
     logged: Arc<Mutex<u32>>,
     // N3FJP's next serial number to send (contest programs), and when it said so
     next_serial: Arc<Mutex<Option<(u32, Instant)>>>,
+    // N3FJP's last call lookup (CALLTABEVENT)
+    lookup: Arc<Mutex<Option<CallLookup>>>,
+}
+
+/// What N3FJP found for a call when tabbing out of the Call box (CALLTABEVENT).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CallLookup {
+    pub call: String,
+    pub country: String,
+    /// Continent code, e.g. "EU"
+    pub cont: String,
+    /// Short-path bearing in degrees
+    pub bearing: String,
+    /// Long-path bearing in degrees
+    pub long_path: String,
+    /// Distance as N3FJP gives it (miles or km per its settings), e.g. "3,732"
+    pub distance: String,
+    pub cq_zone: String,
+    pub itu_zone: String,
+}
+
+impl CallLookup {
+    fn parse(msg: &str) -> Option<CallLookup> {
+        let get = |t: &str| tag(msg, t).unwrap_or("").to_string();
+        let call = get("CALL").to_ascii_uppercase();
+        if call.is_empty() {
+            return None;
+        }
+        Some(CallLookup {
+            call,
+            country: get("COUNTRY"),
+            cont: get("CONT").to_ascii_uppercase(),
+            bearing: get("BEARING"),
+            long_path: get("LONGPATH"),
+            distance: get("DISTANCE"),
+            cq_zone: get("CQZ"),
+            itu_zone: get("ITUZ"),
+        })
+    }
 }
 
 /// A mode name for N3FJP's log that is more specific than the K3 can say (e.g. "FT8" while
@@ -191,6 +235,51 @@ impl N3fjpLink {
             .unwrap()
             .get(&control.to_ascii_uppercase())
             .cloned()
+    }
+
+    /// Write a text box in N3FJP (an empty value clears it). Ignored while not connected.
+    pub fn update_field(&self, control: &str, value: &str) {
+        if !self.is_connected() {
+            return;
+        }
+        // No markup inside a value
+        let v: String = value.chars().filter(|c| *c != '<' && *c != '>').collect();
+        let control = control.to_ascii_uppercase();
+        let line = if v.is_empty() {
+            format!("<CMD><UPDATE><CONTROL>{}</CONTROL></CMD>\r\n", control)
+        } else {
+            format!(
+                "<CMD><UPDATE><CONTROL>{}</CONTROL><VALUE>{}</VALUE></CMD>\r\n",
+                control, v
+            )
+        };
+        // Our own value, so a stale read of the box does not overwrite it
+        self.n3
+            .fields
+            .lock()
+            .unwrap()
+            .insert(control, (v, Instant::now()));
+        self.outbox.lock().unwrap().push_back(line);
+    }
+
+    /// Run N3FJP's tab-out-of-Call logic (dupe check, history, callbook lookup). The
+    /// result comes back as box updates and a CALLTABEVENT (see `lookup`).
+    pub fn call_tab(&self) {
+        if self.is_connected() {
+            self.outbox
+                .lock()
+                .unwrap()
+                .push_back("<CMD><ACTION><VALUE>CALLTAB</VALUE></CMD>\r\n".to_string());
+        }
+    }
+
+    /// N3FJP's last call lookup, if any.
+    pub fn lookup(&self) -> Option<CallLookup> {
+        self.n3.lookup.lock().unwrap().clone()
+    }
+
+    pub fn clear_lookup(&self) {
+        *self.n3.lookup.lock().unwrap() = None;
     }
 
     /// Log the QSO in N3FJP, as if Enter were pressed there. The outcome comes back
@@ -378,6 +467,14 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
     if let Err(e) = stream.write_all(b"<CMD><NEXTSERIALNUMBER></CMD>\r\n") {
         return e.to_string();
     }
+    // Have N3FJP report every change to its text boxes (the app's log line mirrors them).
+    // The last program's boxes and lookup do not apply to this one.
+    sh.n3.fields.lock().unwrap().clear();
+    *sh.n3.lookup.lock().unwrap() = None;
+    if let Err(e) = stream.write_all(b"<CMD><SETUPDATESTATE><VALUE>TRUE</VALUE></CMD>\r\n") {
+        return e.to_string();
+    }
+    push_log(&sh.log, "-> SETUPDATESTATE TRUE (entry box updates)".to_string());
     if sh.n3.fkeys.load(Ordering::SeqCst) {
         if let Err(e) = stream.write_all(keyboard_state_cmd(true).as_bytes()) {
             return e.to_string();
@@ -392,7 +489,9 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
             if let Err(e) = stream.write_all(line.as_bytes()) {
                 return e.to_string();
             }
-            push_log(&sh.log, format!("-> {}", line.trim_end()));
+            if !line.starts_with("<CMD><READ>") {
+                push_log(&sh.log, format!("-> {}", line.trim_end()));
+            }
             // The API asks for at least 5 ms after an ACTION before the next command.
             thread::sleep(Duration::from_millis(10));
         }
@@ -539,7 +638,8 @@ fn handle_message(msg: &str, sh: &Shared) {
                 *sh.n3.next_serial.lock().unwrap() = Some((nr, Instant::now()));
             }
         }
-        "READRESPONSE" => {
+        // A text box changed in N3FJP (SETUPDATESTATE TRUE), or was read
+        "UPDATERESPONSE" | "READRESPONSE" => {
             if let Some(control) = tag(msg, "CONTROL") {
                 let value = tag(msg, "VALUE").unwrap_or("").trim().to_string();
                 sh.n3
@@ -562,6 +662,7 @@ fn handle_message(msg: &str, sh: &Shared) {
                 Some(b) => push_log(&sh.log, format!("<- CALLTABEVENT {} bearing {}", call, b)),
                 None => push_log(&sh.log, format!("<- CALLTABEVENT {}", call)),
             }
+            *sh.n3.lookup.lock().unwrap() = CallLookup::parse(msg);
         }
         // READBMFRESPONSE (sent on every band / mode / frequency change) and the logging
         // events are not needed here.
@@ -671,6 +772,23 @@ mod tests {
         assert!(next_message(&mut junk).is_none());
         junk.push_str("D><CHANGEMODE><VALUE>CW</VALUE></CMD>");
         assert_eq!(next_message(&mut junk).unwrap(), "<CHANGEMODE><VALUE>CW</VALUE>");
+    }
+
+    #[test]
+    fn reads_call_lookup() {
+        let msg = "<CALLTABEVENT><CALL>LA9A</CALL><BAND>10</BAND><MODE>CW</MODE>\
+            <MODETEST>CW</MODETEST><COUNTRY>Norway</COUNTRY><DXCC>266</DXCC><PFX>LA9</PFX>\
+            <CONT>EU</CONT><CQZ>14</CQZ><ITUZ>18</ITUZ><LAT>61</LAT><LON>9</LON>\
+            <BEARING>37</BEARING><LONGPATH>217</LONGPATH><DISTANCE>3,732</DISTANCE>";
+        let l = CallLookup::parse(msg).unwrap();
+        assert_eq!(l.call, "LA9A");
+        assert_eq!(l.country, "Norway");
+        assert_eq!(l.cont, "EU");
+        assert_eq!(l.bearing, "37");
+        assert_eq!(l.long_path, "217");
+        assert_eq!(l.distance, "3,732");
+        assert_eq!(l.cq_zone, "14");
+        assert!(CallLookup::parse("<CALLTABEVENT><BAND>10</BAND>").is_none());
     }
 
     #[test]

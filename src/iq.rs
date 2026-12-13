@@ -34,8 +34,12 @@ const LEVEL_WINDOW_S: f32 = 0.5;
 /// Waterfall history (rows) and resolution (columns).
 const WF_ROWS: usize = 256;
 const WF_COLS: usize = 1024;
-/// Share of the panel height given to the spectrum (the waterfall gets the rest).
-const SPECTRUM_FRAC: f32 = 0.40;
+/// Share of the panel height given to the spectrum (the waterfall gets the rest), by
+/// default; the line between them can be dragged (see `ViewParams::spectrum_frac`).
+pub const SPECTRUM_FRAC: f32 = 0.40;
+/// Limits for the dragged split.
+pub const SPECTRUM_FRAC_MIN: f32 = 0.10;
+pub const SPECTRUM_FRAC_MAX: f32 = 0.90;
 
 /// Names of the sound-card inputs, for Setup.
 pub fn input_devices() -> Vec<String> {
@@ -1472,6 +1476,8 @@ pub struct ViewParams {
     /// Passband bars, shaded over the spectrum behind the trace: (low Hz, high Hz, colour),
     /// absolute frequencies. The last one is drawn on top.
     pub bars: Vec<(f64, f64, egui::Color32)>,
+    /// Share of the height given to the spectrum (the waterfall gets the rest).
+    pub spectrum_frac: f32,
 }
 
 /// Drawing state on the UI side: the waterfall image.
@@ -1527,7 +1533,10 @@ impl IqView {
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, egui::Color32::BLACK);
         let spec_rect =
-            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), rect.height() * SPECTRUM_FRAC));
+            egui::Rect::from_min_size(rect.min, egui::vec2(
+            rect.width(),
+            rect.height() * p.spectrum_frac.clamp(SPECTRUM_FRAC_MIN, SPECTRUM_FRAC_MAX),
+        ));
         let wf_rect = egui::Rect::from_min_max(egui::pos2(rect.left(), spec_rect.bottom()), rect.max);
         let level = |db: f32| ((db - (p.ref_db - p.range_db)) / p.range_db).clamp(0.0, 1.0);
 
