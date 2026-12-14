@@ -13,8 +13,12 @@ use eframe::egui;
 use std::time::{Duration, Instant};
 
 /// Boxes N3FJP may use for the exchange (label, N3FJP control).
-pub const EXCH_BOXES: [(&str, &str); 10] = [
-    ("Serial #", "TXTENTRYSERIALNOR"),
+pub const EXCH_BOXES: [(&str, &str); 12] = [
+    // Also the NAME box: here so a contest exchange (e.g. MST: NAME, NR) reads in order
+    ("Name", "TXTENTRYNAMER"),
+    ("Serial Rcvd", "TXTENTRYSERIALNOR"),
+    // Filled with the number a CW message sends for {NR}
+    ("Serial Sent", "TXTENTRYSERIALNOS"),
     ("Section", "TXTENTRYSECTION"),
     ("Class", "TXTENTRYCLASS"),
     ("Check", "TXTENTRYCHECK"),
@@ -112,6 +116,11 @@ impl LogLine {
         } else {
             FIELDS[i].control
         }
+    }
+
+    /// What is in the CALL box (trimmed, upper case).
+    pub fn call(&self) -> String {
+        self.vals[CALL].trim().to_ascii_uppercase()
     }
 
     /// Forget what is shown and read every box from N3FJP again shortly.

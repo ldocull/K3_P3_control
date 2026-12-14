@@ -96,6 +96,10 @@ pub fn needs_call(template: &str) -> bool {
     template.to_ascii_uppercase().contains("{CALL}")
 }
 
+pub fn needs_nr(template: &str) -> bool {
+    template.to_ascii_uppercase().contains("{NR}")
+}
+
 pub fn needs_name(template: &str) -> bool {
     let u = template.to_ascii_uppercase();
     u.contains("{NAME}") || u.contains("{OP}")
