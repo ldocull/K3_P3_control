@@ -617,6 +617,11 @@ as N3FJP's rig interface.
     name, state, county and country from your callbook and history. The call's
     **bearing** (and long path), **distance** in miles, **continent** and CQ zone show at
     the right end of the line.
+  - **Worked before**: once the call in the CALL box stops changing for a moment, the app
+    searches N3FJP's log for it. Earlier QSOs with that call, sorted by date with the
+    newest at the top and up to the latest 20, show in a frame centred at the top of the
+    spectrum: call, date, UTC time, band and mode. A call not in the log shows nothing. The frame goes when the CALL
+    box empties (Esc, or after logging). Clicks pass through it to the spectrum.
   - **Tab** moves to the next box and **Shift+Tab** to the previous one, wrapping round
     at either end (Windows keeps Alt+Tab for switching programs). COUNTRY is filled by
     N3FJP and is skipped.
@@ -625,8 +630,11 @@ as N3FJP's rig interface.
   - The boxes, the CW message buttons and the CW decode line are drawn 30% larger than
     the rest of the window, to read from across the shack, and centred like the VFO row.
   - Each EXCH column's title is a drop-down that picks the N3FJP box it fills, which
-    depends on the contest: Serial #, Section, Class, Check, SPC #, Grid, Comments or
-    Other 1–3. They start as Serial #, Check and Section (e.g. for Sweepstakes).
+    depends on the contest: Name, Serial Rcvd, Serial Sent, Section, Class, Check, SPC #,
+    Grid, Comments or Other 1–3. Name is the same N3FJP box as NAME, so an exchange such as
+    MST's (name and serial) can be typed in order: Name, Serial Rcvd, Serial Sent. They start as Serial Rcvd, Check and Section (e.g. for
+    Sweepstakes). With a Serial Sent column, each CW message that sends `{NR}` puts the
+    number it sent in that box (N3FJP's Serial No Sent).
 
 **DX spot flags**: spots appear as flags across the panadapter. They can come from three
 feeds, each switched on and off with its checkbox in the **Spots** drop-down at the top
@@ -693,10 +701,12 @@ the K3's own keyer sends it at its keyer speed, and touching the paddle stops it
   while N3FJP has focus (over the N3FJP link). Turn off N3FJP's own CW keying.
 - Messages can use `{MYCALL}` (your call, set in **CW messages…**) and `{CALL}` (read
   from N3FJP's Call field as the key is pressed, or the last spot double-clicked).
-- `{NR}` sends the contest serial number, shown as **NR** in the CW row. It follows
-  N3FJP's own serial in its contest programs (and setting it here sets N3FJP's), and
-  otherwise goes up by one for each QSO logged in N3FJP; **+** steps it by hand. Drag or
-  type to set it; **CW messages…** has **Reset to 1**, the digits to send (`7`, `007` or
+- `{NR}` sends the contest serial number, shown as **NR** in the CW row. Sending it uses
+  the number up: NR moves on to the next one straight away. Sending `{NR}` again to the
+  same call (a repeat) sends the same number, a QSO cleared without logging gives its
+  number back, and logging the QSO doesn't count it twice. A QSO logged without `{NR}`
+  sent moves it on by one. It also follows N3FJP's own serial in its contest programs
+  (and setting it here sets N3FJP's); **+** steps it by hand. Drag or type to set it; **CW messages…** has **Reset to 1**, the digits to send (`7`, `007` or
   `0007`) and cut numbers (`T` for 0, `N` for 9).
 - `{NAME}` (or `{OP}`) sends the first word of N3FJP's Name box, read as the key is
   pressed (so the name N3FJP looked up on QRZ.com for a double-clicked spot), or nothing

@@ -74,6 +74,46 @@ struct N3Input {
     next_serial: Arc<Mutex<Option<(u32, Instant)>>>,
     // N3FJP's last call lookup (CALLTABEVENT)
     lookup: Arc<Mutex<Option<CallLookup>>>,
+    // Earlier QSOs with the call last searched for (SEARCH)
+    history: Arc<Mutex<Option<CallHistory>>>,
+}
+
+/// One earlier QSO, as N3FJP's SEARCH gives it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PastQso {
+    pub call: String,
+    /// "2026/11/29"
+    pub date: String,
+    /// UTC, "03:03" or "19:59:40"
+    pub time: String,
+    /// Metres, e.g. "20"
+    pub band: String,
+    pub mode: String,
+}
+
+impl PastQso {
+    fn parse(msg: &str) -> Option<PastQso> {
+        let get = |t: &str| tag(msg, t).unwrap_or("").to_string();
+        let call = get("CALL").to_ascii_uppercase();
+        if call.is_empty() {
+            return None;
+        }
+        Some(PastQso {
+            call,
+            date: get("DATE"),
+            time: get("TIMEON"),
+            band: get("BAND"),
+            mode: get("MODE"),
+        })
+    }
+}
+
+/// The earlier QSOs with one call, newest first (N3FJP sends one SEARCHRESPONSE per QSO,
+/// or an empty one when there are none).
+#[derive(Clone, Debug, Default)]
+pub struct CallHistory {
+    pub call: String,
+    pub qsos: Vec<PastQso>,
 }
 
 /// What N3FJP found for a call when tabbing out of the Call box (CALLTABEVENT).
@@ -282,6 +322,29 @@ impl N3fjpLink {
         *self.n3.lookup.lock().unwrap() = None;
     }
 
+    /// Ask N3FJP for the latest `max` QSOs with `call` (see `history`).
+    pub fn search_history(&self, call: &str, max: usize) {
+        let call: String = call
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect();
+        if call.is_empty() || !self.is_connected() {
+            return;
+        }
+        *self.n3.history.lock().unwrap() = Some(CallHistory { call: call.clone(), qsos: Vec::new() });
+        self.outbox.lock().unwrap().push_back(format!(
+            "<CMD><SEARCH><CALL>{}</CALL><MAXRECORDS>{}</MAXRECORDS></CMD>\r\n",
+            call, max
+        ));
+    }
+
+    /// The earlier QSOs found for the call last searched for, newest first.
+    pub fn history(&self) -> Option<CallHistory> {
+        self.n3.history.lock().unwrap().clone()
+    }
+
     /// Log the QSO in N3FJP, as if Enter were pressed there. The outcome comes back
     /// through `take_enter_result`.
     pub fn enter_qso(&self) -> bool {
@@ -471,6 +534,7 @@ fn session(mut stream: TcpStream, sh: &Shared) -> String {
     // The last program's boxes and lookup do not apply to this one.
     sh.n3.fields.lock().unwrap().clear();
     *sh.n3.lookup.lock().unwrap() = None;
+    *sh.n3.history.lock().unwrap() = None;
     if let Err(e) = stream.write_all(b"<CMD><SETUPDATESTATE><VALUE>TRUE</VALUE></CMD>\r\n") {
         return e.to_string();
     }
@@ -656,6 +720,16 @@ fn handle_message(msg: &str, sh: &Shared) {
             push_log(&sh.log, format!("<- ENTERRESPONSE {}", n));
             *sh.n3.enter_result.lock().unwrap() = Some((n, Instant::now()));
         }
+        // One earlier QSO with the call searched for (none: an empty one); not logged
+        "SEARCHRESPONSE" => {
+            if let Some(q) = PastQso::parse(msg) {
+                if let Some(h) = sh.n3.history.lock().unwrap().as_mut() {
+                    if h.call == q.call && !h.qsos.contains(&q) {
+                        h.qsos.push(q);
+                    }
+                }
+            }
+        }
         "CALLTABEVENT" => {
             let call = tag(msg, "CALL").unwrap_or("?");
             match tag(msg, "BEARING") {
@@ -772,6 +846,20 @@ mod tests {
         assert!(next_message(&mut junk).is_none());
         junk.push_str("D><CHANGEMODE><VALUE>CW</VALUE></CMD>");
         assert_eq!(next_message(&mut junk).unwrap(), "<CHANGEMODE><VALUE>CW</VALUE>");
+    }
+
+    #[test]
+    fn reads_past_qso() {
+        let msg = "<SEARCHRESPONSE><CALL>F6KOP</CALL><DATE>2026/11/29</DATE>\
+            <TIMEON>03:03</TIMEON><BAND>40</BAND><MODE>CW</MODE><MODETEST>CW</MODETEST>";
+        let q = PastQso::parse(msg).unwrap();
+        assert_eq!(q.call, "F6KOP");
+        assert_eq!(q.date, "2026/11/29");
+        assert_eq!(q.time, "03:03");
+        assert_eq!(q.band, "40");
+        assert_eq!(q.mode, "CW");
+        // None worked: an empty response
+        assert!(PastQso::parse("<SEARCHRESPONSE></SEARCHRESPONSE>").is_none());
     }
 
     #[test]

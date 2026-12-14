@@ -367,6 +367,12 @@ struct ElecraftP3App {
     // A bearing clicked on the compass, and N3FJP's bearing when it was clicked: it is
     // used in place of N3FJP's until N3FJP gives a new one (or a right-click drops it).
     rotator_click: Option<(u32, Option<(String, u32)>)>,
+    // The central area (spectrum / waterfall, or the K3 display), for frames drawn over it
+    central_rect: Option<egui::Rect>,
+    // The log line's CALL and since when it has been that (searched once it settles), and
+    // the call last searched for in N3FJP's log
+    history_seen: (String, Instant),
+    history_asked: String,
     // DX spots from every feed (N3FJP, DX cluster, POTA), drawn as flags on the panadapter
     spots: spots::SpotList,
     cluster: feeds::Feed,
@@ -393,6 +399,10 @@ struct ElecraftP3App {
     cw_note: Option<(String, Instant)>,
     // When N3FJP's serial number was last taken over (to spot a newer report)
     cw_serial_seen: Option<Instant>,
+    // The serial number sent for {NR} in the QSO under way, and to which call: sending
+    // {NR} uses up the number (the next QSO gets one more), a repeat to the same call
+    // sends it again, and clearing the QSO unlogged gives it back
+    cw_nr_sent: Option<(String, u32)>,
     // Outcome of the last Enter-to-log (text, logged?, when), shown in the top bar
     log_note: Option<(String, bool, Instant)>,
     cw_decode_active: Arc<AtomicBool>,
@@ -562,6 +572,9 @@ impl ElecraftP3App {
             compass_slot: None,
             rotator_auto_sent: None,
             rotator_click: None,
+            central_rect: None,
+            history_seen: (String::new(), Instant::now()),
+            history_asked: String::new(),
             cluster: feeds::Feed::new("DX cluster", spot_list.clone()),
             pota: feeds::Feed::new("POTA", spot_list.clone()),
             spots: spot_list,
@@ -578,6 +591,7 @@ impl ElecraftP3App {
             cw_last_call: String::new(),
             cw_note: None,
             cw_serial_seen: None,
+            cw_nr_sent: None,
             log_note: None,
             cw_decode_active,
             meter_poll_active,
@@ -3198,6 +3212,111 @@ impl ElecraftP3App {
         }
     }
 
+    /// Earlier QSOs with the call in the log line (N3FJP's SEARCH), newest first, in a frame
+    /// centred at the top of the spectrum. The call is searched for once it has stopped
+    /// changing for a moment; the frame goes when the CALL box empties.
+    fn call_history_frame(&mut self, ctx: &egui::Context) {
+        const SETTLE: Duration = Duration::from_millis(400);
+        if !(self.config.log_line_shown && self.n3fjp.is_connected()) {
+            self.history_asked.clear();
+            return;
+        }
+        let call = self.log_line.call();
+        if call != self.history_seen.0 {
+            self.history_seen = (call.clone(), Instant::now());
+        }
+        if call.len() < 3 {
+            self.history_asked.clear();
+            return;
+        }
+        if call != self.history_asked {
+            if self.history_seen.1.elapsed() >= SETTLE {
+                // More than are shown: N3FJP gives them in log order, not by date
+                self.n3fjp.search_history(&call, CALL_HISTORY_ASK);
+                self.history_asked = call.clone();
+            } else {
+                ctx.request_repaint_after(SETTLE);
+            }
+            return;
+        }
+        let Some(h) = self.n3fjp.history().filter(|h| h.call == call && !h.qsos.is_empty()) else {
+            return;
+        };
+        let Some(area) = self.central_rect else { return };
+
+        let dark = self.config.dark_mode;
+        let accent = if dark {
+            egui::Color32::from_rgb(110, 200, 255)
+        } else {
+            egui::Color32::from_rgb(0, 90, 160)
+        };
+        // Newest first, by date then time ("2026/11/29", "03:03" or "19:59:40")
+        let mut qsos = h.qsos.clone();
+        qsos.sort_by(|a, b| (&b.date, &b.time).cmp(&(&a.date, &a.time)));
+        let total = qsos.len();
+        qsos.truncate(CALL_HISTORY_MAX);
+        let title = if total > CALL_HISTORY_MAX {
+            let of = if total >= CALL_HISTORY_ASK {
+                format!("{}+", total)
+            } else {
+                total.to_string()
+            };
+            format!("Worked before: {}  (latest {} of {})", h.call, qsos.len(), of)
+        } else {
+            format!(
+                "Worked before: {}  ({} QSO{})",
+                h.call,
+                total,
+                if total == 1 { "" } else { "s" }
+            )
+        };
+        egui::Area::new(egui::Id::new("call_history"))
+            .order(egui::Order::Foreground)
+            // Clicks go through to the spectrum underneath
+            .interactable(false)
+            // Centred at the top of the spectrum
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(area.center_top() + egui::vec2(0.0, 26.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(ui.visuals().panel_fill.gamma_multiply(0.93))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(title).size(15.0).strong().color(accent));
+                        ui.add_space(2.0);
+                        egui::Grid::new("call_history_grid")
+                            .num_columns(5)
+                            .spacing([16.0, 2.0])
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for head in ["Call", "Date", "UTC", "Band", "Mode"] {
+                                    ui.label(egui::RichText::new(head).small().weak());
+                                }
+                                ui.end_row();
+                                let cell = |ui: &mut egui::Ui, t: &str| {
+                                    ui.label(egui::RichText::new(t).monospace().size(14.0));
+                                };
+                                for q in &qsos {
+                                    cell(ui, &q.call);
+                                    cell(ui, &q.date);
+                                    // "19:59:40" -> "19:59"
+                                    cell(ui, q.time.get(..5).unwrap_or(&q.time));
+                                    let band = if !q.band.is_empty()
+                                        && q.band.chars().all(|c| c.is_ascii_digit() || c == '.')
+                                    {
+                                        format!("{}m", q.band)
+                                    } else {
+                                        q.band.clone()
+                                    };
+                                    cell(ui, &band);
+                                    cell(ui, &q.mode);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+    }
+
     /// The bearing N3FJP looked up for the call being logged: (call, degrees).
     fn n3fjp_bearing(&self) -> Option<(String, u32)> {
         if !self.n3fjp.is_connected() {
@@ -3622,6 +3741,8 @@ impl ElecraftP3App {
 /// N3FJP's Call box and (received) Name box, read for {CALL} and {NAME}.
 const N3_CALL_BOX: &str = "TXTENTRYCALL";
 const N3_NAME_BOX: &str = "TXTENTRYNAMER";
+/// N3FJP's Serial Sent box (contest programs): gets the number sent for {NR}.
+const N3_SERIAL_SENT_BOX: &str = "TXTENTRYSERIALNOS";
 
 /// The CW row's text and buttons, relative to egui's small size.
 const CW_BAR_SCALE: f32 = 1.625;
@@ -3631,6 +3752,10 @@ const CW_DECODE_SCALE: f32 = 1.3;
 /// The rotator compass: 30% taller than the VFO cards plus the row under them (it hangs
 /// over the menu row, and the spectrum starts below it).
 const COMPASS_D: f32 = (widgets::VFO_CARD_H + 3.0 + widgets::PILL_H) * 1.3;
+/// Earlier QSOs with the call to show over the spectrum, at most (the newest), out of
+/// up to CALL_HISTORY_ASK asked of N3FJP.
+const CALL_HISTORY_MAX: usize = 20;
+const CALL_HISTORY_ASK: usize = 200;
 /// Headings (actual / target) between the compass and its buttons.
 const COMPASS_NUM_W: f32 = 50.0;
 /// Width kept in the top row for the compass, its headings and buttons.
@@ -3771,8 +3896,15 @@ impl ElecraftP3App {
         if cw::needs_call(template) && call.trim().is_empty() {
             self.cw_set_note("No call to send for {CALL}: put one in N3FJP's Call field");
         }
+        let serial = self.take_serial(template, call);
+        // The number sent goes in N3FJP's Serial Sent box, when the log line has it
+        if cw::needs_nr(template)
+            && self.config.log_exch_boxes.iter().any(|b| b == N3_SERIAL_SENT_BOX)
+        {
+            self.n3fjp.update_field(N3_SERIAL_SENT_BOX, &serial.to_string());
+        }
         let nr = cw::format_serial(
-            self.config.cw_serial,
+            serial,
             self.config.cw_serial_digits,
             self.config.cw_serial_cut,
         );
@@ -3785,6 +3917,36 @@ impl ElecraftP3App {
         };
         let text = cw::expand(template, &tokens);
         self.cw.enqueue(&text);
+    }
+
+    /// The serial number to send for {NR} in `template` to `call`. The first time in a QSO
+    /// it is the current number, and the count moves on to the next one; sending {NR}
+    /// to the same call again repeats it. (Without {NR}, the current number, unchanged.)
+    fn take_serial(&mut self, template: &str, call: &str) -> u32 {
+        if !cw::needs_nr(template) {
+            return self.config.cw_serial;
+        }
+        let call = call.trim().to_ascii_uppercase();
+        if let Some((c, nr)) = &self.cw_nr_sent {
+            if *c == call {
+                return *nr;
+            }
+        }
+        let nr = self.config.cw_serial;
+        self.config.cw_serial = nr.saturating_add(1);
+        self.cw_nr_sent = Some((call, nr));
+        self.config.save();
+        nr
+    }
+
+    /// The QSO was cleared without logging: give back the number its {NR} used up.
+    fn serial_unsend(&mut self) {
+        if let Some((_, nr)) = self.cw_nr_sent.take() {
+            if self.config.cw_serial == nr.saturating_add(1) {
+                self.config.cw_serial = nr;
+                self.config.save();
+            }
+        }
     }
 
     fn cw_stop(&mut self) {
@@ -3834,6 +3996,7 @@ impl ElecraftP3App {
             if self.cw.active_within(Duration::from_secs(30)) || self.cw_waiting_call.is_some() {
                 self.cw_stop();
             } else if self.log_keys_ok(ctx) && self.n3fjp.clear_qso() {
+                self.serial_unsend();
                 self.log_note = Some(("Entry cleared".to_string(), true, Instant::now()));
             }
         }
@@ -3847,19 +4010,25 @@ impl ElecraftP3App {
             }
         }
 
-        // Serial number: N3FJP's own when it reports one (contest programs), else one up
-        // for each QSO logged in N3FJP. Never both: N3FJP announces its new serial and the
+        // Serial number: sending {NR} moves it on (see take_serial). Otherwise N3FJP's own
+        // when it reports one (contest programs), else one up for each QSO logged in N3FJP
+        // without its number sent. Never both: N3FJP announces its new serial and the
         // logged QSO separately, in either order, so counting the QSO as well would add one
         // too many.
         let logged = self.n3fjp.take_logged();
         let mut serial_changed = false;
-        if logged > 0 && self.n3fjp.next_serial().is_none() {
-            self.config.cw_serial = self.config.cw_serial.saturating_add(logged);
-            serial_changed = true;
+        if logged > 0 {
+            // A QSO whose number was sent already counted when it was sent
+            let sent = u32::from(self.cw_nr_sent.take().is_some());
+            if self.n3fjp.next_serial().is_none() && logged > sent {
+                self.config.cw_serial = self.config.cw_serial.saturating_add(logged - sent);
+                serial_changed = true;
+            }
         }
         if let Some((nr, at)) = self.n3fjp.next_serial() {
             if self.cw_serial_seen.is_none_or(|seen| at > seen) {
                 self.cw_serial_seen = Some(at);
+                self.cw_nr_sent = None;
                 if self.config.cw_serial != nr {
                     self.config.cw_serial = nr;
                     serial_changed = true;
@@ -3994,6 +4163,7 @@ impl ElecraftP3App {
             let settled = self.config.cw_serial != before && !r.dragged() && !r.has_focus();
             if settled || r.drag_stopped() || r.lost_focus() {
                 self.n3fjp.set_serial(self.config.cw_serial);
+                self.cw_nr_sent = None;
                 self.config.save();
             }
             ui.separator();
@@ -4131,10 +4301,12 @@ impl ElecraftP3App {
                     }
                     if r.drag_stopped() || r.lost_focus() {
                         self.n3fjp.set_serial(self.config.cw_serial);
+                        self.cw_nr_sent = None;
                     }
                     if ui.small_button("Reset to 1").clicked() {
                         self.config.cw_serial = 1;
                         self.n3fjp.set_serial(1);
+                        self.cw_nr_sent = None;
                         changed = true;
                     }
                     changed |= ui
@@ -5314,6 +5486,7 @@ impl eframe::App for ElecraftP3App {
                     self.log_note = Some(("Logging…".to_string(), true, Instant::now()));
                 }
                 if ev.cleared {
+                    self.serial_unsend();
                     self.log_note = Some(("Entry cleared".to_string(), true, Instant::now()));
                 }
                 if ev.exch_changed {
@@ -5812,6 +5985,7 @@ impl eframe::App for ElecraftP3App {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(central_fill))
             .show(ctx, |ui| {
+                self.central_rect = Some(ui.max_rect());
                 if !self.config.pan_shown() {
                     self.draw_k3_display(ui, ctx, &readings, live);
                     return;
@@ -6107,6 +6281,8 @@ impl eframe::App for ElecraftP3App {
 
         // Rotator compass (PstRotatorAz) with AUTO/MAN, GO and STOP, right of SPKRS
         self.rotator_frame(ctx);
+        // Earlier QSOs with the call in the log line, over the spectrum
+        self.call_history_frame(ctx);
 
         // 9a. Station pop-out window (WR9R antenna switch + KAT500)
         self.station.show(ctx, self.config.dark_mode);
