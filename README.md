@@ -13,7 +13,7 @@ panadapter. (Linux: see [Linux](#linux).)
 - **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
   meters, both, or nothing at all (for the least radio traffic in digital modes).
 
-<img width="1922" height="1048" alt="Capture" src="https://github.com/user-attachments/assets/24d490b6-82be-4206-b577-3193cc71d6a1" />
+<img width="1921" height="1043" alt="image" src="https://github.com/user-attachments/assets/8af65499-b06b-46d7-b89f-ebe3abc87415" />
 
 Every way, it also has:
 
