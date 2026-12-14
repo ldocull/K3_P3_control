@@ -3257,128 +3257,141 @@ impl ElecraftP3App {
             self.rotator.last_sent().unwrap_or_else(|| "Nothing sent yet".to_string())
         );
         let dark = self.config.dark_mode;
+        // The compass, headings and buttons sit in one frame, styled like the VFO cards
+        let (frame_bg, frame_border) = if dark {
+            (egui::Color32::from_rgb(31, 34, 40), egui::Color32::from_rgb(56, 61, 71))
+        } else {
+            (egui::Color32::from_rgb(252, 253, 255), egui::Color32::from_rgb(198, 205, 216))
+        };
         egui::Area::new(egui::Id::new("rotator_compass"))
             .order(egui::Order::Foreground)
             .fixed_pos(slot.min)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(COMPASS_D, COMPASS_D), egui::Sense::click());
-                    rotator::paint_compass(ui.painter(), rect, dark, az, target);
-                    // The bearing under the mouse: 0 = N, clockwise
-                    let under = resp.hover_pos().and_then(|p| {
-                        let v = p - rect.center();
-                        (v.length() > 4.0).then(|| {
-                            (v.x.atan2(-v.y).to_degrees().rem_euclid(360.0).round() as u32) % 360
-                        })
-                    });
-                    if let Some(d) = under {
-                        let a = (d as f32).to_radians();
-                        let r = COMPASS_D / 2.0 - 1.0;
-                        ui.painter().line_segment(
-                            [rect.center(), rect.center() + egui::vec2(a.sin(), -a.cos()) * r * 0.9],
-                            egui::Stroke::new(1.0_f32, rotator::TARGET.gamma_multiply(0.5)),
-                        );
-                    }
-                    let clicked = resp.clicked();
-                    let right = resp.secondary_clicked();
-                    resp.on_hover_text(format!(
-                        "{}Click to set the bearing (GO turns to it; AUTO turns at once). \
-                         Right-click: back to N3FJP's bearing.\n\
-                         Orange: antenna heading. Green: the bearing to turn to \
-                         (or the rotator's target).\n{}",
-                        under.map_or(String::new(), |d| format!("{:03}°\n", d)),
-                        status
-                    ));
-                    if clicked {
-                        if let Some(d) = under {
-                            self.rotator_click = Some((d, n3_bearing.clone()));
-                            if self.config.rotator_auto {
-                                self.rotator.turn_to(d);
-                                self.rotator_auto_sent = Some(("compass".to_string(), d));
+                egui::Frame::none()
+                    .fill(frame_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, frame_border))
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::same(COMPASS_PAD))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 3.0);
+                            let (rect, resp) =
+                                ui.allocate_exact_size(egui::vec2(COMPASS_D, COMPASS_D), egui::Sense::click());
+                            rotator::paint_compass(ui.painter(), rect, dark, az, target);
+                            // The bearing under the mouse: 0 = N, clockwise
+                            let under = resp.hover_pos().and_then(|p| {
+                                let v = p - rect.center();
+                                (v.length() > 4.0).then(|| {
+                                    (v.x.atan2(-v.y).to_degrees().rem_euclid(360.0).round() as u32) % 360
+                                })
+                            });
+                            if let Some(d) = under {
+                                let a = (d as f32).to_radians();
+                                let r = COMPASS_D / 2.0 - 1.0;
+                                ui.painter().line_segment(
+                                    [rect.center(), rect.center() + egui::vec2(a.sin(), -a.cos()) * r * 0.9],
+                                    egui::Stroke::new(1.0_f32, rotator::TARGET.gamma_multiply(0.5)),
+                                );
                             }
-                        }
-                    }
-                    if right && self.rotator_click.take().is_some() {
-                        // Do not turn back to N3FJP's bearing on its own in AUTO
-                        self.rotator_auto_sent = n3_bearing.clone();
-                    }
-
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(COMPASS_NUM_W, COMPASS_D),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(COMPASS_NUM_W);
-                            ui.add_space(COMPASS_D / 2.0 - 30.0);
-                            ui.label(
-                                egui::RichText::new(rotator::fmt_heading(az))
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(rotator::ACTUAL),
-                            )
-                            .on_hover_text("Antenna heading");
-                            ui.label(
-                                egui::RichText::new(rotator::fmt_heading(target))
-                                    .monospace()
-                                    .size(15.0)
-                                    .color(rotator::TARGET),
-                            )
-                            .on_hover_text("Bearing to turn to");
-                            if az.is_none() {
-                                ui.label(egui::RichText::new("no data").small().weak())
-                                    .on_hover_text(&status);
+                            let clicked = resp.clicked();
+                            let right = resp.secondary_clicked();
+                            resp.on_hover_text(format!(
+                                "{}Click to set the bearing (GO turns to it; AUTO turns at once). \
+                                 Right-click: back to N3FJP's bearing.\n\
+                                 Orange: antenna heading. Green: the bearing to turn to \
+                                 (or the rotator's target).\n{}",
+                                under.map_or(String::new(), |d| format!("{:03}°\n", d)),
+                                status
+                            ));
+                            if clicked {
+                                if let Some(d) = under {
+                                    self.rotator_click = Some((d, n3_bearing.clone()));
+                                    if self.config.rotator_auto {
+                                        self.rotator.turn_to(d);
+                                        self.rotator_auto_sent = Some(("compass".to_string(), d));
+                                    }
+                                }
                             }
-                        },
-                    );
+                            if right && self.rotator_click.take().is_some() {
+                                // Do not turn back to N3FJP's bearing on its own in AUTO
+                                self.rotator_auto_sent = n3_bearing.clone();
+                            }
 
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        let auto = self.config.rotator_auto;
-                        if widgets::pill_button(
-                            ui,
-                            if auto { "AUTO" } else { "MAN" },
-                            auto,
-                            "AUTO: turn to each new bearing N3FJP looks up.\n\
-                             MAN: turn only on GO.",
-                        )
-                        .clicked()
-                        {
-                            self.config.rotator_auto = !auto;
-                            // A bearing already showing is not turned to on switching to AUTO
-                            self.rotator_auto_sent = bearing.clone();
-                            self.rotator.manual_mode();
-                            self.config.save();
-                        }
-                        let go = ui.add_enabled_ui(bearing.is_some(), |ui| {
-                            widgets::pill_button(
-                                ui,
-                                "GO",
-                                false,
-                                &match &bearing {
-                                    Some((call, d)) => format!("Turn to {}° ({})", d, call),
-                                    None => "No bearing yet: look up a call in N3FJP".to_string(),
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(COMPASS_NUM_W, COMPASS_D),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(COMPASS_NUM_W);
+                                    ui.add_space(COMPASS_D / 2.0 - 30.0);
+                                    ui.label(
+                                        egui::RichText::new(rotator::fmt_heading(az))
+                                            .monospace()
+                                            .size(15.0)
+                                            .color(rotator::ACTUAL),
+                                    )
+                                    .on_hover_text("Antenna heading");
+                                    ui.label(
+                                        egui::RichText::new(rotator::fmt_heading(target))
+                                            .monospace()
+                                            .size(15.0)
+                                            .color(rotator::TARGET),
+                                    )
+                                    .on_hover_text("Bearing to turn to");
+                                    if az.is_none() {
+                                        ui.label(egui::RichText::new("no data").small().weak())
+                                            .on_hover_text(&status);
+                                    }
                                 },
-                            )
+                            );
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                let auto = self.config.rotator_auto;
+                                if widgets::pill_button(
+                                    ui,
+                                    if auto { "AUTO" } else { "MAN" },
+                                    auto,
+                                    "AUTO: turn to each new bearing N3FJP looks up.\n\
+                                     MAN: turn only on GO.",
+                                )
+                                .clicked()
+                                {
+                                    self.config.rotator_auto = !auto;
+                                    // A bearing already showing is not turned to on switching to AUTO
+                                    self.rotator_auto_sent = bearing.clone();
+                                    self.rotator.manual_mode();
+                                    self.config.save();
+                                }
+                                let go = ui.add_enabled_ui(bearing.is_some(), |ui| {
+                                    widgets::pill_button(
+                                        ui,
+                                        "GO",
+                                        false,
+                                        &match &bearing {
+                                            Some((call, d)) => format!("Turn to {}° ({})", d, call),
+                                            None => "No bearing yet: look up a call in N3FJP".to_string(),
+                                        },
+                                    )
+                                });
+                                if go.inner.clicked() {
+                                    if let Some((_, d)) = &bearing {
+                                        self.rotator.turn_to(*d);
+                                    }
+                                }
+                                if widgets::pill_button_colored(
+                                    ui,
+                                    "STOP",
+                                    true,
+                                    egui::Color32::from_rgb(200, 50, 50),
+                                    "Stop the rotator",
+                                )
+                                .clicked()
+                                {
+                                    self.rotator.stop_rotor();
+                                }
+                            });
                         });
-                        if go.inner.clicked() {
-                            if let Some((_, d)) = &bearing {
-                                self.rotator.turn_to(*d);
-                            }
-                        }
-                        if widgets::pill_button_colored(
-                            ui,
-                            "STOP",
-                            true,
-                            egui::Color32::from_rgb(200, 50, 50),
-                            "Stop the rotator",
-                        )
-                        .clicked()
-                        {
-                            self.rotator.stop_rotor();
-                        }
                     });
-                });
             });
         // Keep the needles moving while the rotator turns
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -3621,7 +3634,10 @@ const COMPASS_D: f32 = (widgets::VFO_CARD_H + 3.0 + widgets::PILL_H) * 1.3;
 /// Headings (actual / target) between the compass and its buttons.
 const COMPASS_NUM_W: f32 = 50.0;
 /// Width kept in the top row for the compass, its headings and buttons.
-const COMPASS_SLOT_W: f32 = COMPASS_D + 6.0 + COMPASS_NUM_W + 6.0 + widgets::PILL_W;
+const COMPASS_SLOT_W: f32 =
+    COMPASS_PAD + COMPASS_D + 6.0 + COMPASS_NUM_W + 6.0 + widgets::PILL_W + COMPASS_PAD;
+/// Space between the compass frame's edge and what it holds.
+const COMPASS_PAD: f32 = 5.0;
 
 /// Wait this long for N3FJP's Call field before sending a {CALL} message with the last
 /// call known.
@@ -5252,7 +5268,7 @@ impl eframe::App for ElecraftP3App {
             });
             // The compass hangs below the top rows: start the spectrum under it
             if let Some(slot) = self.compass_slot {
-                let short = slot.min.y + COMPASS_D + 2.0 - ui.cursor().min.y;
+                let short = slot.min.y + COMPASS_D + 2.0 * COMPASS_PAD + 2.0 - ui.cursor().min.y;
                 if short > 0.0 {
                     ui.add_space(short);
                 }
