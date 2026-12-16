@@ -161,8 +161,8 @@ server is also on, give the two different ports (Setup warns when they match).
   - an **RTL-SDR dongle** on the K3's **IF OUT** (8.215 MHz, part of the KXV3 option), read
     through the free **rtl_tcp** server (**Panadapter: RTL-SDR**).
   - none: choose **Panadapter: None**, and pick what fills the window with **Deck**.
-- *(Optional)* a **WR9R remote antenna switch** (HTTP) and/or an **Elecraft KAT500**
-  tuner on the network (TCP port 4627).
+- *(Optional)* a **WR9R remote antenna switch** (V2, firmware 2.1 or later, TCP port 3628)
+  and/or an **Elecraft KAT500** tuner on the network (TCP port 4627).
 
 ## First run
 
@@ -502,6 +502,11 @@ near 20.6 MHz from folding onto the display.
   the decoder comes back on if it was on before.
 - **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
   the KAT500 tuner remote. **Stay on top** keeps the window above other windows.
+  - **Switch IP**, then **Save**: the switch's address or host name (e.g.
+    `wr9r-switch-bbcc.local`). The app holds a TCP link to the switch's control channel
+    (port 3628, switch firmware 2.1 or later). The switch reports every change at once,
+    whoever made it (front panel, web page, K3 band input), so the buttons, names and
+    the status line follow it with no polling. Button names come from the switch.
   - **Direct connect to the K3** (ticked by default): the switch and KAT500 are wired to
     the K3 and follow its band on their own.
   - Unticked (IP connected only), a band table appears: one row per antenna, named like

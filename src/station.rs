@@ -1,13 +1,11 @@
 //! WR9R station accessories, shown in a pop-out window:
-//!   * WR9R remote antenna selector (HTTP)
+//!   * WR9R remote antenna selector (TCP control channel, port 3628)
 //!   * Elecraft KAT500 tuner remote (TCP)
 //!
 //! Ported from the standalone StationControl app. The network threads are only
 //! started the first time the window is opened, and they stop when the main app exits.
 
 use eframe::egui;
-use regex::Regex;
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -29,8 +27,14 @@ use std::{
 const CONFIG_FILE: &str = "station_config.json";
 
 const DEFAULT_SWITCH_IP: &str = "192.168.1.201";
+/// Switch outputs 1-5, by the names the switch's web pages use (ONE = output 1).
 const ANTENNA_ENDPOINTS: [&str; 5] = ["ONE", "TWO", "THREE", "FOUR", "FIVE"];
-const SWITCH_HTTP_METHOD: &str = "POST"; // Change to "GET" if switch expects GET
+/// WR9R Antenna Switch V2 control channel (firmware 2.1 and later), KAT500-style lines.
+const SWITCH_PORT: u16 = 3628;
+/// With nothing heard from the switch this long, ping it.
+const SWITCH_PING_SEC: u64 = 5;
+/// With nothing heard from the switch this long (pings unanswered), drop the link and reconnect.
+const SWITCH_DEAD_SEC: u64 = 12;
 
 const DEFAULT_KAT500_IP: &str = "192.168.1.67";
 /// Elecraft's KAT500 remote server. KAT500 Server (github.com/ldocull/KAT500_Server)
@@ -39,7 +43,6 @@ const KAT500_PORT: u16 = 4627;
 const KAT500_USER: &str = "admin";
 const KAT500_PASS: &str = "admin";
 
-const SWITCH_POLL_SEC: u64 = 3;
 const TUNE_FAILSAFE_SEC: u64 = 6;
 /// VFO A must sit still this long before its frequency is sent to the KAT500.
 const FREQ_SETTLE: Duration = Duration::from_millis(400);
@@ -185,6 +188,18 @@ struct SharedState {
     button_labels: HashMap<String, String>,
     active_endpoint: Option<String>,
     switch_status: String,
+    /// Commands waiting to go to the switch.
+    switch_tx_queue: Vec<String>,
+    /// Set when the switch address changes: the link is dropped and made again.
+    switch_reconnect_flag: bool,
+    switch_connected: bool,
+    /// Switch name and firmware, from its greeting.
+    switch_name: Option<String>,
+    switch_fw: Option<String>,
+    /// What made the switch's last change (Panel, Web, K3, Yaesu, Tcp).
+    switch_source: String,
+    /// Last server::error from the switch, cleared by the next antenna report.
+    switch_error: Option<String>,
 
     // KAT500 state
     kat500_ip: String,
@@ -213,6 +228,11 @@ struct SharedState {
     /// Some while "Log KAT500 traffic" is on: when logging started (log times count from it).
     kat_log_start: Option<Instant>,
 }
+
+const SWITCH_ADDR_HELP: &str = "WR9R antenna switch IP address or host name\n\
+    (e.g. 192.168.1.201 or wr9r-switch-bbcc.local). Controlled over its TCP channel,\n\
+    port 3628 (switch firmware 2.1 or later); give \"host:port\" for another port.\n\
+    Click Save to connect.";
 
 const KAT_ADDR_HELP: &str = "KAT500 server IP address and TCP port.\n\
     Port 4627 (the default): Elecraft's KAT500 remote server.\n\
@@ -261,7 +281,14 @@ impl SharedState {
             switch_ip: cfg.switch_ip.clone(),
             button_labels,
             active_endpoint: None,
-            switch_status: "Switch Status: Polling...".to_string(),
+            switch_status: "Switch Status: Connecting...".to_string(),
+            switch_tx_queue: Vec::new(),
+            switch_reconnect_flag: false,
+            switch_connected: false,
+            switch_name: None,
+            switch_fw: None,
+            switch_source: String::new(),
+            switch_error: None,
 
             kat500_ip: cfg.kat500_ip.clone(),
             kat500_port: cfg.kat500_port,
@@ -283,52 +310,131 @@ impl SharedState {
         }
     }
 
-    fn get_switch_base_url(&self) -> String {
-        let ip = self.switch_ip.trim();
-        if ip.starts_with("http://") || ip.starts_with("https://") {
-            ip.trim_end_matches('/').to_string()
-        } else {
-            format!("http://{}", ip)
-        }
+    /// Switch address as "host:port" for the TCP control channel.
+    fn switch_addr(&self) -> String {
+        switch_addr(&self.switch_ip)
     }
-}
 
-// =====================================================================
-// HTML PARSING & FORMATTING HELPERS
-// =====================================================================
-fn parse_wr9r_html(raw_html: &str) -> (HashMap<String, String>, Option<String>) {
-    let mut labels = HashMap::new();
-    let mut active_ep = None;
-
-    let anchor_re = Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").unwrap();
-    let href_re = Regex::new(r#"(?i)\bhref=["']/?([A-Za-z0-9_-]+)["']"#).unwrap();
-    let active_re = Regex::new(r#"(?i)\bclass=["'][^"']*\bactive_state\b[^"']*["']"#).unwrap();
-
-    for cap in anchor_re.captures_iter(raw_html) {
-        let attrs = &cap[1];
-        let inner_text = &cap[2];
-
-        if let Some(href_cap) = href_re.captures(attrs) {
-            let ep = href_cap[1].to_uppercase();
-            if !ANTENNA_ENDPOINTS.contains(&ep.as_str()) {
-                continue;
+    /// Rebuild the switch status line from the current state.
+    fn update_switch_status(&mut self) {
+        if !self.switch_connected {
+            return;
+        }
+        let src = match self.switch_source.as_str() {
+            "" | "None" => String::new(),
+            s => format!(", set by {}", s),
+        };
+        self.switch_status = match &self.active_endpoint {
+            Some(ep) => {
+                let name = self.button_labels.get(ep).cloned().unwrap_or(ep.clone());
+                format!("Active Antenna: {} ({}){}", name, ep, src)
             }
-
-            let decoded = html_escape::decode_html_entities(inner_text);
-            let clean_label: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
-            if !clean_label.is_empty() {
-                labels.insert(ep.clone(), clean_label);
-            }
-
-            if active_re.is_match(attrs) {
-                active_ep = Some(ep);
-            }
+            None => format!("Switch Status: Online, all outputs off{}", src),
+        };
+        if let Some(e) = &self.switch_error {
+            self.switch_status.push_str(&format!("  [switch: {}]", e));
         }
     }
 
-    (labels, active_ep)
+    /// Act on one line from the switch (group::kind::name::value).
+    fn handle_switch_line(&mut self, line: &str) {
+        let parts: Vec<&str> = line.trim().splitn(4, "::").collect();
+        if parts.len() < 3 {
+            return;
+        }
+        let group = parts[0].to_ascii_lowercase();
+        let kind = parts[1].to_ascii_lowercase();
+        let name = parts[2].to_ascii_lowercase();
+        let value = parts.get(3).copied().unwrap_or("").trim();
+        match (group.as_str(), kind.as_str(), name.as_str()) {
+            ("switch", _, "antenna") => {
+                self.switch_error = None;
+                self.active_endpoint = switch_output(value)
+                    .and_then(|n| ANTENNA_ENDPOINTS.get(n - 1))
+                    .map(|ep| ep.to_string());
+            }
+            ("switch", _, "antennaname") => {
+                if let Some(ep) = self.active_endpoint.clone() {
+                    if !value.is_empty() {
+                        self.button_labels.insert(ep, value.to_string());
+                    }
+                }
+            }
+            ("switch", _, "source") => self.switch_source = value.to_string(),
+            ("config", "name", n) => {
+                if let Some(i) = n.parse::<usize>().ok().filter(|i| (1..=5).contains(i)) {
+                    let ep = ANTENNA_ENDPOINTS[i - 1];
+                    let label = if value.is_empty() {
+                        format!("ANT {} ({})", i, ep)
+                    } else {
+                        value.to_string()
+                    };
+                    self.button_labels.insert(ep.to_string(), label);
+                }
+            }
+            ("config", "device", "name") => {
+                if !value.is_empty() {
+                    self.switch_name = Some(value.to_string());
+                }
+            }
+            ("server", "hello", _) => {
+                // server::hello::<model>::<firmware>::<switch name>
+                let mut it = value.splitn(2, "::");
+                self.switch_fw = it.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+                self.switch_name = it.next().map(|s| s.to_string()).filter(|s| !s.is_empty());
+            }
+            ("server", "link", "accesspoint") => {
+                self.switch_error = Some("in Wi-Fi setup mode".to_string());
+            }
+            ("server", "link", _) => {}
+            ("server", "error", _) => {
+                let what = parts[2];
+                self.switch_error = Some(if value.is_empty() {
+                    what.to_string()
+                } else {
+                    format!("{}: {}", what, value)
+                });
+            }
+            _ => {}
+        }
+        self.update_switch_status();
+    }
 }
 
+/// Switch address as "host:port". Accepts "host", "host:port", or an old
+/// "http://host/" from the HTTP days (port 80 there means the web pages, so 3628 is used).
+fn switch_addr(addr: &str) -> String {
+    let mut a = addr.trim();
+    for p in ["http://", "https://"] {
+        if a.len() >= p.len() && a[..p.len()].eq_ignore_ascii_case(p) {
+            a = &a[p.len()..];
+        }
+    }
+    let a = a.split('/').next().unwrap_or("").trim();
+    match a.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => match p.parse::<u16>() {
+            Ok(port) if port != 80 && port != 0 => format!("{}:{}", h, port),
+            _ => format!("{}:{}", h, SWITCH_PORT),
+        },
+        _ => format!("{}:{}", a, SWITCH_PORT),
+    }
+}
+
+/// Switch output number from an Antenna value: "1"-"5" or "One"-"Five". 0 / None -> None.
+fn switch_output(value: &str) -> Option<usize> {
+    let v = value.trim();
+    if let Ok(n) = v.parse::<usize>() {
+        return (1..=ANTENNA_ENDPOINTS.len()).contains(&n).then_some(n);
+    }
+    ANTENNA_ENDPOINTS
+        .iter()
+        .position(|ep| ep.eq_ignore_ascii_case(v))
+        .map(|i| i + 1)
+}
+
+// =====================================================================
+// FORMATTING HELPERS
+// =====================================================================
 fn parse_and_format_swr(raw_val: &str) -> (String, Option<f64>) {
     match raw_val.trim().parse::<f64>() {
         Ok(num) => {
@@ -351,50 +457,132 @@ fn parse_and_format_swr(raw_val: &str) -> (String, Option<f64>) {
 // =====================================================================
 // BACKGROUND NETWORK WORKERS
 // =====================================================================
-fn fetch_switch_status(state: &Arc<Mutex<SharedState>>, client: &Client) {
-    let base_url = { state.lock().unwrap().get_switch_base_url() };
 
-    match client.get(&base_url).send() {
-        Ok(resp) => match resp.error_for_status() {
-            Ok(ok_resp) => {
-                if let Ok(text) = ok_resp.text() {
-                    let (labels, active_ep) = parse_wr9r_html(&text);
-                    let mut st = state.lock().unwrap();
-                    for (k, v) in labels {
-                        st.button_labels.insert(k, v);
-                    }
-                    st.active_endpoint = active_ep.clone();
-                    if let Some(ep) = active_ep {
-                        let name = st.button_labels.get(&ep).cloned().unwrap_or(ep.clone());
-                        st.switch_status = format!("Active Antenna: {} ({})", name, ep);
-                    } else {
-                        st.switch_status =
-                            "Switch Status: Online (No active port detected)".to_string();
-                    }
-                }
-            }
-            Err(e) => {
-                let mut st = state.lock().unwrap();
-                st.switch_status = format!("Switch Offline: {}", e);
-            }
-        },
-        Err(e) => {
-            let mut st = state.lock().unwrap();
-            st.switch_status = format!("Switch Offline: {}", e);
-        }
-    }
+/// Mark the switch link down and say why.
+fn switch_offline(state: &Arc<Mutex<SharedState>>, why: String) {
+    let mut st = state.lock().unwrap();
+    st.switch_connected = false;
+    st.active_endpoint = None;
+    st.switch_status = why;
 }
 
-fn spawn_switch_poller(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
+/// WR9R switch TCP control channel (port 3628, firmware 2.1 and later). The switch
+/// sends its state on connect and again whenever it changes, so there is no polling;
+/// a ping keeps an idle link checked.
+fn spawn_switch_worker(state: Arc<Mutex<SharedState>>, running: Arc<AtomicBool>) {
     thread::spawn(move || {
-        let client = Client::builder()
-            .timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-
         while running.load(Ordering::SeqCst) {
-            fetch_switch_status(&state, &client);
-            thread::sleep(Duration::from_secs(SWITCH_POLL_SEC));
+            let addr_str = {
+                let mut st = state.lock().unwrap();
+                st.switch_reconnect_flag = false;
+                st.switch_addr()
+            };
+
+            let Some(addr) = addr_str.to_socket_addrs().ok().and_then(|mut i| i.next()) else {
+                switch_offline(&state, format!("Switch Offline: invalid host ({})", addr_str));
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+
+            match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                Ok(mut stream) => 'session: {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                    {
+                        let mut st = state.lock().unwrap();
+                        st.switch_connected = true;
+                        st.switch_error = None;
+                        st.switch_status = format!("Switch Status: Connected ({})", addr_str);
+                    }
+                    // Button names and the switch name (the state itself comes on connect)
+                    if stream.write_all(b"config::get\n").is_err() {
+                        break 'session;
+                    }
+
+                    let Ok(read_stream) = stream.try_clone() else {
+                        break 'session;
+                    };
+                    let mut reader = BufReader::new(read_stream);
+                    let mut line = String::new();
+                    let mut last_rx = Instant::now();
+                    let mut last_ping = Instant::now();
+
+                    while running.load(Ordering::SeqCst) {
+                        let (reconnect, cmds) = {
+                            let mut st = state.lock().unwrap();
+                            let cmds: Vec<String> = st.switch_tx_queue.drain(..).collect();
+                            (st.switch_reconnect_flag, cmds)
+                        };
+                        if reconnect {
+                            break;
+                        }
+                        for cmd in cmds {
+                            if stream.write_all(format!("{}\n", cmd).as_bytes()).is_err() {
+                                break 'session;
+                            }
+                        }
+
+                        if last_rx.elapsed() >= Duration::from_secs(SWITCH_PING_SEC)
+                            && last_ping.elapsed() >= Duration::from_secs(SWITCH_PING_SEC)
+                        {
+                            if stream.write_all(b"server::ping\n").is_err() {
+                                break 'session;
+                            }
+                            last_ping = Instant::now();
+                        }
+                        if last_rx.elapsed() >= Duration::from_secs(SWITCH_DEAD_SEC) {
+                            switch_offline(
+                                &state,
+                                format!("Switch Offline: no answer from {}", addr_str),
+                            );
+                            break 'session;
+                        }
+
+                        // A read that times out keeps what it got in `line`; the rest of
+                        // the line comes with the next read.
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break, // closed by the switch
+                            Ok(_) => {
+                                if line.ends_with('\n') {
+                                    last_rx = Instant::now();
+                                    state.lock().unwrap().handle_switch_line(&line);
+                                    line.clear();
+                                }
+                            }
+                            Err(ref e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+                Err(e) => {
+                    switch_offline(&state, format!("Switch Offline ({}): {}", addr_str, e));
+                    thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+            }
+
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
+            let reconnect = state.lock().unwrap().switch_reconnect_flag;
+            if !reconnect {
+                // Keep the reason a dead link gave; otherwise say the switch closed it
+                let mut st = state.lock().unwrap();
+                if st.switch_connected {
+                    st.switch_connected = false;
+                    st.active_endpoint = None;
+                    st.switch_status =
+                        format!("Switch Offline: {} closed the link, reconnecting...", addr_str);
+                }
+                drop(st);
+                thread::sleep(Duration::from_secs(2));
+            } else {
+                let addr = state.lock().unwrap().switch_addr();
+                switch_offline(&state, format!("Switch Status: Connecting to {}...", addr));
+            }
         }
     });
 }
@@ -901,11 +1089,11 @@ impl StationPanel {
         }
     }
 
-    /// Start the switch poller and KAT500 link the first time the window is opened.
+    /// Start the switch and KAT500 links the first time the window is opened.
     fn ensure_started(&mut self) {
         if !self.started {
             self.started = true;
-            spawn_switch_poller(Arc::clone(&self.state), Arc::clone(&self.running));
+            spawn_switch_worker(Arc::clone(&self.state), Arc::clone(&self.running));
             spawn_kat500_worker(Arc::clone(&self.state), Arc::clone(&self.running));
         }
     }
@@ -961,58 +1149,17 @@ impl StationPanel {
         }
     }
 
+    /// Select a switch output (ANTENNA_ENDPOINTS name). The switch's own report confirms it.
     fn select_antenna_switch(&self, endpoint: &str) {
-        let state_clone = Arc::clone(&self.state);
-        let ep = endpoint.to_string();
-
-        thread::spawn(move || {
-            let client = Client::builder()
-                .timeout(Duration::from_secs(2))
-                .build()
-                .unwrap();
-
-            let base_url = { state_clone.lock().unwrap().get_switch_base_url() };
-            let url = format!("{}/{}", base_url, ep);
-
-            let req = if SWITCH_HTTP_METHOD.eq_ignore_ascii_case("GET") {
-                client.get(&url)
-            } else {
-                client.post(&url)
-            };
-
-            match req.send() {
-                Ok(resp) => match resp.error_for_status() {
-                    Ok(ok_resp) => {
-                        if let Ok(text) = ok_resp.text() {
-                            let (labels, active_ep) = parse_wr9r_html(&text);
-                            if !labels.is_empty() || active_ep.is_some() {
-                                let mut st = state_clone.lock().unwrap();
-                                for (k, v) in labels {
-                                    st.button_labels.insert(k, v);
-                                }
-                                st.active_endpoint = active_ep.clone();
-                                if let Some(act) = active_ep {
-                                    let name =
-                                        st.button_labels.get(&act).cloned().unwrap_or(act.clone());
-                                    st.switch_status =
-                                        format!("Active Antenna: {} ({})", name, act);
-                                }
-                            } else {
-                                fetch_switch_status(&state_clone, &client);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        let mut st = state_clone.lock().unwrap();
-                        st.switch_status = format!("Switch Error ({}): {}", ep, e);
-                    }
-                },
-                Err(e) => {
-                    let mut st = state_clone.lock().unwrap();
-                    st.switch_status = format!("Switch Error ({}): {}", ep, e);
-                }
-            }
-        });
+        let Some(n) = ANTENNA_ENDPOINTS.iter().position(|&e| e == endpoint) else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap();
+        // A newer selection replaces one not yet sent
+        st.switch_tx_queue
+            .retain(|c| !c.starts_with("switch::dropdown::Antenna::"));
+        st.switch_tx_queue
+            .push(format!("switch::dropdown::Antenna::{}", n + 1));
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, is_dark: bool) {
@@ -1033,8 +1180,10 @@ impl StationPanel {
         section_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Switch IP:").strong());
-                ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0));
+                ui.label(egui::RichText::new("Switch IP:").strong())
+                    .on_hover_text(SWITCH_ADDR_HELP);
+                ui.add(egui::TextEdit::singleline(&mut self.switch_ip_input).desired_width(110.0))
+                    .on_hover_text(SWITCH_ADDR_HELP);
 
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new("KAT500:").strong())
@@ -1053,7 +1202,11 @@ impl StationPanel {
 
                     if !new_sw.is_empty() {
                         self.config.switch_ip = new_sw.clone();
-                        self.state.lock().unwrap().switch_ip = new_sw;
+                        let mut st = self.state.lock().unwrap();
+                        if st.switch_ip != new_sw {
+                            st.switch_ip = new_sw;
+                            st.switch_reconnect_flag = true;
+                        }
                     }
                     let new_port = match self.kat500_port_input.trim().parse::<u16>() {
                         Ok(p) if p > 0 => p,
@@ -1071,15 +1224,6 @@ impl StationPanel {
                         }
                     }
                     self.config.save();
-
-                    let st_clone = Arc::clone(&self.state);
-                    thread::spawn(move || {
-                        let client = Client::builder()
-                            .timeout(Duration::from_secs(2))
-                            .build()
-                            .unwrap();
-                        fetch_switch_status(&st_clone, &client);
-                    });
                 }
             });
 
@@ -1121,7 +1265,7 @@ impl StationPanel {
 
         // Snapshot shared state for rendering
         let (
-            base_url,
+            switch_title,
             labels,
             active_ep,
             switch_status,
@@ -1139,7 +1283,10 @@ impl StationPanel {
         ) = {
             let st = self.state.lock().unwrap();
             (
-                st.get_switch_base_url(),
+                match &st.switch_name {
+                    Some(n) => format!("WR9R Antenna Selector: {} ({})", n, st.switch_addr()),
+                    None => format!("WR9R Antenna Selector ({})", st.switch_addr()),
+                },
                 st.button_labels.clone(),
                 st.active_endpoint.clone(),
                 st.switch_status.clone(),
@@ -1162,7 +1309,7 @@ impl StationPanel {
         // ---------------------------------------------------------
         section_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(egui::RichText::new(format!("WR9R Antenna Selector ({})", base_url)).strong());
+            ui.label(egui::RichText::new(switch_title).strong());
             ui.add_space(6.0);
 
             let spacing = ui.spacing().item_spacing.x;
@@ -1588,5 +1735,95 @@ mod tests {
         assert_eq!(kat_addr("shack-pc", 4628), "shack-pc:4628");
         assert_eq!(kat_band_name(Some(3)).as_deref(), Some("40m"));
         assert_eq!(kat_band_name(Some(0)).as_deref(), Some("160m"));
+    }
+
+    #[test]
+    fn switch_address() {
+        assert_eq!(switch_addr("192.168.1.201"), "192.168.1.201:3628");
+        assert_eq!(switch_addr(" http://192.168.1.201/ "), "192.168.1.201:3628");
+        assert_eq!(switch_addr("HTTP://192.168.1.201:80/ONE"), "192.168.1.201:3628");
+        assert_eq!(switch_addr("shack-switch.local:3700"), "shack-switch.local:3700");
+        assert_eq!(switch_output("3"), Some(3));
+        assert_eq!(switch_output("Five"), Some(5));
+        assert_eq!(switch_output("0"), None);
+        assert_eq!(switch_output("None"), None);
+        assert_eq!(switch_output("6"), None);
+    }
+
+    /// The worker against a stand-in switch on a local port: names fetched on connect,
+    /// pushed state shown, and a button press sent as an Antenna command.
+    #[test]
+    fn switch_link() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = StationConfig {
+            switch_ip: format!("127.0.0.1:{}", port),
+            ..StationConfig::default()
+        };
+        let state = Arc::new(Mutex::new(SharedState::new(&cfg)));
+        let running = Arc::new(AtomicBool::new(true));
+        spawn_switch_worker(Arc::clone(&state), Arc::clone(&running));
+
+        let (mut sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        sock.write_all(
+            b"server::hello::WR9R Antenna Switch V2::2.1::Test Switch\n\
+              switch::dropdown::Antenna::1\nswitch::meter::Source::Panel\n",
+        )
+        .unwrap();
+        let mut rd = BufReader::new(sock.try_clone().unwrap());
+        let mut line = String::new();
+        rd.read_line(&mut line).unwrap();
+        assert_eq!(line, "config::get\n");
+        sock.write_all(b"config::name::1::Vertical\nconfig::name::4::Loop\nconfig::end\n")
+            .unwrap();
+
+        let wait = |f: &dyn Fn(&SharedState) -> bool| {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(5) {
+                if f(&state.lock().unwrap()) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait(&|st| st.button_labels["FOUR"] == "Loop"
+            && st.active_endpoint.as_deref() == Some("ONE")));
+        assert_eq!(state.lock().unwrap().switch_name.as_deref(), Some("Test Switch"));
+
+        let mut panel = StationPanel::new(Arc::clone(&running));
+        panel.state = Arc::clone(&state);
+        panel.select_antenna_switch("FOUR");
+        line.clear();
+        rd.read_line(&mut line).unwrap();
+        assert_eq!(line, "switch::dropdown::Antenna::4\n");
+        sock.write_all(b"switch::dropdown::Antenna::4\nswitch::meter::Source::Tcp\n")
+            .unwrap();
+        assert!(wait(&|st| st.switch_status == "Active Antenna: Loop (FOUR), set by Tcp"));
+        running.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn switch_reports() {
+        let mut st = SharedState::new(&StationConfig::default());
+        st.switch_connected = true;
+        st.handle_switch_line("server::hello::WR9R Antenna Switch V2::2.1::Shack Switch\n");
+        assert_eq!(st.switch_name.as_deref(), Some("Shack Switch"));
+        assert_eq!(st.switch_fw.as_deref(), Some("2.1"));
+        st.handle_switch_line("config::name::2::Beam\r\n");
+        st.handle_switch_line("config::name::3::\n");
+        assert_eq!(st.button_labels["TWO"], "Beam");
+        assert_eq!(st.button_labels["THREE"], "ANT 3 (THREE)");
+        st.handle_switch_line("switch::dropdown::Antenna::2\n");
+        st.handle_switch_line("switch::meter::Source::K3\n");
+        assert_eq!(st.active_endpoint.as_deref(), Some("TWO"));
+        assert_eq!(st.switch_status, "Active Antenna: Beam (TWO), set by K3");
+        st.handle_switch_line("server::error::Band::no output is set for 50 MHz\n");
+        assert!(st.switch_status.ends_with("[switch: Band: no output is set for 50 MHz]"));
+        st.handle_switch_line("switch::dropdown::Antenna::0\n");
+        assert_eq!(st.active_endpoint, None);
+        assert_eq!(st.switch_status, "Switch Status: Online, all outputs off, set by K3");
     }
 }
