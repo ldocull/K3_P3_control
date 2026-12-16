@@ -14,7 +14,6 @@ regex = "1.11"
 nokhwa = { version = "0.10", features = ["input-native"] }
 image = { version = "0.25", default-features = false, features = ["ico"] }
 reqwest = { version = "0.12", features = ["blocking"] }
-html-escape = "0.2"
 netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
 cpal = "0.15"
 rustfft = "6"
