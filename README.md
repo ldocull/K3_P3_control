@@ -384,7 +384,7 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
 - `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,
   start the program with `K3P3_CAT_LOG=1` and look in `cat_log.txt`.
 
-### Yaesu FT-891 (Radio Head branch, not yet tried on a radio)
+### Yaesu FT-891 (Radio Head branch, being tested)
 
 In **Setup**, set **Radio** to **Yaesu FT-891** and pick its *Enhanced* COM port. On the
 radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best), and
@@ -398,7 +398,8 @@ under FT-710 applies except its scope, and:
   **Tuner (V4)** for every model of dongle.
 - **CW messages** need **04-11 CW MEMORY 5** set to TEXT and **04-01 KEYER TYPE** not OFF
   (both as they come). KEYER is switched on if it is off, and put back with break-in. This radio has no
-  command to stop a memory, so Esc may let the 50 characters being sent finish.
+  command to stop a memory: Esc drops what is still waiting, but up to 49 characters
+  being sent carry on. Touch the paddle to stop them at once.
 - VFO B's mode cannot be set over CAT, and receive is always on VFO A.
 
 ### Rigs (Radio Head branch)
