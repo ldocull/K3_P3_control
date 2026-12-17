@@ -14,7 +14,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use rustfft::{num_complex::Complex32, FftPlanner};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -911,17 +911,19 @@ pub enum Source {
     /// An RTL-SDR on the radio's IF output, through rtl_tcp
     Rtl(rtl::Params),
     /// The FT-710's own scope over USB (the radio's state says when it is transmitting)
-    Ft710(Arc<Mutex<crate::comms::RigState>>),
+    /// and how many frames to average
+    Ft710(Arc<Mutex<crate::comms::RigState>>, Arc<AtomicU32>),
 }
 
 /// The FT-710's scope: its spectra are shown as they come, with no I/Q to process.
 fn run_ft710(
     rig: &Arc<Mutex<crate::comms::RigState>>,
+    avg: &AtomicU32,
     shared: &Arc<Mutex<Shared>>,
     running: &AtomicBool,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let mut seq = 0u64;
+    let mut slow = crate::ft710::Smoother::default();
     let is_tx = || rig.lock().map_or(false, |st| st.connected && st.is_tx);
     crate::ft710::run(running, is_tx, |ev| {
         let mut sh = shared.lock().unwrap();
@@ -931,11 +933,13 @@ fn run_ft710(
                 sh.ok = ok;
             }
             crate::ft710::Event::Frame(f) => {
-                seq += 1;
+                // Every frame eases the trace along; a waterfall line (a new `seq`) comes
+                // once in so many
+                slow.add(&f, avg.load(Ordering::Relaxed));
                 sh.spectrum = Some(Arc::new(Spectrum {
-                    db: f.db,
+                    db: slow.db.clone(),
                     rate: f.span_hz as u32,
-                    seq,
+                    seq: slow.lines,
                     center_hz: Some(f.center_hz),
                 }));
             }
@@ -952,8 +956,8 @@ fn run(
     running: &Arc<AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    if let Source::Ft710(rig) = &source {
-        return run_ft710(rig, shared, running, ctx);
+    if let Source::Ft710(rig, avg) = &source {
+        return run_ft710(rig, avg, shared, running, ctx);
     }
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
     // Keeps the capture alive (the sound-card stream, or the rtl_tcp reader thread)
@@ -973,7 +977,7 @@ fn run(
             _keep = Box::new(reader);
             (rtl::OUT_RATE, format!("RTL-SDR {}", p.addr), false)
         }
-        Source::Ft710(_) => unreachable!("handled above"),
+        Source::Ft710(..) => unreachable!("handled above"),
     };
     let image = if is_sound { image } else { None };
 

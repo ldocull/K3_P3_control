@@ -76,8 +76,37 @@ fn yaesu_mode(m: &str) -> Option<char> {
     })
 }
 
+/// Carrier power for TUNE, watts (less if the radio is already set lower)
+const TUNE_WATTS: u32 = 10;
+
+/// TUNE: there is no such button on a Yaesu, so a carrier is made by hand. The mode and
+/// power are read, CW and 10 W are set, and only when the radio says it has them is it
+/// keyed. If no power shows (in CW, some radios wait for the key itself) it goes on in RTTY,
+/// which sends a steady carrier. Afterwards the mode and power are put back, and checked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tune {
+    Off,
+    /// Reading the mode and power to go back to
+    Ask { until: Instant },
+    /// Setting the tune mode and power, until the radio confirms both
+    Set { next: Instant, tries: u32 },
+    /// Keyed
+    On { since: Instant, checked: bool },
+    /// Unkeyed, putting the mode and power back until the radio confirms both
+    Restore { next: Instant, tries: u32 },
+}
+
 pub struct YaesuLink<P> {
     port: P,
+    tune: Tune,
+    /// Mode and watts before TUNE
+    before: (char, u32),
+    /// CW, or RTTY once CW has been seen to give no carrier
+    tune_mode: char,
+    /// Latest answers, taken when used: the mode, the power setting, the power meter
+    got_mode: Option<char>,
+    got_watts: Option<u32>,
+    got_po: Option<u32>,
     rx: String,
     /// K3-style answers, ready for read()
     out: VecDeque<u8>,
@@ -101,6 +130,12 @@ impl<P: Read + Write> YaesuLink<P> {
     pub fn new(port: P) -> Self {
         YaesuLink {
             port,
+            tune: Tune::Off,
+            before: ('2', 0),
+            tune_mode: '3',
+            got_mode: None,
+            got_watts: None,
+            got_po: None,
             rx: String::new(),
             out: VecDeque::new(),
             waiting: 0,
@@ -125,6 +160,125 @@ impl<P: Read + Write> YaesuLink<P> {
         } else {
             self.waiting
         }
+    }
+
+    /// Send the radio its own commands, counting the questions among them
+    fn send(&mut self, cmds: &str) -> Result<()> {
+        if cmds.is_empty() {
+            return Ok(());
+        }
+        if self.waiting() == 0 {
+            // Starting afresh: the second of patience counts from now
+            self.waiting = 0;
+            self.last_heard = Instant::now();
+        }
+        self.waiting += cmds.split(';').filter(|c| is_question(c)).count();
+        crate::comms::cat_log("  >yaesu", cmds);
+        self.port.write_all(cmds.as_bytes())
+    }
+
+    /// Set a mode and power, then ask for both
+    fn set_and_ask(&mut self, mode: char, watts: u32) -> String {
+        self.got_mode = None;
+        self.got_watts = None;
+        format!("PC{:03};MD0{};PC{:03};MD0;PC;", watts, mode, watts)
+    }
+
+    fn tune_start(&mut self) -> String {
+        match self.tune {
+            Tune::Off => {
+                self.got_mode = None;
+                self.got_watts = None;
+                self.tune = Tune::Ask { until: Instant::now() + Duration::from_secs(2) };
+                "MD0;PC;".into()
+            }
+            // Pressed again before everything was back: `before` still holds
+            Tune::Restore { .. } => self.tune_set(0),
+            // Pressed while tuning: whatever the app thought, that means stop
+            _ => self.tune_stop(),
+        }
+    }
+
+    fn tune_set(&mut self, tries: u32) -> String {
+        self.tune = Tune::Set { next: Instant::now() + Duration::from_millis(200), tries };
+        let watts = self.before.1.min(TUNE_WATTS);
+        self.set_and_ask(self.tune_mode, watts)
+    }
+
+    /// Unkey, and put everything back if TUNE had changed it
+    fn tune_stop(&mut self) -> String {
+        self.tune = match self.tune {
+            Tune::Off | Tune::Ask { .. } => Tune::Off,
+            r @ Tune::Restore { .. } => r,
+            // The radio takes a moment to leave transmit before it accepts a mode
+            _ => Tune::Restore { next: Instant::now() + Duration::from_millis(120), tries: 0 },
+        };
+        "TX0;".into()
+    }
+
+    /// TUNE's next step, if it is time for one
+    fn tune_step(&mut self) -> String {
+        let now = Instant::now();
+        let has = |s: &Self, mode: char, watts: u32| s.got_mode == Some(mode) && s.got_watts == Some(watts);
+        match self.tune {
+            Tune::Off => {}
+            Tune::Ask { until } => {
+                if let (Some(m), Some(w)) = (self.got_mode, self.got_watts) {
+                    self.before = (m, w);
+                    return self.tune_set(0);
+                }
+                if now > until {
+                    self.tune = Tune::Off; // no answer: never key
+                }
+            }
+            Tune::Set { next, tries } => {
+                if has(self, self.tune_mode, self.before.1.min(TUNE_WATTS)) {
+                    self.got_po = None;
+                    self.tune = Tune::On { since: now, checked: false };
+                    return "TX1;".into();
+                }
+                if now >= next {
+                    if tries >= 8 {
+                        return self.tune_stop();
+                    }
+                    return self.tune_set(tries + 1);
+                }
+            }
+            Tune::On { since, checked: false } if now >= since + Duration::from_millis(500) => {
+                match self.got_po.take() {
+                    None => {
+                        // Ask (again, a little later)
+                        self.tune = Tune::On { since: since + Duration::from_millis(150), checked: false };
+                        return "RM5;".into();
+                    }
+                    Some(po) if po < 8 && self.tune_mode == '3' => {
+                        self.tune_mode = '6';
+                        self.tune = Tune::Set { next: now + Duration::from_millis(150), tries: 0 };
+                        // (not confirmed yet, so this unkeys now and sets RTTY when due)
+                        self.got_mode = None;
+                        self.got_watts = None;
+                        return "TX0;".into();
+                    }
+                    Some(_) => self.tune = Tune::On { since, checked: true },
+                }
+            }
+            Tune::On { .. } => {}
+            Tune::Restore { next, tries } => {
+                if tries > 0 && has(self, self.before.0, self.before.1) {
+                    self.mode = self.before.0;
+                    self.tune = Tune::Off;
+                } else if now >= next {
+                    if tries >= 12 {
+                        self.tune = Tune::Off;
+                        return String::new();
+                    }
+                    self.tune = Tune::Restore { next: now + Duration::from_millis(250), tries: tries + 1 };
+                    let (m, w) = self.before;
+                    return self.set_and_ask(m, w);
+                }
+            }
+        }
+        String::new()
     }
 
     fn say(&mut self, k3: &str) {
@@ -190,7 +344,7 @@ impl<P: Read + Write> YaesuLink<P> {
             // NR and notch, which the K3 reports together
             "DS" => return "NR0;BC0;".into(),
             "TX" => return "TX1;".into(),
-            "RX" => return "TX0;".into(),
+            "RX" => return self.tune_stop(),
             // The K3's buttons
             "SWT11" => return "SV;".into(),
             "SWT13" => return "AB;".into(),
@@ -202,8 +356,7 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.spot = self.is_cw() && !self.spot;
                 return format!("CS{};", on(self.spot));
             }
-            // TUNE: the radio's antenna tuner
-            "SWH16" => return "AC002;".into(),
+            "SWH16" => return self.tune_start(),
             "SWT34" => {
                 self.nr = !self.nr;
                 return format!("NR0{};", on(self.nr));
@@ -326,6 +479,10 @@ impl<P: Read + Write> YaesuLink<P> {
                 if let (Some(side), Some(m)) = (ch.next(), ch.next()) {
                     if side == '0' {
                         self.mode = m;
+                        self.got_mode = Some(m);
+                        if self.tune != Tune::Off {
+                            return; // TUNE's own mode: the app need not know
+                        }
                     }
                     if let Some(k) = k3_mode(m) {
                         self.say(&format!("MD{}{};", if side == '0' { "" } else { "$" }, k));
@@ -340,7 +497,23 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.split = flag(arg) == '1';
                 self.say(if self.split != self.vfo_b { "FT1;" } else { "FT0;" });
             }
-            "TX" => self.say(&format!("TQ{};", flag(arg))),
+            "TX" => {
+                let tx = flag(arg);
+                match self.tune {
+                    // Between CW and RTTY, and until the carrier has been seen: still tuning,
+                    // as far as the app knows (an answer from just before keying may say 0,
+                    // and would put the button out)
+                    Tune::Set { .. } if self.tune_mode == '6' => self.say("TQ1;"),
+                    Tune::On { checked: false, .. } => self.say("TQ1;"),
+                    // Unkeyed at the radio: put things back
+                    Tune::On { checked: true, .. } if tx == '0' => {
+                        self.say("TQ0;");
+                        self.tune = Tune::Restore { next: Instant::now(), tries: 0 };
+                    }
+                    _ => self.say(&format!("TQ{};", tx)),
+                }
+            }
+            "PC" => self.got_watts = arg.trim().parse().ok(),
             "SM" => {
                 if let Ok(v) = arg[1..].parse::<f32>() {
                     self.say(&format!("BG{:02};", interpolate(&S_CAL, v).round() as u32));
@@ -348,6 +521,9 @@ impl<P: Read + Write> YaesuLink<P> {
             }
             "RM" if arg.len() >= 4 => {
                 if let Ok(v) = arg[1..4].parse::<f32>() {
+                    if arg.starts_with('5') {
+                        self.got_po = Some(v as u32);
+                    }
                     match arg.as_bytes()[0] {
                         // Four digits (the KX3 sends three): tenths of a watt up to 100 W
                         b'5' => self.say(&format!("PO{:04};", (interpolate(&PO_CAL, v) * 10.0).round() as u32)),
@@ -424,12 +600,14 @@ fn is_question(cmd: &str) -> bool {
     matches!(
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
-            | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS"
+            | "PC" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS"
     )
 }
 
 impl<P: Read + Write> Read for YaesuLink<P> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let step = self.tune_step();
+        self.send(&step)?;
         if self.out.is_empty() {
             let mut tmp = [0u8; 512];
             let n = self.port.read(&mut tmp)?;
@@ -465,16 +643,7 @@ impl<P: Read + Write> Write for YaesuLink<P> {
         for c in text.split(';').map(str::trim).filter(|c| !c.is_empty()) {
             send.push_str(&self.translate(c));
         }
-        if !send.is_empty() {
-            if self.waiting() == 0 {
-                // Starting afresh: the second of patience counts from now
-                self.waiting = 0;
-                self.last_heard = Instant::now();
-            }
-            self.waiting += send.split(';').filter(|c| is_question(c)).count();
-            crate::comms::cat_log("  >yaesu", &send);
-            self.port.write_all(send.as_bytes())?;
-        }
+        self.send(&send)?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> Result<()> {
@@ -601,5 +770,108 @@ mod tests {
         assert_eq!(l.waiting(), 2);
         heard(&mut l, "FA014000000;");
         assert_eq!(l.waiting(), 1);
+    }
+
+    /// A pretend radio: takes settings, answers questions, and makes power or not
+    struct Radio {
+        mode: char,
+        watts: u32,
+        tx: bool,
+        cw_carrier: bool,
+        /// (mode, watts) each time it was keyed
+        keyed: Vec<(char, u32)>,
+        deaf: bool,
+    }
+    impl Radio {
+        fn run(&mut self, l: &mut YaesuLink<Fake>, ms: u64) {
+            let end = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < end {
+                let mut b = [0u8; 512];
+                let _ = l.read(&mut b);
+                for c in std::mem::take(&mut l.port.sent).split(';') {
+                    let mut r = String::new();
+                    match c {
+                        "MD0" => r = format!("MD0{};", self.mode),
+                        "PC" => r = format!("PC{:03};", self.watts),
+                        "RM5" => {
+                            let po = self.tx && (self.mode == '6' || self.cw_carrier);
+                            r = format!("RM5{}000;", if po { "044" } else { "000" });
+                        }
+                        "TX1" => {
+                            self.tx = true;
+                            self.keyed.push((self.mode, self.watts));
+                        }
+                        "TX0" => self.tx = false,
+                        // Settings are refused while transmitting, or when deaf
+                        _ if self.tx || self.deaf => {}
+                        _ if c.starts_with("MD0") => self.mode = c.chars().nth(3).unwrap(),
+                        _ if c.starts_with("PC") => self.watts = c[2..].parse().unwrap(),
+                        _ => {}
+                    }
+                    l.port.reply.extend(r.bytes());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+    fn radio(cw_carrier: bool) -> Radio {
+        Radio { mode: '2', watts: 100, tx: false, cw_carrier, keyed: vec![], deaf: false }
+    }
+
+    #[test]
+    fn tune_in_cw_and_back() {
+        let (mut l, mut r) = (link(), radio(true));
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 1000);
+        assert!(r.tx && r.keyed == [('3', 10)]);
+        l.write_all(b"RX;").unwrap();
+        r.run(&mut l, 700);
+        assert!(!r.tx && (r.mode, r.watts) == ('2', 100) && l.tune == Tune::Off);
+    }
+
+    #[test]
+    fn tune_goes_to_rtty_when_cw_gives_nothing() {
+        let (mut l, mut r) = (link(), radio(false));
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 1600);
+        assert!(r.tx && r.keyed == [('3', 10), ('6', 10)], "{:?}", r.keyed);
+        l.write_all(b"RX;").unwrap();
+        r.run(&mut l, 700);
+        assert!(!r.tx && (r.mode, r.watts) == ('2', 100));
+        // An answer from just before keying does not read as "stopped"
+        l.tune = Tune::On { since: Instant::now(), checked: false };
+        assert_eq!(heard(&mut l, "TX0;"), "TQ1;");
+        l.tune = Tune::Off;
+        // It remembers: straight to RTTY next time
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 500);
+        assert_eq!(r.keyed.last(), Some(&('6', 10)));
+        assert_eq!(r.keyed.len(), 3);
+        // A second press always unkeys
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 700);
+        assert!(!r.tx && (r.mode, r.watts) == ('2', 100));
+    }
+
+    #[test]
+    fn tune_never_keys_at_full_power() {
+        // A radio that ignores the power setting is never keyed
+        let (mut l, mut r) = (link(), radio(true));
+        r.deaf = true;
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 2500);
+        assert!(r.keyed.is_empty());
+        // Stopped before it was keyed: it stays unkeyed, and is put back
+        let (mut l, mut r) = (link(), radio(true));
+        l.write_all(b"SWH16;").unwrap();
+        l.write_all(b"RX;").unwrap();
+        r.run(&mut l, 700);
+        assert!(r.keyed.is_empty() && (r.mode, r.watts) == ('2', 100));
+        // Already lower than 10 W: not raised
+        let (mut l, mut r) = (link(), radio(true));
+        r.watts = 5;
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 700);
+        assert_eq!(r.keyed, [('3', 5)]);
     }
 }

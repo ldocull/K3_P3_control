@@ -36,7 +36,7 @@ use eframe::egui;
 use meters::MeterBallistics;
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
@@ -340,6 +340,8 @@ struct ElecraftP3App {
     drag_last_freq: Option<i64>, // last frequency actually sent
     drag_last_send: Instant,
     // TUNE toggle (SWH16; starts the K3 TUNE carrier, RX; stops it)
+    /// Scope frames averaged into each waterfall line (shared with its reader)
+    scope_avg: Arc<AtomicU32>,
     tune_on: bool,
     tune_seen_tx: bool,
     // Frequency entry pop-up (double-click a VFO card)
@@ -446,6 +448,7 @@ impl ElecraftP3App {
         Self::apply_theme(&cc.egui_ctx, config.dark_mode);
 
         let running = Arc::new(AtomicBool::new(true));
+        let scope_avg = Arc::new(AtomicU32::new(config.scope_avg));
         // The decoder runs only in CW mode (see sync_cw_decode), so it starts off until the
         // radio has reported its mode
         let cw_decode_active = Arc::new(AtomicBool::new(false));
@@ -564,6 +567,7 @@ impl ElecraftP3App {
             drag_wanted: None,
             drag_last_freq: None,
             drag_last_send: Instant::now(),
+            scope_avg,
             tune_on: false,
             tune_seen_tx: false,
             freq_dialog: None,
@@ -684,7 +688,9 @@ impl ElecraftP3App {
                     }
                 },
             }),
-            IqSource::Scope => iq::Source::Ft710(Arc::clone(&self.rig_state)),
+            IqSource::Scope => {
+                iq::Source::Ft710(Arc::clone(&self.rig_state), Arc::clone(&self.scope_avg))
+            }
         };
         self.iq.start(
             source,
@@ -2881,8 +2887,10 @@ impl ElecraftP3App {
             self.send_cat("RX;");
             self.tune_on = false;
             self.tune_seen_tx = false;
-            // give the serial thread a moment to write it before it is shut down
-            thread::sleep(Duration::from_millis(150));
+            // give the serial thread a moment to write it before it is shut down (on a Yaesu,
+            // to put the mode and power back too)
+            let ms = if self.config.radio.is_yaesu() { 900 } else { 150 };
+            thread::sleep(Duration::from_millis(ms));
         }
     }
 
@@ -5284,7 +5292,8 @@ impl eframe::App for ElecraftP3App {
                                 self.tune_on,
                                 widgets::TX_COLOR,
                                 if yaesu {
-                                    "Start the radio's antenna tuner (it transmits while tuning)"
+                                    "Click for a 10 W carrier, click again to stop. The radio's mode \
+                                     and power are changed for it and put back afterwards."
                                 } else {
                                     "Click to start TUNE (transmits a carrier), click again to stop"
                                 },
@@ -5840,6 +5849,22 @@ impl eframe::App for ElecraftP3App {
                                 .clicked()
                             {
                                 self.send_cat(&format!("~SS05{}0000;", n));
+                            }
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("AVG:").strong());
+                        for n in [1u32, 2, 4, 8, 16] {
+                            if ui
+                                .selectable_label(self.config.scope_avg == n, format!(" {} ", n))
+                                .on_hover_text(
+                                    "Scope frames averaged into each waterfall line: more is slower \
+                                     and smoother",
+                                )
+                                .clicked()
+                            {
+                                self.config.scope_avg = n;
+                                self.scope_avg.store(n, Ordering::Relaxed);
+                                self.config.save();
                             }
                         }
                     }

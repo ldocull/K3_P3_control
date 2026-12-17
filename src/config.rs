@@ -176,6 +176,9 @@ pub struct AppConfig {
     // The other make's connection and panadapter, kept while this one is in use
     #[serde(default)]
     pub other_make: Option<MakeSetup>,
+    // Frames of the FT-710's scope averaged into each waterfall line
+    #[serde(default = "default_scope_avg")]
+    pub scope_avg: u32,
     // The radio also covers 2 m (a KX3-2M or K144XV module, or a transverter)
     #[serde(default)]
     pub has_2m: bool,
@@ -337,6 +340,10 @@ fn default_rotator_port() -> u16 {
     12000
 }
 
+fn default_scope_avg() -> u32 {
+    4
+}
+
 /// 20, 15 and 10 M
 fn default_rotator_bands() -> Vec<u8> {
     vec![5, 7, 9]
@@ -448,6 +455,7 @@ impl Default for AppConfig {
             rotator_auto: false,
             rotator_bands: default_rotator_bands(),
             other_make: None,
+            scope_avg: default_scope_avg(),
             has_2m: false,
             radio: Radio::K3,
             iq_pan: false,

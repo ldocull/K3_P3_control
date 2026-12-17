@@ -368,7 +368,11 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
   beside the program (or in the folder it is started from); Linux needs `libft4222.so`.
   Only one program at a time can read the scope.
 - **SPAN** sets the radio's span. The levels are not calibrated in dB.
-- **TUNE** starts the radio's antenna tuner. NTCH is the auto notch.
+- **AVG** averages the scope: 4 (the default) draws a waterfall line for every fourth frame.
+- **TUNE** sends a carrier at 10 W (or less, if the radio is set lower) until it is clicked
+  again. It switches the radio to CW and lowers the power, keys only once the radio
+  confirms both, and puts the mode and power back afterwards. If CW gives no carrier it
+  uses RTTY instead. NTCH is the auto notch.
 - Not there for a Yaesu: CW sending and decoding, SUB, MIC/LINE, SPKRS and the Hamlib
   connection to the radio. (The Hamlib *server*, for WSJT-X and loggers, works as usual.)
 - `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,

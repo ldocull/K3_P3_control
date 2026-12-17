@@ -15,7 +15,7 @@ use std::{
     ffi::{c_char, c_void, CStr},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const BINS: usize = 850;
@@ -73,6 +73,43 @@ fn resync(raw: &[u8]) -> Option<usize> {
         return Some(lead);
     }
     raw.windows(4).rposition(|w| w == SYNC).map(|i| i + 4)
+}
+
+/// A running average of the frames, and a count of waterfall lines (one per `n` frames).
+#[derive(Default)]
+pub struct Smoother {
+    pub db: Vec<f32>,
+    pub lines: u64,
+    frames: u32,
+    at: (i64, i64),
+}
+
+impl Smoother {
+    pub fn add(&mut self, f: &Frame, n: u32) {
+        let n = n.max(1);
+        if self.at.1 != f.span_hz || self.db.len() != f.db.len() {
+            self.db = f.db.clone();
+        } else {
+            // Tuned: move the average along, so signals stay sharp instead of smearing
+            let by = ((f.center_hz - self.at.0) as f64 / f.span_hz as f64 * f.db.len() as f64).round() as i64;
+            let old = std::mem::take(&mut self.db);
+            self.db = f
+                .db
+                .iter()
+                .enumerate()
+                .map(|(i, &new)| match usize::try_from(i as i64 + by).ok().and_then(|j| old.get(j)) {
+                    Some(o) => o + (new - o) / n as f32,
+                    None => new,
+                })
+                .collect();
+        }
+        self.at = (f.center_hz, f.span_hz);
+        self.frames += 1;
+        if self.frames >= n {
+            self.frames = 0;
+            self.lines += 1;
+        }
+    }
 }
 
 pub enum Event {
@@ -239,9 +276,11 @@ pub fn run(running: &AtomicBool, is_tx: impl Fn() -> bool, mut on: impl FnMut(Ev
         };
         on(Event::Status("FT-710 scope: waiting for data".into(), false));
         let (mut bad, mut good) = (0u32, false);
+        let (mut count, mut since) = (0u32, Instant::now());
         while on_air() && bad < 24 {
             if is_tx() {
                 thread::sleep(Duration::from_millis(25));
+                (count, since) = (0, Instant::now());
                 continue;
             }
             if !api.read(h, &mut raw) {
@@ -254,6 +293,12 @@ pub fn run(running: &AtomicBool, is_tx: impl Fn() -> bool, mut on: impl FnMut(Ev
                     on(Event::Status("FT-710 scope (USB)".into(), true));
                 }
                 (good, bad) = (true, 0);
+                count += 1;
+                let t = since.elapsed().as_secs_f32();
+                if t >= 3.0 {
+                    on(Event::Status(format!("FT-710 scope (USB) {:.0}/s", count as f32 / t), true));
+                    (count, since) = (0, Instant::now());
+                }
                 on(Event::Frame(f));
             } else {
                 bad += 1;
@@ -325,5 +370,26 @@ mod tests {
         let slipped = &stream[FRAME - 12..2 * FRAME - 12];
         assert!(decode(slipped).is_none());
         assert_eq!(resync(slipped), Some(12));
+    }
+
+    #[test]
+    fn averaging_slows_and_follows_tuning() {
+        let f = |center_hz: i64, at: usize| {
+            let mut db = vec![-120.0f32; BINS];
+            db[at] = -40.0;
+            Frame { db, span_hz: 850_000, center_hz }
+        };
+        let mut s = Smoother::default();
+        for _ in 0..8 {
+            s.add(&f(14_000_000, 400), 4);
+        }
+        assert_eq!(s.lines, 2); // a line every fourth frame
+        // Up 10 kHz is 10 points: the signal moves left, and its average with it
+        s.add(&f(14_010_000, 390), 4);
+        assert!(s.db[390] > -41.0 && s.db[400] < -119.0);
+        // One burst of noise barely shows
+        s.add(&f(14_010_000, 100), 4);
+        assert_eq!(s.db[100], -100.0);
+        assert_eq!(s.lines, 2);
     }
 }
