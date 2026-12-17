@@ -137,13 +137,13 @@ pub fn mode_from_text(comment: &str, freq_hz: i64) -> String {
 
 /// FT8 / FT4 dial frequencies (kHz). A spot on one of these, or up to 3 kHz above it
 /// (dial + audio offset), is taken as that mode.
-const FT8_DIALS_KHZ: [i64; 13] = [
-    1840, 3573, 5357, 7074, 10136, 14074, 18100, 21074, 24915, 28074, 50313, 144174, 432174,
+const FT8_DIALS_KHZ: [i64; 12] = [
+    1840, 3573, 5357, 7074, 10136, 14074, 18100, 21074, 24915, 28074, 50313, 144174,
 ];
 const FT4_DIALS_KHZ: [i64; 10] =
     [3575, 7047, 10140, 14080, 18104, 21140, 24919, 28180, 50318, 144170];
 /// Top of the CW segment of each band (Hz): (band start, band end, CW below this).
-const CW_SEGMENTS: [(i64, i64, i64); 12] = [
+const CW_SEGMENTS: [(i64, i64, i64); 11] = [
     (1_800_000, 2_000_000, 1_840_000),
     (3_500_000, 4_000_000, 3_600_000),
     (7_000_000, 7_300_000, 7_125_000),
@@ -154,9 +154,8 @@ const CW_SEGMENTS: [(i64, i64, i64); 12] = [
     (24_890_000, 24_990_000, 24_930_000),
     (28_000_000, 29_700_000, 28_300_000),
     (50_000_000, 54_000_000, 50_100_000),
-    // Weak-signal parts only; the rest is mostly FM and repeaters
+    // 2 m: the weak-signal part only; the rest is mostly FM and repeaters
     (144_000_000, 144_300_000, 144_100_000),
-    (432_000_000, 432_400_000, 432_100_000),
 ];
 
 /// The usual mode at a frequency, for spots that do not say: FT8 / FT4 at their calling

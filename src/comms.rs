@@ -326,12 +326,10 @@ fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
 pub struct RigState {
     pub frequency: i64,
     pub frequency_b: i64,
-    // 2 m / 70 cm ticked in Setup: the radio has the module or a transverter for it
+    // 2 m ticked in Setup: the radio has the module or a transverter for it
     pub has_2m: bool,
-    pub has_70cm: bool,
-    // Last VFO A frequency read on 2 m and on 70 cm, to return to
+    // Last VFO A frequency read on 2 m, to return to
     pub last_2m: Option<i64>,
-    pub last_70cm: Option<i64>,
     // TX / RX VFO selection (FT; / FR;) -- split = TX on B while RX on A
     pub tx_vfo_b: bool,
     pub rx_vfo_b: bool,
@@ -411,9 +409,7 @@ impl Default for RigState {
             frequency: 14_074_000,
             frequency_b: 14_074_000,
             has_2m: false,
-            has_70cm: false,
             last_2m: None,
-            last_70cm: None,
             tx_vfo_b: false,
             rx_vfo_b: false,
             band_b: None,
@@ -465,21 +461,19 @@ impl RigState {
         self.tx_vfo_b && !self.rx_vfo_b
     }
 
-    /// A frequency the radio may be sent to: up to 60 MHz, and 2 m / 70 cm when ticked in
+    /// A frequency the radio may be sent to: up to 60 MHz, and 2 m when ticked in
     /// Setup. (Asked for a band it lacks, a K3 goes to the nearest one it has instead.)
     pub fn can_tune(&self, hz: i64) -> bool {
         match crate::rigctl::band_of_hz(hz) {
             Some(BAND_2M) => self.has_2m,
-            Some(BAND_70CM) => self.has_70cm,
             _ => (100_000..=60_000_000).contains(&hz),
         }
     }
 
-    /// Where to go when 2 m / 70 cm is picked: where VFO A last was on it.
+    /// Where to go when 2 m is picked: where VFO A last was on it.
     pub fn vhf_start_hz(&self, band: u8) -> i64 {
         match band {
             BAND_2M => self.last_2m,
-            BAND_70CM => self.last_70cm,
             _ => None,
         }
         .unwrap_or_else(|| band_default_hz(band))
@@ -502,26 +496,29 @@ pub fn band_list() -> &'static [(&'static str, u8)] {
     ]
 }
 
-/// App codes for the bands above 6 m. Not radio codes: a K3 / KX3 reports these as one of
-/// its transverter bands (BN 16-24), whichever the owner assigned, so the app tells them by
-/// frequency and selects them by frequency, never with BN.
+/// App code for 2 m. Not a radio code: a K3 / KX3 reports 2 m as one of its transverter
+/// bands (BN 16-24), whichever the owner assigned, so the app tells it by frequency and
+/// selects it by frequency, never with BN.
 pub const BAND_2M: u8 = 102;
-pub const BAND_70CM: u8 = 170;
 
-/// The VHF / UHF bands the app knows, in the same form as `band_list`.
-pub const VHF_BANDS: [(&str, u8); 2] = [("2 M", BAND_2M), ("70 CM", BAND_70CM)];
+/// The bands above 6 m the app knows, in the same form as `band_list`.
+pub const VHF_BANDS: [(&str, u8); 1] = [("2 M", BAND_2M)];
+
+/// Top of 6 m. Above it the signal leaves by the 2 m module's own antenna jack, so the HF
+/// amplifier, antenna switch and tuner must not follow or be keyed.
+pub const TOP_OF_6M_HZ: i64 = 54_000_000;
 
 pub fn is_vhf(band: Option<u8>) -> bool {
     VHF_BANDS.iter().any(|&(_, id)| Some(id) == band)
 }
 
-/// Every band: `band_list` (160 M to 6 M, the radio's own BN codes), then 2 M and 70 CM.
+/// Every band: `band_list` (160 M to 6 M, the radio's own BN codes), then 2 M.
 pub fn all_bands() -> impl Iterator<Item = (&'static str, u8)> {
     band_list().iter().copied().chain(VHF_BANDS)
 }
 
-/// The band to show for a BN / BN$ report: a transverter band (16-24) on 2 m or 70 cm is
-/// that band; any other code is kept as it is.
+/// The band to show for a BN / BN$ report: a transverter band (16-24) on 2 m is
+/// 2 M; any other code is kept as it is.
 pub fn band_from_report(code: u8, hz: i64) -> u8 {
     match crate::rigctl::band_of_hz(hz) {
         Some(b) if (16..=24).contains(&code) && is_vhf(Some(b)) => b,
@@ -584,7 +581,6 @@ pub fn band_default_hz(band_id: u8) -> i64 {
         9 => 28_400_000,  // 10 M
         10 => 50_125_000, // 6 M
         BAND_2M => 144_200_000,
-        BAND_70CM => 432_100_000,
         _ => 14_200_000,
     }
 }
@@ -692,6 +688,7 @@ pub fn serial_worker(
     // opens, and again at the start of each transmission. These track when it is due.
     let mut tm0_sent = false;
     let mut prev_tx = false;
+    let mut vfo_check_due = false;
     let mut port_was_open = false;
     let mut last_cw_poll = Instant::now();
     let mut last_slow_poll = Instant::now();
@@ -845,7 +842,7 @@ pub fn serial_worker(
                                 st.is_tx = tx;
                                 if tx {
                                     st.pwr_bars = val;
-                                    // 10 W a bar on HF; on 2 m / 70 cm (10 W at most) 1 W a bar
+                                    // 10 W a bar on HF; on 2 m (10 W at most) 1 W a bar
                                     let vhf = is_vhf(crate::rigctl::band_of_hz(st.frequency));
                                     st.pwr_watts = val * if vhf { 1.0 } else { 10.0 };
                                 } else {
@@ -879,17 +876,16 @@ pub fn serial_worker(
                                     changed |= st.frequency != f;
                                     st.frequency = f;
                                     let band = crate::rigctl::band_of_hz(f);
-                                    match band {
-                                        Some(BAND_2M) => st.last_2m = Some(f),
-                                        Some(BAND_70CM) => st.last_70cm = Some(f),
-                                        _ => {}
+                                    if band == Some(BAND_2M) {
+                                        st.last_2m = Some(f);
                                     }
                                     // The radio's BN only says "transverter band" here
                                     if is_vhf(band) && st.band_a != band {
                                         st.band_a = band;
                                         st.band_id = band;
                                     }
-                                    if band.is_some() && band != fa_band_seen {
+                                    // (not while transmitting: the next read in receive does it)
+                                    if band.is_some() && band != fa_band_seen && !st.is_tx {
                                         let first = fa_band_seen.is_none();
                                         fa_band_seen = band;
                                         // Not at start-up: only when A actually changes band
@@ -1168,6 +1164,19 @@ pub fn serial_worker(
                 tm0_sent = false;
             }
             port_was_open = true;
+            // With 2 m fitted, read the VFOs once as a transmission starts: they are not polled
+            // during it, and a band just changed at the radio may not have been seen yet. The
+            // HF amplifier must not stay keyed on 2 m.
+            if is_tx && !prev_tx {
+                vfo_check_due = rig_state.lock().unwrap().has_2m;
+            }
+            if vfo_check_due && !quiet {
+                vfo_check_due = false;
+                if is_tx {
+                    cat_log("->", "FT;FB;FA;");
+                    let _ = p.write_all(b"FT;FB;FA;");
+                }
+            }
             prev_tx = is_tx;
 
             let kx3 = kx3_active.load(Ordering::Relaxed);
@@ -1319,12 +1328,12 @@ mod tests {
     #[test]
     fn transverter_band_is_told_by_frequency() {
         assert_eq!(band_from_report(16, 144_200_000), BAND_2M);
-        assert_eq!(band_from_report(24, 432_100_000), BAND_70CM);
+        assert_eq!(band_from_report(24, 146_520_000), BAND_2M);
         assert_eq!(band_from_report(16, 14_074_000), 16); // frequency not read yet
         assert_eq!(band_from_report(5, 144_200_000), 5); // just left 2 m
         assert_eq!(band_from_report(16, 222_100_000), 16);
         assert_eq!(band_name_of(Some(BAND_2M)), Some("2 M"));
-        assert_eq!(band_id_of("70 CM"), Some(BAND_70CM));
+        assert_eq!(band_id_of("2 M"), Some(BAND_2M));
     }
 
     #[test]

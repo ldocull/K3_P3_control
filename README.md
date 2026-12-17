@@ -357,20 +357,20 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 - The **PX3** has no video output. Use the **I/Q panadapter** below, or set
   **Panadapter: None** with **Deck: K3 LCD** for the LCD display.
 
-### 2 m and 70 cm
+### 2 m
 
 For a KX3 with the KX3-2M module, a K3 / K3S with the K144XV, or a transverter set up in the
-radio: in **Setup**, under **Radio**, tick **2 m** (or **70 cm**).
+radio: in **Setup**, under **Radio**, tick **2 m**.
 
 - **2 M** then appears with the band buttons. The radio has no band code for it, so the app
   goes there by frequency: to where VFO A last was on 2 m since the app started, else 144.200.
-- WSJT-X (Hamlib), N3FJP and typed frequencies may go to 144-148 MHz (420-450 MHz for 70 cm).
+- WSJT-X (Hamlib), N3FJP and typed frequencies may go to 144-148 MHz.
   While the box is not ticked they are refused, as a radio without the band would go to
   another one instead.
 - Above 100 MHz the readouts drop the last digit, as the KX3 does: 144.200.00.
 - The power meter scale is 0-4 W on a KX3 and 0-12 W on a K3.
 - The HF antenna switch, KAT500 and GPA100 are left as they were on the last HF band: the
-  2 m signal does not go through them.
+  2 m signal does not go through them. The GPA100 is never keyed over Bluetooth above 6 m.
 
 ### I/Q panadapter (sound card)
 
@@ -569,7 +569,7 @@ with buttons to turn it. It talks to **PstRotatorAz** over UDP:
   call in the log line (or, with none, the heading PstRotatorAz is turning to). Both show
   as numbers beside the compass. N is at the top, with degrees marked every 30.
 - **Only on the rotator's bands**: in **Setup**, under **Rotator**, tick the bands your
-  rotatable antenna covers (40 M to 6 M, 2 M and 70 CM; 20, 15 and 10 M to start with). The compass comes
+  rotatable antenna covers (40 M to 6 M, and 2 M; 20, 15 and 10 M to start with). The compass comes
   and goes as VFO A changes band, and on a band not ticked nothing turns, even in AUTO. If
   the antenna is still turning when you change band, the compass stays, with **STOP**,
   until it stops.

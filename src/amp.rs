@@ -188,12 +188,10 @@ impl Amp {
         }
     }
 
-    /// Call every frame: VFO A (Hz, None when the radio is not connected) and TX
-    pub fn feed(&self, freq_hz: Option<i64>, ptt: bool) {
-        let feed = RigFeed {
-            freq_hz: freq_hz.filter(|&f| f > 0).map(|f| f as u64),
-            ptt,
-        };
+    /// Call every frame: VFO A (Hz, None when the radio is not connected), the frequency of
+    /// the VFO that transmits, and TX
+    pub fn feed(&self, freq_hz: Option<i64>, tx_hz: Option<i64>, tx: bool) {
+        let feed = rig_feed(*self.rig_tx.borrow(), freq_hz, tx_hz, tx);
         self.rig_tx.send_if_modified(|cur| {
             if *cur == feed {
                 false
@@ -372,6 +370,20 @@ async fn write(p: &Peripheral, ch: &Characteristic, frame: &[u8]) -> Result<(), 
         WriteType::WithResponse
     };
     p.write(ch, frame, kind).await.map_err(|e| e.to_string())
+}
+
+/// What the amplifier is told about the radio. It covers 160 to 6 m, so above 6 m it is never
+/// keyed, whichever VFO is up there, and it stays on the last band it was given.
+fn rig_feed(last: RigFeed, freq_hz: Option<i64>, tx_hz: Option<i64>, tx: bool) -> RigFeed {
+    let above = |hz: Option<i64>| hz.is_some_and(|f| f > crate::comms::TOP_OF_6M_HZ);
+    RigFeed {
+        freq_hz: if above(freq_hz) {
+            last.freq_hz
+        } else {
+            freq_hz.filter(|&f| f > 0).map(|f| f as u64)
+        },
+        ptt: tx && !above(freq_hz) && !above(tx_hz),
+    }
 }
 
 /// VFO A to send, if it moved: a new band at once, tuning within a band at most every
@@ -612,5 +624,27 @@ mod tests {
         assert_eq!(send_freq(feed(7_075_000), &mut last, &mut at), Some(7_075_000));
         // No radio: nothing
         assert_eq!(send_freq(RigFeed::default(), &mut last, &mut at), None);
+    }
+
+    /// PTT over Bluetooth must never key the amplifier above 6 m
+    #[test]
+    fn never_keyed_above_6m() {
+        let last = RigFeed { freq_hz: Some(14_200_000), ptt: false };
+        let keyed = |a: i64, tx_hz: i64| rig_feed(last, Some(a), Some(tx_hz), true).ptt;
+        // 160 m to the top of 6 m: as always
+        assert!(keyed(1_840_000, 1_840_000));
+        assert!(keyed(50_313_000, 50_313_000));
+        assert!(keyed(54_000_000, 54_000_000));
+        // 2 m, and split with either VFO there
+        assert!(!keyed(54_000_001, 54_000_001));
+        assert!(!keyed(144_200_000, 144_200_000));
+        assert!(!keyed(14_200_000, 144_200_000));
+        assert!(!keyed(144_200_000, 14_200_000));
+        // It is not told about 2 m, so it stays on its last band; back on HF it follows
+        let on_2m = rig_feed(last, Some(144_200_000), Some(144_200_000), true);
+        assert_eq!(on_2m.freq_hz, Some(14_200_000));
+        assert!(!on_2m.ptt);
+        assert_eq!(rig_feed(on_2m, Some(7_074_000), Some(7_074_000), true).freq_hz, Some(7_074_000));
+        assert!(!rig_feed(last, Some(14_200_000), Some(14_200_000), false).ptt);
     }
 }
