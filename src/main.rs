@@ -3900,12 +3900,9 @@ impl ElecraftP3App {
     /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
     /// K3 sends the text as RTTY or PSK31 there).
     fn cw_mode_ok(&self) -> bool {
-        // (A Yaesu only plays its stored messages: no text from here)
-        !self.config.radio.is_yaesu()
-            && matches!(
-            self.rig_state.lock().unwrap().mode_a,
-            Some(3) | Some(7) | Some(6) | Some(9)
-        )
+        let mode = self.rig_state.lock().unwrap().mode_a;
+        // (a Yaesu's keyer memories are CW only)
+        matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
     }
 
     /// VFO A is in CW or CW-REV: where the CW decode line and the decoder belong.
@@ -5280,7 +5277,12 @@ impl eframe::App for ElecraftP3App {
 
                         // Row 2: SPOT, TUNE, SUB
                         ui.horizontal(|ui| {
-                            if widgets::pill_button(ui, "SPOT", false, "Spot tone (SPOT)").clicked()
+                            let (name, what) = if yaesu {
+                                ("ZIN", "Zero in: tune to the CW signal you are hearing (CW only)")
+                            } else {
+                                ("SPOT", "Spot tone (SPOT)")
+                            };
+                            if widgets::pill_button(ui, name, false, what).clicked()
                             {
                                 self.send_cat(&format!("SWT{};", sw.spot));
                             }
@@ -5853,7 +5855,7 @@ impl eframe::App for ElecraftP3App {
                         }
                         ui.separator();
                         ui.label(egui::RichText::new("AVG:").strong());
-                        for n in [1u32, 2, 4, 8, 16] {
+                        for n in [1u32, 2, 4, 8, 16, 32] {
                             if ui
                                 .selectable_label(self.config.scope_avg == n, format!(" {} ", n))
                                 .on_hover_text(

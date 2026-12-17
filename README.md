@@ -373,7 +373,13 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
   again. It switches the radio to CW and lowers the power, keys only once the radio
   confirms both, and puts the mode and power back afterwards. If CW gives no carrier it
   uses RTTY instead. NTCH is the auto notch.
-- Not there for a Yaesu: CW sending and decoding, SUB, MIC/LINE, SPKRS and the Hamlib
+- **ZIN** is in SPOT's place: it tunes to the CW signal you are hearing (CW only).
+- **CW messages and keyboard sending** (F1-F10, F12) work in CW. The radio has no command for
+  sending text directly, so the app writes it to the radio's **keyer memory 5** and plays
+  it, 50 characters at a time, turning break-in (BK-IN) on if it is off. Your own message
+  and break-in setting go back 20 seconds after the last CW. If you quit before then,
+  memory 5 keeps the last text sent. `*`, `%` and `!` are sent as the letters SK, AS and VE.
+- Not there for a Yaesu: CW decoding, SUB, MIC/LINE, SPKRS and the Hamlib
   connection to the radio. (The Hamlib *server*, for WSJT-X and loggers, works as usual.)
 - `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,
   start the program with `K3P3_CAT_LOG=1` and look in `cat_log.txt`.

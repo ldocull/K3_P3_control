@@ -13,9 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Filter widths (Hz) by SH number, from Yaesu's CAT manual (0 = the mode's default).
+/// The FT-710's filter widths (Hz) by SH number (0 = the mode's default). Its SSB chart has
+/// 2250 and 2450 where other Yaesus have 2200 and 2300; 13 = 2400 was checked on the radio.
 const SSB_WIDTHS: [u32; 24] = [
-    0, 300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2200, 2300, 2400, 2500, 2600,
+    0, 300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250, 2400, 2450, 2500, 2600,
     2700, 2800, 2900, 3000, 3200, 3500, 4000,
 ];
 const CW_WIDTHS: [u32; 22] = [
@@ -96,8 +97,78 @@ enum Tune {
     Restore { next: Instant, tries: u32 },
 }
 
+/// The keyer memory CW text goes through (the last of the radio's five)
+const CW_MEMORY: char = '5';
+/// Characters one keyer memory holds
+const CW_MEMORY_CHARS: usize = 50;
+/// Text arrives in pieces: play it once this long has passed without more
+const CW_GATHER: Duration = Duration::from_millis(350);
+/// After this long with no CW, the radio's own message and break-in setting go back
+const CW_IDLE: Duration = Duration::from_secs(20);
+
+/// CW text, in place of the K3's KY: it is written to a keyer memory and played, one
+/// memoryful after another. (Never with TX1, which in CW sends a carrier.)
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cw {
+    Idle,
+    /// Asked whether break-in is on and what the memory holds
+    Ask { until: Instant },
+    /// Playing; it should be over at `until`
+    Play { until: Instant, asked: Instant },
+}
+
+/// Length of `text` in Morse, in dots, with the gap after it
+fn morse_dots(text: &str) -> u32 {
+    text.chars()
+        .map(|c| {
+            let code = match c {
+                ' ' => return 4, // after a letter's 3, makes 7
+                'A' => ".-", 'B' => "-...", 'C' => "-.-.", 'D' => "-..", 'E' => ".", 'F' => "..-.",
+                'G' => "--.", 'H' => "....", 'I' => "..", 'J' => ".---", 'K' => "-.-", 'L' => ".-..",
+                'M' => "--", 'N' => "-.", 'O' => "---", 'P' => ".--.", 'Q' => "--.-", 'R' => ".-.",
+                'S' => "...", 'T' => "-", 'U' => "..-", 'V' => "...-", 'W' => ".--", 'X' => "-..-",
+                'Y' => "-.--", 'Z' => "--..", '0' => "-----", '1' => ".----", '2' => "..---",
+                '3' => "...--", '4' => "....-", '5' => ".....", '6' => "-....", '7' => "--...",
+                '8' => "---..", '9' => "----.",
+                _ => "-.-.-.",
+            };
+            code.chars().map(|e| if e == '-' { 4 } else { 2 }).sum::<u32>() + 2
+        })
+        .sum()
+}
+
+/// The K3's text as the radio can send it. `=` (BT), `+` (AR) and `(` (KN) are the same
+/// Morse; the K3's other prosign characters are spelled out.
+fn yaesu_text(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        match c {
+            'A'..='Z' | '0'..='9' | ' ' | '.' | ',' | '?' | '/' | '-' | '=' | '+' | '(' | ')' | '\'' | '"' | ':' => {
+                out.push(c)
+            }
+            '*' => out.push_str("SK"),
+            '%' => out.push_str("AS"),
+            '!' => out.push_str("VE"),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct YaesuLink<P> {
     port: P,
+    cw: Cw,
+    cw_text: String,
+    /// When text last came, and when the last of it was played
+    cw_last: Instant,
+    wpm: u32,
+    /// What the keyer memory held, and break-in as it was, while they are borrowed
+    memory_was: Option<String>,
+    break_in_was_off: bool,
+    got_break_in: Option<bool>,
+    got_tx: Option<bool>,
+    /// Keyed by the app's own PTT
+    ptt: bool,
     tune: Tune,
     /// Mode and watts before TUNE
     before: (char, u32),
@@ -121,7 +192,6 @@ pub struct YaesuLink<P> {
     split: bool,
     nr: bool,
     notch: bool,
-    spot: bool,
     pitch: u32,
     width: u32,
 }
@@ -130,6 +200,15 @@ impl<P: Read + Write> YaesuLink<P> {
     pub fn new(port: P) -> Self {
         YaesuLink {
             port,
+            cw: Cw::Idle,
+            cw_text: String::new(),
+            cw_last: Instant::now(),
+            wpm: 20,
+            memory_was: None,
+            break_in_was_off: false,
+            got_break_in: None,
+            got_tx: None,
+            ptt: false,
             tune: Tune::Off,
             before: ('2', 0),
             tune_mode: '3',
@@ -147,7 +226,6 @@ impl<P: Read + Write> YaesuLink<P> {
             split: false,
             nr: false,
             notch: false,
-            spot: false,
             pitch: 600,
             width: 2400,
         }
@@ -184,13 +262,107 @@ impl<P: Read + Write> YaesuLink<P> {
         format!("PC{:03};MD0{};PC{:03};MD0;PC;", watts, mode, watts)
     }
 
+    /// Stop CW: the radio ignores TX0 alone while a memory plays
+    fn cw_stop(&mut self) -> &'static str {
+        self.cw_text.clear();
+        self.cw_last = Instant::now();
+        if std::mem::replace(&mut self.cw, Cw::Idle) == Cw::Idle {
+            ""
+        } else {
+            "KY00;"
+        }
+    }
+
+    /// CW's next step, if it is time for one
+    fn cw_step(&mut self) -> String {
+        let now = Instant::now();
+        match self.cw {
+            Cw::Idle if !self.cw_text.trim().is_empty() => {
+                let gathered = now >= self.cw_last + CW_GATHER || self.cw_text.len() >= CW_MEMORY_CHARS;
+                if !gathered || self.tune != Tune::Off || self.ptt || !self.is_cw() {
+                    if !self.is_cw() {
+                        self.cw_text.clear();
+                    }
+                    return String::new();
+                }
+                self.got_break_in = None;
+                self.cw = Cw::Ask { until: now + Duration::from_millis(400) };
+                let memory = if self.memory_was.is_none() { format!("KM{};", CW_MEMORY) } else { String::new() };
+                return format!("BI;KS;{}", memory);
+            }
+            Cw::Idle => {
+                if (self.memory_was.is_some() || self.break_in_was_off) && now >= self.cw_last + CW_IDLE {
+                    return self.cw_give_back();
+                }
+            }
+            Cw::Ask { until } => {
+                if (self.got_break_in.is_some() && self.memory_was.is_some()) || now >= until {
+                    let mut send = String::new();
+                    if self.got_break_in == Some(false) {
+                        // Without break-in the radio only makes the sidetone
+                        self.break_in_was_off = true;
+                        send.push_str("BI1;");
+                    }
+                    // As much as fits, up to a space if there is one
+                    let text = self.cw_text.trim_start().to_string();
+                    let cut = if text.len() <= CW_MEMORY_CHARS {
+                        text.len()
+                    } else {
+                        text[..=CW_MEMORY_CHARS].rfind(' ').filter(|&i| i > 0).unwrap_or(CW_MEMORY_CHARS)
+                    };
+                    let part = text[..cut].trim_end().to_string();
+                    self.cw_text = text[cut..].to_string();
+                    let ms = morse_dots(&part) as u64 * 1200 / self.wpm.max(4) as u64;
+                    let until = now + Duration::from_millis(ms + 250);
+                    self.got_tx = None;
+                    self.cw = Cw::Play { until, asked: until };
+                    self.cw_last = until;
+                    send.push_str(&format!("KM{}{};KY0{};", CW_MEMORY, part, CW_MEMORY));
+                    return send;
+                }
+            }
+            Cw::Play { until, asked } if now >= until => {
+                // Over when the radio says it is receiving
+                if self.got_tx == Some(false) && asked > until {
+                    self.cw = Cw::Idle;
+                    self.cw_last = now - if self.cw_text.is_empty() { Duration::ZERO } else { CW_GATHER };
+                } else if now >= until + Duration::from_secs(6) {
+                    // It should have stopped long ago: make sure
+                    self.cw = Cw::Idle;
+                    if !self.ptt {
+                        self.cw_text.clear();
+                        return "KY00;TX0;".into();
+                    }
+                } else if now >= asked {
+                    self.got_tx = None;
+                    self.cw = Cw::Play { until, asked: now + Duration::from_millis(100) };
+                    return "TX;".into();
+                }
+            }
+            Cw::Play { .. } => {}
+        }
+        String::new()
+    }
+
+    /// Put back the radio's own message and break-in setting
+    fn cw_give_back(&mut self) -> String {
+        let mut send = String::new();
+        if let Some(m) = self.memory_was.take().filter(|m| !m.is_empty()) {
+            send.push_str(&format!("KM{}{};", CW_MEMORY, m));
+        }
+        if std::mem::take(&mut self.break_in_was_off) {
+            send.push_str("BI0;");
+        }
+        send
+    }
+
     fn tune_start(&mut self) -> String {
         match self.tune {
             Tune::Off => {
                 self.got_mode = None;
                 self.got_watts = None;
                 self.tune = Tune::Ask { until: Instant::now() + Duration::from_secs(2) };
-                "MD0;PC;".into()
+                format!("{}MD0;PC;", self.cw_stop())
             }
             // Pressed again before everything was back: `before` still holds
             Tune::Restore { .. } => self.tune_set(0),
@@ -343,8 +515,19 @@ impl<P: Read + Write> YaesuLink<P> {
             "RA" => return "RA0;".into(),
             // NR and notch, which the K3 reports together
             "DS" => return "NR0;BC0;".into(),
-            "TX" => return "TX1;".into(),
-            "RX" => return self.tune_stop(),
+            "TX" => {
+                self.ptt = true;
+                return format!("{}TX1;", self.cw_stop());
+            }
+            "RX" => {
+                self.ptt = false;
+                return format!("{}{}", self.cw_stop(), self.tune_stop());
+            }
+            // Room for more text?
+            "KY" => {
+                self.say(if self.cw_text.len() < 3 * CW_MEMORY_CHARS { "KY0;" } else { "KY1;" });
+                return String::new();
+            }
             // The K3's buttons
             "SWT11" => return "SV;".into(),
             "SWT13" => return "AB;".into(),
@@ -353,8 +536,8 @@ impl<P: Read + Write> YaesuLink<P> {
                 return format!("ST{};", on(self.split));
             }
             "SWT42" => {
-                self.spot = self.is_cw() && !self.spot;
-                return format!("CS{};", on(self.spot));
+                // ZIN: tune to the CW signal being heard
+                return if self.is_cw() { "ZI0;".into() } else { String::new() };
             }
             "SWH16" => return self.tune_start(),
             "SWT34" => {
@@ -391,6 +574,14 @@ impl<P: Read + Write> YaesuLink<P> {
                     }
                     return format!("{}{:09};", name, hz);
                 }
+                "KY" => {
+                    if arg.contains('\u{4}') {
+                        return format!("{}TX0;", self.cw_stop());
+                    }
+                    // (a space, then the text)
+                    self.cw_text.push_str(&yaesu_text(arg.strip_prefix(' ').unwrap_or(arg)));
+                    self.cw_last = Instant::now();
+                }
                 // The same band numbers on both
                 "BN" if digits(arg) => return format!("BS{};", arg),
                 "MD" => {
@@ -423,7 +614,8 @@ impl<P: Read + Write> YaesuLink<P> {
                     }
                 }
                 "KS" if digits(arg) => {
-                    return format!("KS{:03};", arg.parse::<u32>().unwrap_or(20).clamp(4, 60))
+                    self.wpm = arg.parse::<u32>().unwrap_or(20).clamp(4, 60);
+                    return format!("KS{:03};", self.wpm);
                 }
                 "BW" if digits(arg) => {
                     if matches!(self.mode, '4' | '5' | 'A' | 'B' | 'D' | 'F') {
@@ -499,6 +691,13 @@ impl<P: Read + Write> YaesuLink<P> {
             }
             "TX" => {
                 let tx = flag(arg);
+                self.got_tx = Some(tx == '1');
+                if let Cw::Play { until, .. } = self.cw {
+                    // Break-in drops to receive between words: still sending
+                    if Instant::now() < until {
+                        return self.say("TQ1;");
+                    }
+                }
                 match self.tune {
                     // Between CW and RTTY, and until the carrier has been seen: still tuning,
                     // as far as the app knows (an answer from just before keying may say 0,
@@ -588,8 +787,12 @@ impl<P: Read + Write> YaesuLink<P> {
             "PA" => self.say(&format!("PA{};", flag(&arg[1..]))),
             "RA" => self.say(&format!("RA0{};", flag(&arg[1..]))),
             "VX" => self.say(&format!("VX{};", flag(arg))),
-            "KS" => self.say(&format!("KS{};", arg)),
-            "CS" => self.spot = flag(arg) == '1',
+            "KS" => {
+                self.wpm = arg.parse().unwrap_or(self.wpm);
+                self.say(&format!("KS{};", arg));
+            }
+            "BI" => self.got_break_in = Some(flag(arg) == '1'),
+            "KM" if arg.starts_with(CW_MEMORY) => self.memory_was = Some(arg[1..].to_string()),
             _ => {}
         }
     }
@@ -600,13 +803,15 @@ fn is_question(cmd: &str) -> bool {
     matches!(
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
-            | "PC" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS"
+            | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS"
     )
 }
 
 impl<P: Read + Write> Read for YaesuLink<P> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let step = self.tune_step();
+        self.send(&step)?;
+        let step = self.cw_step();
         self.send(&step)?;
         if self.out.is_empty() {
             let mut tmp = [0u8; 512];
@@ -640,7 +845,8 @@ impl<P: Read + Write> Write for YaesuLink<P> {
     fn write(&mut self, buf: &[u8]) -> Result<usize> {
         let text: String = buf.iter().map(|&b| b as char).collect();
         let mut send = String::new();
-        for c in text.split(';').map(str::trim).filter(|c| !c.is_empty()) {
+        // (spaces count in CW text)
+        for c in text.split(';').map(|c| c.trim_matches(['\r', '\n'])).filter(|c| !c.is_empty()) {
             send.push_str(&self.translate(c));
         }
         self.send(&send)?;
@@ -719,7 +925,7 @@ mod tests {
         assert_eq!(heard(&mut l, "TX2;TX0;"), "TQ1;TQ0;");
         for c in [
             "TT0;FB;FT;FR;LK;LK$;KS;", "AN;GT;PA;RA;BW;IS;CW;VX;NB;IC;", "K31;DS;K30;", "TM0;", "TB;",
-            "FA;FB;BN;MD;LK;LK$;KS;TQ;", "BG;SW;PO;", "KY CQ TEST;KY;", "SWT42;", "#SPN;#MFA 00014074000;",
+            "FA;FB;BN;MD;LK;LK$;KS;TQ;", "BG;SW;PO;", "KY CQ TEST;KY;", "SWT42;", // (text waits to be gathered) "#SPN;#MFA 00014074000;",
             "MN015;MP000;MN053;UP;UP;UP;MN255;", "SB1;SB;", "SWH11;", "BW0270;IS 1500;",
         ] {
             let s = sent(&mut l, c);
@@ -742,7 +948,8 @@ mod tests {
     #[test]
     fn filter_width_and_shift() {
         let mut l = link();
-        assert_eq!(heard(&mut l, "MD02;SH0014;IS00+0000;"), "MD2;BW0240;IS 1500;");
+        assert_eq!(heard(&mut l, "MD02;SH0013;"), "MD2;BW0240;"); // as on WR9R's radio
+        assert_eq!(heard(&mut l, "MD02;SH0014;IS00+0000;"), "MD2;BW0245;IS 1500;");
         assert_eq!(sent(&mut l, "BW0270;IS 1700;"), "SH0017;IS00+0200;");
         assert_eq!(heard(&mut l, "SH0017;IS00-0300;"), "BW0270;IS 1200;");
         // A small step always moves to the next width, never sticks
@@ -873,5 +1080,84 @@ mod tests {
         l.write_all(b"SWH16;").unwrap();
         r.run(&mut l, 700);
         assert_eq!(r.keyed, [('3', 5)]);
+    }
+
+    /// Run the link against a keyer that plays what is in its memory
+    fn keyer(l: &mut YaesuLink<Fake>, ms: u64, log: &mut Vec<String>, over: &mut Instant, break_in: bool) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            let _ = l.read(&mut [0u8; 512]);
+            for c in std::mem::take(&mut l.port.sent).split(';').filter(|c| !c.is_empty()) {
+                let playing = Instant::now() < *over;
+                let r = match c {
+                    "TX" => format!("TX{};", if playing { 2 } else { 0 }),
+                    "BI" => format!("BI{};", break_in as u8),
+                    "KS" => "KS060;".into(),
+                    "KM5" => "KM5MY OWN MESSAGE;".into(),
+                    _ => {
+                        if c == "KY05" {
+                            assert!(!playing, "played over the last one");
+                            let text = log.iter().rev().find(|c| c.starts_with("KM5")).unwrap();
+                            *over = Instant::now() + Duration::from_millis(morse_dots(&text[3..]) as u64 * 20);
+                        }
+                        if c == "KY00" {
+                            *over = Instant::now();
+                        }
+                        log.push(c.to_string());
+                        String::new()
+                    }
+                };
+                l.port.reply.extend(r.bytes());
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+
+    #[test]
+    fn cw_text_plays_from_a_memory() {
+        let (mut l, mut log, mut over) = (link(), vec![], Instant::now());
+        heard(&mut l, "MD03;");
+        // In pieces, as the app's keyer hands it over: spaces at the joins must survive
+        for p in ["KY CQ CQ DE WR9R ;KY;", "KY WR9R = *;KY;"] {
+            l.write_all(p.as_bytes()).unwrap();
+        }
+        keyer(&mut l, 1500, &mut log, &mut over, true);
+        assert_eq!(log, ["KM5CQ CQ DE WR9R WR9R = SK", "KY05"]);
+        // Left alone for a while, the radio gets its own message back
+        l.cw = Cw::Idle;
+        l.cw_last = Instant::now() - CW_IDLE;
+        keyer(&mut l, 50, &mut log, &mut over, true);
+        assert_eq!(log.last().unwrap(), "KM5MY OWN MESSAGE");
+    }
+
+    #[test]
+    fn long_cw_goes_in_turn_and_stops_at_once() {
+        let (mut l, mut log, mut over) = (link(), vec![], Instant::now());
+        heard(&mut l, "MD03;");
+        l.write_all(format!("KY {};", "EE ".repeat(34)).as_bytes()).unwrap(); // 102 characters
+        keyer(&mut l, 5500, &mut log, &mut over, false);
+        let sent: Vec<_> = log.iter().filter(|c| c.starts_with("KM5")).collect();
+        assert_eq!(log[0], "BI1"); // break-in was off
+        assert!(sent.len() >= 2 && sent.iter().all(|c| c.len() <= 53), "{:?}", sent);
+        assert!(sent.iter().all(|c| !c.contains("EEE")), "words kept whole");
+        let (mut l, mut log, mut over) = (link(), vec![], Instant::now());
+        heard(&mut l, "MD03;");
+        l.write_all(format!("KY {};", "PARIS ".repeat(20)).as_bytes()).unwrap();
+        keyer(&mut l, 900, &mut log, &mut over, true);
+        l.write_all("KY \u{4};".as_bytes()).unwrap();
+        keyer(&mut l, 800, &mut log, &mut over, true);
+        assert_eq!(log[log.len() - 2..], ["KY00", "TX0"]);
+        assert_eq!(log.iter().filter(|c| *c == "KY05").count(), 1);
+        assert!(!log.iter().any(|c| c == "TX1"), "TX1 in CW sends a carrier");
+    }
+
+    #[test]
+    fn no_cw_outside_cw_modes() {
+        let (mut l, mut log, mut over) = (link(), vec![], Instant::now());
+        heard(&mut l, "MD02;");
+        l.write_all(b"KY CQ;").unwrap();
+        keyer(&mut l, 600, &mut log, &mut over, true);
+        assert!(log.is_empty());
+        assert_eq!(morse_dots("PARIS "), 50);
     }
 }
