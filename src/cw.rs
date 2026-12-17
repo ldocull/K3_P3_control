@@ -92,6 +92,10 @@ pub fn format_serial(nr: u32, digits: u8, cut: bool) -> String {
     }
 }
 
+pub fn needs_my_call(template: &str) -> bool {
+    template.to_ascii_uppercase().contains("{MYCALL}")
+}
+
 pub fn needs_call(template: &str) -> bool {
     template.to_ascii_uppercase().contains("{CALL}")
 }
@@ -295,6 +299,7 @@ mod tests {
         assert_eq!(format_serial(15, 0, false), "15");
         assert!(needs_call("tu {call}"));
         assert!(!needs_call("CQ"));
+        assert!(needs_my_call("cq de {mycall}") && !needs_my_call("{CALL} tu"));
     }
 
     #[test]

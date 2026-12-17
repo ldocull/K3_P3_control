@@ -4010,6 +4010,12 @@ impl ElecraftP3App {
             self.cw_set_note("Messages are sent in CW or DATA mode");
             return;
         }
+        // Never call anyone without saying who is calling
+        if cw::needs_my_call(&m.text) && self.config.cw_my_call.trim().is_empty() {
+            self.cw_set_note("Not sent: your call is not set");
+            self.cw_settings_open = true;
+            return;
+        }
         if (cw::needs_call(&m.text) || cw::needs_name(&m.text)) && self.n3fjp.is_connected() {
             self.n3fjp.request_fields(&[N3_CALL_BOX, N3_NAME_BOX]);
             self.cw_waiting_call = Some((m.text, Instant::now()));
@@ -4358,14 +4364,21 @@ impl ElecraftP3App {
                         .add(
                             egui::TextEdit::singleline(&mut self.config.cw_my_call)
                                 .desired_width(90.0)
-                                .hint_text("WR9R"),
+                                .hint_text("not set"),
                         )
                         .changed();
-                    ui.label(
-                        egui::RichText::new("(sent for {MYCALL})")
-                            .small()
-                            .weak(),
-                    );
+                    if self.config.cw_my_call.trim().is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(230, 160, 40),
+                            "Enter your call: messages with {MYCALL} are not sent without it",
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("(sent for {MYCALL})")
+                                .small()
+                                .weak(),
+                        );
+                    }
                 });
                 ui.add_space(4.0);
                 while self.config.cw_macros.len() < 10 {
