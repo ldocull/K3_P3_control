@@ -13,6 +13,7 @@ mod config;
 mod cw;
 mod dxcc;
 mod feeds;
+mod ft710;
 mod iq;
 mod lcd;
 mod lightning;
@@ -27,6 +28,7 @@ mod spots;
 mod station;
 mod video;
 mod widgets;
+mod yaesu;
 
 use comms::{serial_worker, RigState, SerialCmd};
 use config::{AppConfig, CatLink, DeckView, IqSource, Radio, VERSION};
@@ -452,7 +454,7 @@ impl ElecraftP3App {
         let p3_active = Arc::new(AtomicBool::new(config.p3_present));
         let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
         let passband_active = Arc::new(AtomicBool::new(config.iq_active()));
-        let kx3_active = Arc::new(AtomicBool::new(config.radio == Radio::KX3));
+        let kx3_active = Arc::new(AtomicBool::new(config.radio != Radio::K3));
         let rig_state = Arc::new(Mutex::new(RigState {
             has_2m: config.has_2m,
             ..RigState::default()
@@ -682,6 +684,7 @@ impl ElecraftP3App {
                     }
                 },
             }),
+            IqSource::Scope => iq::Source::Ft710(Arc::clone(&self.rig_state)),
         };
         self.iq.start(
             source,
@@ -1382,12 +1385,13 @@ impl ElecraftP3App {
                             .show(ui, |ui| {
                                 ui.label("Radio:");
                                 let before = self.config.radio;
+                                let mut radio = before;
                                 egui::ComboBox::from_id_salt("radio_combo")
                                     .width(90.0)
                                     .selected_text(self.config.radio.label())
                                     .show_ui(ui, |ui| {
-                                        for r in [Radio::K3, Radio::KX3] {
-                                            ui.selectable_value(&mut self.config.radio, r, r.label());
+                                        for r in [Radio::K3, Radio::KX3, Radio::FT710] {
+                                            ui.selectable_value(&mut radio, r, r.label());
                                         }
                                     })
                                     .response
@@ -1396,11 +1400,19 @@ impl ElecraftP3App {
                                          dual watch in place of SUB, MIC/LINE through its MIC BIAS and \
                                          mic PTT settings, and no SPKRS button.",
                                     );
-                                if self.config.radio != before {
+                                if radio != before {
+                                    if self.config.set_radio(radio) {
+                                        p3_changed = true;
+                                        let _ = self
+                                            .serial_tx
+                                            .send(SerialCmd::Reconnect(self.config.cat_target()));
+                                    }
                                     radio_changed = true;
                                 }
                                 ui.end_row();
 
+                                let yaesu = self.config.radio.is_yaesu();
+                                if !yaesu {
                                 ui.label("Also has:");
                                 ui.horizontal(|ui| {
                                     let vhf = ui
@@ -1417,6 +1429,7 @@ impl ElecraftP3App {
                                     }
                                 });
                                 ui.end_row();
+                                }
 
                                 ui.label("Video source:");
                                 egui::ComboBox::from_id_salt("vid_combo")
@@ -1434,29 +1447,45 @@ impl ElecraftP3App {
                                 ui.end_row();
 
                                 ui.label("Panadapter:");
-                                // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none
+                                // 0 = P3 video, 1 = I/Q sound card, 2 = RTL-SDR on the IF output, 3 = none,
+                                // 4 = the FT-710's scope
                                 let before = if self.config.p3_present {
                                     0
                                 } else if self.config.iq_pan {
-                                    if self.config.iq_source == IqSource::Rtl { 2 } else { 1 }
+                                    match self.config.iq_source {
+                                        IqSource::Sound => 1,
+                                        IqSource::Rtl => 2,
+                                        IqSource::Scope => 4,
+                                    }
                                 } else {
                                     3
                                 };
-                                let names = ["P3 (video)", "I/Q (sound card)", "RTL-SDR (K3 IF out)", "None"];
+                                let names = [
+                                    "P3 (video)",
+                                    "I/Q (sound card)",
+                                    if yaesu { "RTL-SDR (IF tap)" } else { "RTL-SDR (K3 IF out)" },
+                                    "None",
+                                    "FT-710 scope (USB)",
+                                ];
+                                let offered: &[usize] = if yaesu { &[4, 2, 3] } else { &[0, 1, 2, 3] };
                                 let mut pick = before;
                                 egui::ComboBox::from_id_salt("p3_combo")
                                     .width(150.0)
                                     .selected_text(names[before])
                                     .show_ui(ui, |ui| {
-                                        for (i, n) in names.iter().enumerate() {
-                                            ui.selectable_value(&mut pick, i, *n);
+                                        for &i in offered {
+                                            ui.selectable_value(&mut pick, i, names[i]);
                                         }
                                     });
                                 if pick != before {
                                     self.config.p3_present = pick == 0;
-                                    self.config.iq_pan = pick == 1 || pick == 2;
+                                    self.config.iq_pan = matches!(pick, 1 | 2 | 4);
                                     if self.config.iq_pan {
-                                        self.config.iq_source = if pick == 2 { IqSource::Rtl } else { IqSource::Sound };
+                                        self.config.iq_source = match pick {
+                                            2 => IqSource::Rtl,
+                                            4 => IqSource::Scope,
+                                            _ => IqSource::Sound,
+                                        };
                                     }
                                     if pick == 1 && self.iq_devices.is_empty() {
                                         self.iq_devices = iq::input_devices();
@@ -1466,6 +1495,7 @@ impl ElecraftP3App {
                                 ui.end_row();
 
                                 let rtl = self.config.iq_source == IqSource::Rtl;
+                                let scope = self.config.iq_source == IqSource::Scope;
                                 if self.config.iq_pan && !self.config.p3_present && rtl {
                                     ui.label("rtl_tcp:");
                                     ui.add(egui::TextEdit::singleline(&mut self.config.rtl_addr).desired_width(150.0))
@@ -1600,7 +1630,7 @@ impl ElecraftP3App {
                                     );
                                     ui.end_row();
                                 }
-                                if self.config.iq_pan && !self.config.p3_present && !rtl {
+                                if self.config.iq_pan && !self.config.p3_present && !rtl && !scope {
                                     if self.iq_devices.is_empty() {
                                         self.iq_devices = iq::input_devices();
                                     }
@@ -1658,7 +1688,7 @@ impl ElecraftP3App {
                                         );
                                     ui.end_row();
                                 }
-                                if self.config.iq_pan && !self.config.p3_present {
+                                if self.config.iq_pan && !self.config.p3_present && !scope {
                                     ui.label("I/Q trims:");
                                     ui.vertical(|ui| {
                                         ui.checkbox(self.config.iq_swap_mut(), "Swap I and Q")
@@ -1748,7 +1778,7 @@ impl ElecraftP3App {
                                     ui.end_row();
 
                                 }
-                                if self.config.iq_pan && !self.config.p3_present && !rtl {
+                                if self.config.iq_pan && !self.config.p3_present && !rtl && !scope {
                                     ui.label("Input check:");
                                     match self.iq.levels() {
                                         None => {
@@ -1791,6 +1821,7 @@ impl ElecraftP3App {
                                     ui.end_row();
                                 }
 
+                                if !yaesu {
                                 ui.label("Radio connection:");
                                 ui.horizontal(|ui| {
                                     ui.radio_value(&mut self.config.cat_link, CatLink::Hamlib, "Hamlib")
@@ -1802,8 +1833,9 @@ impl ElecraftP3App {
                                         .on_hover_text("This app opens the radio's COM port itself");
                                 });
                                 ui.end_row();
+                                }
 
-                                if self.config.cat_link == CatLink::Hamlib {
+                                if self.config.cat_link == CatLink::Hamlib && !yaesu {
                                     ui.label("rigctld host:");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.config.rigctld_host)
@@ -2211,7 +2243,7 @@ impl ElecraftP3App {
         self.meter_poll_active
             .store(self.config.meters_polled(), Ordering::Relaxed);
         self.kx3_active
-            .store(self.config.radio == Radio::KX3, Ordering::Relaxed);
+            .store(self.config.radio != Radio::K3, Ordering::Relaxed);
         let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
         if self.config.lcd_shown() && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
@@ -3157,6 +3189,7 @@ impl ElecraftP3App {
             (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
             (Radio::KX3, true) => "MN135;MP000;MN082;MP000;MN255;",
             (Radio::KX3, false) => "MN135;MP016;MN082;MP001;MN255;",
+            (Radio::FT710, _) => return, // (no such button)
         });
         self.config.mic_line_in = Some(line_in);
         self.config.save();
@@ -3859,7 +3892,9 @@ impl ElecraftP3App {
     /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
     /// K3 sends the text as RTTY or PSK31 there).
     fn cw_mode_ok(&self) -> bool {
-        matches!(
+        // (A Yaesu only plays its stored messages: no text from here)
+        !self.config.radio.is_yaesu()
+            && matches!(
             self.rig_state.lock().unwrap().mode_a,
             Some(3) | Some(7) | Some(6) | Some(9)
         )
@@ -3867,7 +3902,7 @@ impl ElecraftP3App {
 
     /// VFO A is in CW or CW-REV: where the CW decode line and the decoder belong.
     fn cw_decode_mode(&self) -> bool {
-        matches!(self.rig_state.lock().unwrap().mode_a, Some(3) | Some(7))
+        !self.config.radio.is_yaesu() && matches!(self.rig_state.lock().unwrap().mode_a, Some(3) | Some(7))
     }
 
     /// Run the K3's text decoder only in CW mode, and only when CW Decode is on: leaving CW
@@ -5061,7 +5096,7 @@ impl eframe::App for ElecraftP3App {
         // On 2 m a K3 (K144XV) gives 10 W at most; a KX3 keeps its HF scale there
         let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
         self.meters.full_scale_w = match (self.config.radio, on_vhf) {
-            (Radio::K3, false) => meters::K3_FULL_SCALE_W,
+            (Radio::K3, false) | (Radio::FT710, _) => meters::K3_FULL_SCALE_W,
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
@@ -5104,7 +5139,10 @@ impl eframe::App for ElecraftP3App {
                     let gap = ui.spacing().item_spacing.x;
                     // (The KX3 has no SPKRS menu entry, so that button goes.)
                     let k3 = self.config.radio == Radio::K3;
-                    let mut group_w = if k3 {
+                    let yaesu = self.config.radio.is_yaesu();
+                    let mut group_w = if yaesu {
+                        2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap
+                    } else if k3 {
                         2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
                     } else {
                         2.0 * widgets::VFO_CARD_W + 4.0 * widgets::PILL_W + 5.0 * gap
@@ -5118,7 +5156,7 @@ impl eframe::App for ElecraftP3App {
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
-                    if widgets::pill_button(
+                    if !yaesu && widgets::pill_button(
                         ui,
                         match line_in {
                             Some(true) => "LINE",
@@ -5192,6 +5230,7 @@ impl eframe::App for ElecraftP3App {
                     // Two rows of buttons between the VFO cards
                     let sw = self.config.radio.switches();
                     let kx3 = self.config.radio == Radio::KX3;
+                    let k3_only = self.config.radio == Radio::K3;
                     centre_col_rect = ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
@@ -5206,7 +5245,7 @@ impl eframe::App for ElecraftP3App {
                                 ui,
                                 "A>B",
                                 false,
-                                if kx3 {
+                                if !k3_only {
                                     "Copy VFO A to VFO B"
                                 } else {
                                     "Copy VFO A to VFO B, with its filter (width and shift)"
@@ -5215,7 +5254,7 @@ impl eframe::App for ElecraftP3App {
                             .clicked()
                             {
                                 self.send_cat(&format!("SWT{};FA;FB;", sw.copy_ab));
-                                if !kx3 {
+                                if k3_only {
                                     self.copy_filter_a_to_b();
                                 }
                             }
@@ -5244,7 +5283,11 @@ impl eframe::App for ElecraftP3App {
                                 "TUNE",
                                 self.tune_on,
                                 widgets::TX_COLOR,
-                                "Click to start TUNE (transmits a carrier), click again to stop",
+                                if yaesu {
+                                    "Start the radio's antenna tuner (it transmits while tuning)"
+                                } else {
+                                    "Click to start TUNE (transmits a carrier), click again to stop"
+                                },
                             )
                             .clicked()
                             {
@@ -5259,7 +5302,7 @@ impl eframe::App for ElecraftP3App {
                             }
                             // Sub receiver on/off (needs the KRX3 sub receiver in the K3);
                             // on the KX3 the same SB command is dual watch
-                            if widgets::pill_button(
+                            if !yaesu && widgets::pill_button(
                                 ui,
                                 if kx3 { "DUAL" } else { "SUB" },
                                 self.sub_on,
@@ -5788,7 +5831,22 @@ impl eframe::App for ElecraftP3App {
                 let iq_rate = self.iq.spectrum().map(|s| s.rate as i64);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("SPAN:").strong());
+                    let scope = self.config.iq_active() && self.config.iq_source == IqSource::Scope;
+                    if scope {
+                        // The radio's own spans: the display follows what its frames report
+                        for (label, span, n) in ft710::SPANS {
+                            if ui
+                                .selectable_label(2 * self.span_hz == span, format!("  {}  ", label))
+                                .clicked()
+                            {
+                                self.send_cat(&format!("~SS05{}0000;", n));
+                            }
+                        }
+                    }
                     for (label, scale_val, _, cat) in PANADAPTER_SPANS {
+                        if scope {
+                            break;
+                        }
                         let iq = self.config.iq_active();
                         // I/Q: no wider than the sample rate (a little blank at the edges is fine)
                         if iq && iq_rate.is_some_and(|r| 2 * scale_val > r + 4_000) {
@@ -5809,7 +5867,7 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
-                    if self.config.iq_active() {
+                    if self.config.iq_active() && !scope {
                         ui.separator();
                         if ui
                             .checkbox(self.config.iq_swap_mut(), "Swap I/Q")
@@ -6101,12 +6159,23 @@ impl eframe::App for ElecraftP3App {
                     self.iq.set_trims(self.iq_trims());
                     let spec = self.iq.spectrum();
                     let (status, _) = self.iq.status();
+                    if self.config.iq_source == IqSource::Scope {
+                        // Show the span the radio is sending
+                        if let Some(s) = &spec {
+                            self.span_hz = (s.rate as i64 / 2).max(1);
+                        }
+                    }
+                    // Where the spectrum's middle is, when it says so
+                    let own_center = spec.as_ref().and_then(|s| s.center_hz);
                     // The I/Q data is centred on VFO A; centring the view elsewhere moves the
                     // I/Q zero by the difference.
                     let params = iq::ViewParams {
                         center_hz: pan_center,
                         half_span_hz: self.span_hz as f64,
-                        offset_hz: self.config.iq_offset() as f64 - (pan_center - freq) as f64,
+                        offset_hz: match own_center {
+                            Some(c) => (c - pan_center) as f64,
+                            None => self.config.iq_offset() as f64 - (pan_center - freq) as f64,
+                        },
                         ref_db: self.config.iq_ref_db,
                         range_db: self.config.iq_range_db,
                         bars: self.passband_bars(freq, freq_b),
@@ -6473,7 +6542,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        &format!("Elecraft K3/P3 {}", VERSION),
+        &format!("Radio Head by WR9R  {}", VERSION),
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )

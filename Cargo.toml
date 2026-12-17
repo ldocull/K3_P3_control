@@ -17,6 +17,8 @@ reqwest = { version = "0.12", features = ["blocking"] }
 netcdf-reader = { version = "0.13", default-features = false, features = ["netcdf4"] }
 cpal = "0.15"
 rustfft = "6"
+# FTDI's LibFT4222, loaded only for the FT-710's scope (see src/ft710.rs)
+libloading = "0.8"
 # Xiegu GPA100 amplifier over Bluetooth LE (see src/amp.rs)
 btleplug = "0.13"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

@@ -357,6 +357,23 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 - The **PX3** has no video output. Use the **I/Q panadapter** below, or set
   **Panadapter: None** with **Deck: K3 LCD** for the LCD display.
 
+### Yaesu FT-710 (Radio Head branch, being tested)
+
+In **Setup**, set **Radio** to **Yaesu FT-710** and pick its COM port (the *Enhanced* one).
+The Elecraft's port and panadapter choice are kept for when you switch back.
+
+- **Panadapter: FT-710 scope (USB)** shows the radio's own scope. On the radio, set
+  OPERATION SETTING > GENERAL > **SCU-LAN10** to ON, switch the radio off and on and replug
+  the USB cable. Windows needs Yaesu's FT-710 USB driver and FTDI's **`LibFT4222-64.dll`**
+  beside the program (or in the folder it is started from); Linux needs `libft4222.so`.
+  Only one program at a time can read the scope.
+- **SPAN** sets the radio's span. The levels are not calibrated in dB.
+- **TUNE** starts the radio's antenna tuner. NTCH is the auto notch.
+- Not there for a Yaesu: CW sending and decoding, SUB, MIC/LINE, SPKRS and the Hamlib
+  connection to the radio. (The Hamlib *server*, for WSJT-X and loggers, works as usual.)
+- `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,
+  start the program with `K3P3_CAT_LOG=1` and look in `cat_log.txt`.
+
 ### 2 m
 
 For a KX3 with the KX3-2M module, a K3 / K3S with the K144XV, or a transverter set up in the

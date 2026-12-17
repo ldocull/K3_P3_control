@@ -67,6 +67,9 @@ pub struct Spectrum {
     pub db: Vec<f32>,
     pub rate: u32,
     pub seq: u64,
+    /// The frequency in the middle, when the source says so (the FT-710's scope); otherwise
+    /// the middle is VFO A plus the I/Q offset
+    pub center_hz: Option<i64>,
 }
 
 impl Spectrum {
@@ -907,6 +910,39 @@ pub enum Source {
     Sound { device: String, rate: u32 },
     /// An RTL-SDR on the radio's IF output, through rtl_tcp
     Rtl(rtl::Params),
+    /// The FT-710's own scope over USB (the radio's state says when it is transmitting)
+    Ft710(Arc<Mutex<crate::comms::RigState>>),
+}
+
+/// The FT-710's scope: its spectra are shown as they come, with no I/Q to process.
+fn run_ft710(
+    rig: &Arc<Mutex<crate::comms::RigState>>,
+    shared: &Arc<Mutex<Shared>>,
+    running: &AtomicBool,
+    ctx: &egui::Context,
+) -> Result<(), String> {
+    let mut seq = 0u64;
+    let is_tx = || rig.lock().map_or(false, |st| st.connected && st.is_tx);
+    crate::ft710::run(running, is_tx, |ev| {
+        let mut sh = shared.lock().unwrap();
+        match ev {
+            crate::ft710::Event::Status(msg, ok) => {
+                sh.status = msg;
+                sh.ok = ok;
+            }
+            crate::ft710::Event::Frame(f) => {
+                seq += 1;
+                sh.spectrum = Some(Arc::new(Spectrum {
+                    db: f.db,
+                    rate: f.span_hz as u32,
+                    seq,
+                    center_hz: Some(f.center_hz),
+                }));
+            }
+        }
+        drop(sh);
+        ctx.request_repaint();
+    })
 }
 
 fn run(
@@ -916,6 +952,9 @@ fn run(
     running: &Arc<AtomicBool>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
+    if let Source::Ft710(rig) = &source {
+        return run_ft710(rig, shared, running, ctx);
+    }
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(64);
     // Keeps the capture alive (the sound-card stream, or the rtl_tcp reader thread)
     let _keep: Box<dyn std::any::Any>;
@@ -934,6 +973,7 @@ fn run(
             _keep = Box::new(reader);
             (rtl::OUT_RATE, format!("RTL-SDR {}", p.addr), false)
         }
+        Source::Ft710(_) => unreachable!("handled above"),
     };
     let image = if is_sound { image } else { None };
 
@@ -1027,7 +1067,7 @@ fn run(
         }
         if let Some(db) = latest {
             seq += 1;
-            sh.spectrum = Some(Arc::new(Spectrum { db, rate, seq }));
+            sh.spectrum = Some(Arc::new(Spectrum { db, rate, seq, center_hz: None }));
             drop(sh);
             ctx.request_repaint();
         }
@@ -1682,7 +1722,7 @@ mod tests {
         assert_eq!(fft_size(96_000), 8192);
         assert_eq!(fft_size(192_000), 16_384);
         // 8 bins over 8 kHz: 1 kHz each, bin 0 = -4 kHz
-        let s = Spectrum { db: vec![0., 1., 2., 3., 4., 5., 6., 7.], rate: 8000, seq: 1 };
+        let s = Spectrum { db: vec![0., 1., 2., 3., 4., 5., 6., 7.], rate: 8000, seq: 1, center_hz: None };
         assert_eq!(s.peak_db(-4000.0, -2000.0), Some(1.0));
         assert_eq!(s.peak_db(1000.0, 3500.0), Some(7.0));
         assert_eq!(s.peak_db(5000.0, 6000.0), None);
@@ -1727,7 +1767,7 @@ mod tests {
         for block in samples.chunks(2 * 960) {
             p.push(block, trims, |db| last = db);
         }
-        Spectrum { db: last, rate, seq: 1 }
+        Spectrum { db: last, rate, seq: 1, center_hz: None }
     }
 
     fn at(s: &Spectrum, f: f64) -> f32 {
@@ -1799,7 +1839,7 @@ mod tests {
         for block in x.chunks(2 * 960) {
             q.push(block, Trims { auto: true, ..PLAIN }, |db| last = db);
         }
-        let saved = Spectrum { db: last, rate, seq: 1 };
+        let saved = Spectrum { db: last, rate, seq: 1, center_hz: None };
         for &(f, _) in &tones {
             let d = at(&saved, f) - at(&saved, -f);
             println!("saved curve, {:+} Hz: image {:.1} dB down", f, d);

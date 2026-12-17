@@ -326,6 +326,7 @@ fn set_frequency(sh: &Shared, vfo_b: bool, hz: i64) {
         let old = if vfo_b { st.frequency_b } else { st.frequency };
         // VFO A to a new band: VFO B goes with it (the KX3 cannot work cross-band)
         let move_b = !vfo_b
+            && st.b_follows_a
             && band_of_hz(hz).is_some()
             // 2 m: the CAT worker decides, by radio, once the radio is there
             && !crate::comms::is_vhf(band_of_hz(hz))

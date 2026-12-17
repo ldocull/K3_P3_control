@@ -5,7 +5,7 @@ use std::fs;
 
 pub const CONFIG_FILE: &str = "p3_config.json";
 /// Shown in the title bar. APP_VERSION comes from the git release tag (see build.rs).
-pub const VERSION: &str = concat!("WR9R ", env!("APP_VERSION"), " (Rust)");
+pub const VERSION: &str = env!("APP_VERSION");
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct AppConfig {
@@ -173,6 +173,9 @@ pub struct AppConfig {
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
     pub radio: Radio,
+    // The other make's connection and panadapter, kept while this one is in use
+    #[serde(default)]
+    pub other_make: Option<MakeSetup>,
     // The radio also covers 2 m (a KX3-2M or K144XV module, or a transverter)
     #[serde(default)]
     pub has_2m: bool,
@@ -254,6 +257,8 @@ pub enum IqSource {
     #[default]
     Sound,
     Rtl,
+    /// The FT-710's own scope, over USB
+    Scope,
 }
 
 /// Starting RTL-SDR offset for a mode, before "Centre on carrier": the K3's IF sits 1.5 kHz
@@ -442,6 +447,7 @@ impl Default for AppConfig {
             rotator_port: default_rotator_port(),
             rotator_auto: false,
             rotator_bands: default_rotator_bands(),
+            other_make: None,
             has_2m: false,
             radio: Radio::K3,
             iq_pan: false,
@@ -477,6 +483,7 @@ pub enum Radio {
     #[default]
     K3,
     KX3,
+    FT710,
 }
 
 impl Radio {
@@ -484,13 +491,20 @@ impl Radio {
         match self {
             Radio::K3 => "K3 / K3S",
             Radio::KX3 => "KX3",
+            Radio::FT710 => "Yaesu FT-710",
         }
+    }
+
+    /// A Yaesu radio: reached through yaesu.rs, and without the Elecraft-only controls
+    pub fn is_yaesu(self) -> bool {
+        self == Radio::FT710
     }
 
     /// Switch codes for SWT / SWH (K3 Table 7, KX3 Table 8 of the programmer's reference).
     pub fn switches(self) -> Switches {
         match self {
-            Radio::K3 => Switches {
+            // (yaesu.rs turns the K3's codes into the radio's own commands)
+            Radio::K3 | Radio::FT710 => Switches {
                 swap_ab: 11,
                 copy_ab: 13,
                 split: 13,
@@ -510,6 +524,16 @@ impl Radio {
             },
         }
     }
+}
+
+/// What goes with a make of radio: its COM port and the way its spectrum is shown.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct MakeSetup {
+    pub port: String,
+    pub rate: u32,
+    pub p3_present: bool,
+    pub iq_pan: bool,
+    pub iq_source: IqSource,
 }
 
 /// SWT (tap) / SWH (hold) codes for the buttons this app presses.
@@ -567,12 +591,46 @@ pub enum CatLink {
 }
 
 impl AppConfig {
+    /// Change radio. Between an Elecraft and a Yaesu the COM port and panadapter change too:
+    /// each make keeps its own. Returns whether they did.
+    pub fn set_radio(&mut self, radio: Radio) -> bool {
+        let new_make = radio.is_yaesu() != self.radio.is_yaesu();
+        self.radio = radio;
+        if !new_make {
+            return false;
+        }
+        let now = MakeSetup {
+            port: self.comm_port.clone(),
+            rate: self.comm_rate,
+            p3_present: self.p3_present,
+            iq_pan: self.iq_pan,
+            iq_source: self.iq_source,
+        };
+        // First time on a Yaesu: the same port until another is picked, and its own scope
+        let to = self.other_make.take().unwrap_or(MakeSetup {
+            p3_present: false,
+            iq_pan: radio.is_yaesu(),
+            iq_source: if radio.is_yaesu() { IqSource::Scope } else { IqSource::Sound },
+            ..now.clone()
+        });
+        self.comm_port = to.port;
+        self.comm_rate = to.rate;
+        self.p3_present = to.p3_present;
+        self.iq_pan = to.iq_pan;
+        self.iq_source = to.iq_source;
+        self.other_make = Some(now);
+        true
+    }
+
     /// Where the CAT worker connects
     pub fn cat_target(&self) -> crate::comms::CatTarget {
-        match self.cat_link {
+        // (The Hamlib link passes K3 commands through, so a Yaesu is always on a COM port)
+        let link = if self.radio.is_yaesu() { CatLink::ComPort } else { self.cat_link };
+        match link {
             CatLink::ComPort => crate::comms::CatTarget::Serial {
                 port: self.comm_port.clone(),
                 rate: self.comm_rate,
+                yaesu: self.radio.is_yaesu(),
             },
             CatLink::Hamlib => crate::comms::CatTarget::Hamlib {
                 host: self.rigctld_host.trim().to_string(),
@@ -630,6 +688,9 @@ impl AppConfig {
 
     /// The I/Q offset for VFO A's mode (each source keeps its own).
     pub fn iq_offset(&self) -> i32 {
+        if self.iq_source == IqSource::Scope {
+            return 0; // it knows its own frequencies
+        }
         if self.iq_source == IqSource::Rtl {
             self.rtl_offsets.get(&self.mode).copied().unwrap_or(rtl_default_offset(&self.mode))
         } else {
@@ -707,6 +768,19 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Trying the FT-710 must leave the K3's port and panadapter as they were
+    #[test]
+    fn each_make_keeps_its_setup() {
+        let mut c = AppConfig { comm_port: "COM4".into(), p3_present: true, ..AppConfig::default() };
+        assert!(!c.set_radio(Radio::KX3) && c.comm_port == "COM4" && c.p3_present);
+        assert!(c.set_radio(Radio::FT710));
+        assert!(c.iq_active() && c.iq_source == IqSource::Scope && c.cat_target().is_yaesu());
+        c.comm_port = "COM12".into();
+        assert!(c.set_radio(Radio::K3));
+        assert!(c.comm_port == "COM4" && c.p3_present && !c.iq_active() && !c.cat_target().is_yaesu());
+        assert!(c.set_radio(Radio::FT710) && c.comm_port == "COM12" && !c.p3_present);
+    }
 
     #[test]
     fn rotator_bands_default_in_older_configs() {

@@ -15,7 +15,7 @@ use std::{
 
 /// CAT traffic log (cat_log.txt beside the config), on when the program is started with
 /// the environment variable K3P3_CAT_LOG=1. For diagnosing what the radio sends back.
-fn cat_log(dir: &str, s: &str) {
+pub(crate) fn cat_log(dir: &str, s: &str) {
     use std::sync::OnceLock;
     static LOG: OnceLock<Option<Mutex<(std::fs::File, Instant)>>> = OnceLock::new();
     let log = LOG.get_or_init(|| {
@@ -42,11 +42,16 @@ fn cat_log(dir: &str, s: &str) {
 /// Where the radio is: a COM port, or a Hamlib rigctld server that has the radio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatTarget {
-    Serial { port: String, rate: u32 },
+    /// `yaesu`: a Yaesu radio, behind the translator in yaesu.rs
+    Serial { port: String, rate: u32, yaesu: bool },
     Hamlib { host: String, port: u16 },
 }
 
 impl CatTarget {
+    pub fn is_yaesu(&self) -> bool {
+        matches!(self, CatTarget::Serial { yaesu: true, .. })
+    }
+
     /// For the status line: "COM5" or "Hamlib 127.0.0.1:4532"
     pub fn label(&self) -> String {
         match self {
@@ -82,6 +87,12 @@ impl Write for SerialLink {
 }
 
 impl CatPort for SerialLink {}
+
+impl CatPort for crate::yaesu::YaesuLink<SerialLink> {
+    fn backlog(&self) -> usize {
+        self.waiting()
+    }
+}
 
 /// Commands sent to rigctld ahead of their answers. rigctld answers in order, so a few
 /// in flight keep the link busy without building a queue at the server.
@@ -251,13 +262,16 @@ impl CatPort for HamlibLink {
 /// the transmitter).
 fn open_link(target: &CatTarget) -> Option<Box<dyn CatPort>> {
     match target {
-        CatTarget::Serial { port, rate } => {
+        CatTarget::Serial { port, rate, yaesu } => {
             let mut p = serialport::new(port, *rate)
                 .timeout(Duration::from_millis(10))
                 .open()
                 .ok()?;
             let _ = p.write_data_terminal_ready(false);
             let _ = p.write_request_to_send(false);
+            if *yaesu {
+                return Some(Box::new(crate::yaesu::YaesuLink::new(SerialLink(p))));
+            }
             Some(Box::new(SerialLink(p)))
         }
         CatTarget::Hamlib { host, port } => {
@@ -323,9 +337,13 @@ fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
     })
 }
 
+#[derive(Debug)]
 pub struct RigState {
     pub frequency: i64,
     pub frequency_b: i64,
+    // VFO B goes along when VFO A changes band (the KX3 cannot work cross-band). Not on a
+    // Yaesu, whose two VFOs are independent.
+    pub b_follows_a: bool,
     // 2 m ticked in Setup: the radio has the module or a transverter for it
     pub has_2m: bool,
     // Last VFO A frequency read on 2 m, to return to
@@ -408,6 +426,7 @@ impl Default for RigState {
         Self {
             frequency: 14_074_000,
             frequency_b: 14_074_000,
+            b_follows_a: true,
             has_2m: false,
             last_2m: None,
             tx_vfo_b: false,
@@ -638,8 +657,8 @@ pub fn serial_worker(
     let re_cwp = Regex::new(r"^CW(\d{2});").unwrap();
     let re_ks = Regex::new(r"^KS(\d{3});").unwrap();
     let re_ky = Regex::new(r"^KY([0-2]);").unwrap();
-    // KX3 power output, tenths of a watt
-    let re_po = Regex::new(r"^PO(\d{3});").unwrap();
+    // Power output, tenths of a watt: three digits from a KX3, four from yaesu.rs (100 W)
+    let re_po = Regex::new(r"^PO(\d{3,4});").unwrap();
 
     let open_port = |target: &CatTarget, cw_on: bool, p3: bool, lcd: bool| -> Option<Box<dyn CatPort>> {
         let mut p = open_link(target)?;
@@ -671,6 +690,7 @@ pub fn serial_worker(
     {
         let mut st = rig_state.lock().unwrap();
         st.connected = port.is_some();
+        st.b_follows_a = !target.is_yaesu();
         st.status_msg = if port.is_some() {
             format!("CAT: {}", target.label())
         } else {
@@ -770,6 +790,7 @@ pub fn serial_worker(
                         lcd_active.load(Ordering::Relaxed),
                     );
                     let mut st = rig_state.lock().unwrap();
+                    st.b_follows_a = !target.is_yaesu();
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
                         format!("CAT: {}", target.label())
@@ -857,8 +878,9 @@ pub fn serial_worker(
                             if let Ok(v) = c[1].parse::<f32>() {
                                 if st.is_tx {
                                     st.pwr_watts = v / 10.0;
-                                    // The LCD's RF bargraph: about one bar per watt
-                                    st.pwr_bars = v / 10.0;
+                                    // The LCD's RF bargraph: about one bar per watt, or per
+                                    // 10 W for a 100 W radio
+                                    st.pwr_bars = if c[1].len() == 4 { v / 100.0 } else { v / 10.0 };
                                 }
                             }
                         } else if let Some(m) = re_sw.find(&msg) {
@@ -892,7 +914,7 @@ pub fn serial_worker(
                                         // (a K3's VFO B may stay on HF while A is on 2 m: the
                                         // sub receiver still works there)
                                         let stay = is_vhf(band) && !kx3_active.load(Ordering::Relaxed);
-                                        if !first && !stay && crate::rigctl::band_of_hz(st.frequency_b) != band {
+                                        if !first && !stay && st.b_follows_a && crate::rigctl::band_of_hz(st.frequency_b) != band {
                                             st.frequency_b = f;
                                             pending.push_back(SerialCmd::Write(format!(
                                                 "FB{:011};FB;BN$;",

@@ -8,3 +8,5 @@ dx_spots.json
 station_config.json
 cat_log.txt
 kat500_log.txt
+# FTDI's library for the FT-710 scope: not ours to publish
+LibFT4222*
