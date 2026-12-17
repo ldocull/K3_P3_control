@@ -165,6 +165,10 @@ pub struct AppConfig {
     // Rotator AUTO (turn to each new bearing N3FJP looks up) or MAN (only on GO).
     #[serde(default)]
     pub rotator_auto: bool,
+    // Bands (K3 band codes) with a rotatable antenna: on any other the compass is hidden
+    // and nothing turns.
+    #[serde(default = "default_rotator_bands")]
+    pub rotator_bands: Vec<u8>,
     // Which Elecraft radio is on the COM port: the KX3 takes the same CAT commands as the
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
@@ -325,6 +329,11 @@ fn default_rotator_port() -> u16 {
     12000
 }
 
+/// 20, 15 and 10 M
+fn default_rotator_bands() -> Vec<u8> {
+    vec![5, 7, 9]
+}
+
 fn default_exch_boxes() -> [String; 3] {
     crate::logline::DEFAULT_EXCH_BOXES.map(|b| b.to_string())
 }
@@ -429,6 +438,7 @@ impl Default for AppConfig {
             rotator_host: default_rotator_host(),
             rotator_port: default_rotator_port(),
             rotator_auto: false,
+            rotator_bands: default_rotator_bands(),
             radio: Radio::K3,
             iq_pan: false,
             iq_device: String::new(),
@@ -687,5 +697,23 @@ impl AppConfig {
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = fs::write(crate::platform::config_write_path(CONFIG_FILE), json);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotator_bands_default_in_older_configs() {
+        let mut v = serde_json::to_value(AppConfig::default()).unwrap();
+        v.as_object_mut().unwrap().remove("rotator_bands");
+        let cfg: AppConfig = serde_json::from_value(v).unwrap();
+        let names: Vec<_> = cfg
+            .rotator_bands
+            .iter()
+            .filter_map(|&b| crate::comms::band_name_of(Some(b)))
+            .collect();
+        assert_eq!(names, ["20 M", "15 M", "10 M"]);
     }
 }

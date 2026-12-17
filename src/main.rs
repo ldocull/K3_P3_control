@@ -364,6 +364,8 @@ struct ElecraftP3App {
     rotator: rotator::RotatorLink,
     compass_slot: Option<egui::Rect>,
     rotator_auto_sent: Option<(String, u32)>,
+    // A bearing that came up on a band without the rotator
+    rotator_off_band: rotator::OffBand,
     // A bearing clicked on the compass, and N3FJP's bearing when it was clicked: it is
     // used in place of N3FJP's until N3FJP gives a new one (or a right-click drops it).
     rotator_click: Option<(u32, Option<(String, u32)>)>,
@@ -571,6 +573,7 @@ impl ElecraftP3App {
             rotator: rotator::RotatorLink::default(),
             compass_slot: None,
             rotator_auto_sent: None,
+            rotator_off_band: rotator::OffBand::default(),
             rotator_click: None,
             central_rect: None,
             history_seen: (String::new(), Instant::now()),
@@ -3334,12 +3337,38 @@ impl ElecraftP3App {
         Some((l.call, (deg.round() as u32) % 360))
     }
 
+    /// VFO A's band, from its frequency (else the radio's BN, else the last band known).
+    fn rotator_band(&self) -> Option<u8> {
+        self.rig_state
+            .lock()
+            .ok()
+            .filter(|st| st.connected)
+            .and_then(|st| rigctl::band_of_hz(st.frequency).or(st.band_a))
+            .or_else(|| comms::band_id_of(&self.config.band))
+    }
+
+    /// VFO A is on a band ticked for the rotator in Setup.
+    fn rotator_band_ok(&self) -> bool {
+        self.rotator_band()
+            .is_some_and(|b| self.config.rotator_bands.contains(&b))
+    }
+
+    /// Show the compass: on the rotator's bands, and on any other until a turn under way
+    /// has ended, so that STOP stays in reach.
+    fn rotator_shown(&self) -> bool {
+        self.rotator.is_running() && (self.rotator_band_ok() || self.rotator.is_moving())
+    }
+
     /// Rotator: AUTO turns to each new bearing N3FJP looks up; the compass, with
-    /// AUTO/MAN, GO and STOP, is drawn in the space kept right of SPKRS.
+    /// AUTO/MAN, GO and STOP, is drawn in the space kept right of SPKRS. On a band not
+    /// ticked for the rotator nothing turns, and the compass is hidden.
     fn rotator_frame(&mut self, ctx: &egui::Context) {
         if !self.rotator.is_running() {
             return;
         }
+        // Keep the needles moving while the rotator turns, and follow band changes
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let band_ok = self.rotator_band_ok();
         let n3_bearing = self.n3fjp_bearing();
         // A clicked bearing holds until N3FJP looks up a new one
         if matches!(&self.rotator_click, Some((_, at)) if *at != n3_bearing) {
@@ -3349,7 +3378,8 @@ impl ElecraftP3App {
             Some((d, _)) => Some(("compass".to_string(), *d)),
             None => n3_bearing.clone(),
         };
-        if self.config.rotator_auto {
+        let may_turn = self.rotator_off_band.may_turn(band_ok, bearing.as_ref(), Instant::now());
+        if self.config.rotator_auto && may_turn {
             if let Some(b) = bearing.clone() {
                 if self.rotator_auto_sent.as_ref() != Some(&b) {
                     self.rotator.turn_to(b.1);
@@ -3422,7 +3452,7 @@ impl ElecraftP3App {
                                 under.map_or(String::new(), |d| format!("{:03}°\n", d)),
                                 status
                             ));
-                            if clicked {
+                            if clicked && band_ok {
                                 if let Some(d) = under {
                                     self.rotator_click = Some((d, n3_bearing.clone()));
                                     if self.config.rotator_auto {
@@ -3481,7 +3511,7 @@ impl ElecraftP3App {
                                     self.rotator.manual_mode();
                                     self.config.save();
                                 }
-                                let go = ui.add_enabled_ui(bearing.is_some(), |ui| {
+                                let go = ui.add_enabled_ui(band_ok && bearing.is_some(), |ui| {
                                     widgets::pill_button(
                                         ui,
                                         "GO",
@@ -3512,8 +3542,6 @@ impl ElecraftP3App {
                         });
                     });
             });
-        // Keep the needles moving while the rotator turns
-        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     /// Setup: PstRotatorAz (UDP) for the rotator compass
@@ -3538,6 +3566,28 @@ impl ElecraftP3App {
             } else {
                 self.rotator.stop();
             }
+            self.config.save();
+        }
+        ui.label("Bands the rotator is used on:").on_hover_text(
+            "On any other band the compass is hidden and nothing turns. If the antenna is \
+             still turning when you change band, the compass stays until it stops.",
+        );
+        let mut bands_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            // 40 M to 6 M
+            for &(name, id) in comms::band_list().iter().filter(|&&(_, id)| id >= 3) {
+                let mut on = self.config.rotator_bands.contains(&id);
+                if ui.checkbox(&mut on, name.trim_end_matches(" M")).changed() {
+                    self.config.rotator_bands.retain(|&b| b != id);
+                    if on {
+                        self.config.rotator_bands.push(id);
+                        self.config.rotator_bands.sort_unstable();
+                    }
+                    bands_changed = true;
+                }
+            }
+        });
+        if bands_changed {
             self.config.save();
         }
         let mut rot_changed = false;
@@ -5020,7 +5070,7 @@ impl eframe::App for ElecraftP3App {
                         2.0 * widgets::VFO_CARD_W + 4.0 * widgets::PILL_W + 5.0 * gap
                     };
                     // The rotator compass and its buttons go at the right end
-                    let compass = self.rotator.is_running();
+                    let compass = self.rotator_shown();
                     if compass {
                         group_w += gap + COMPASS_SLOT_W;
                     }

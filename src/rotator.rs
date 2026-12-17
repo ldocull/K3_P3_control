@@ -23,11 +23,18 @@ use std::{
 const POLL: Duration = Duration::from_millis(500);
 /// A heading older than this is shown as unknown.
 pub const STALE: Duration = Duration::from_secs(3);
+/// The antenna counts as turning for this long after its heading last changed, or after a
+/// turn was last sent (the rotor takes a moment to start).
+const MOVING_HOLD: Duration = Duration::from_secs(4);
+/// Heading changes smaller than this are sensor jitter, not turning.
+const MOVING_DEG: f32 = 2.0;
 
 #[derive(Default)]
 struct State {
     az: Option<(f32, Instant)>,
     target: Option<(f32, Instant)>,
+    // Heading at the last real move, and when that was (None: not moved since starting)
+    moved: Option<(f32, Option<Instant>)>,
     status: String,
     // The last command sent to PstRotatorAz (not the polls), and when
     sent: Option<(String, Instant)>,
@@ -68,6 +75,14 @@ impl RotatorLink {
     /// Heading the rotator is turning to, if heard from recently.
     pub fn target(&self) -> Option<f32> {
         fresh(self.state.lock().unwrap().target)
+    }
+
+    /// The antenna is turning, or was just told to.
+    pub fn is_moving(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        let recent = |t: Instant| t.elapsed() < MOVING_HOLD;
+        st.moved.and_then(|(_, t)| t).is_some_and(recent)
+            || st.sent.as_ref().is_some_and(|(c, t)| c.starts_with("<AZIMUTH>") && recent(*t))
     }
 
     /// Turn the antenna to `deg`.
@@ -219,6 +234,7 @@ fn worker(
                     let mut st = state.lock().unwrap();
                     if let Some(a) = az {
                         st.az = Some((a, now));
+                        st.moved = note_move(st.moved, a, now);
                     }
                     if let Some(t) = tga {
                         st.target = Some((t, now));
@@ -233,6 +249,63 @@ fn worker(
         }
     }
     Ok(())
+}
+
+/// A bearing this new on a band without the rotator is still turned to on reaching a band
+/// with it.
+const OFF_BAND_NEW: Duration = Duration::from_secs(3);
+
+/// Decides whether AUTO may turn, when the rotator is only used on some bands. A bearing
+/// left over from a band without it is not turned to on reaching a band with it, until the
+/// call is looked up afresh. One that had only just come up still is: clicking a spot on
+/// another band can look the call up before the radio gets there.
+#[derive(Default)]
+pub struct OffBand {
+    // The bearing seen off the rotator's bands, since when, and whether it is left over
+    seen: Option<((String, u32), Instant, bool)>,
+}
+
+impl OffBand {
+    /// Call every frame with whether the band has the rotator, and the bearing showing.
+    pub fn may_turn(&mut self, band_ok: bool, bearing: Option<&(String, u32)>, now: Instant) -> bool {
+        let Some(b) = bearing else {
+            self.seen = None;
+            return false;
+        };
+        let same = self.seen.as_ref().is_some_and(|(s, _, _)| s == b);
+        if band_ok {
+            if same && self.seen.as_ref().is_some_and(|(_, _, old)| *old) {
+                return false;
+            }
+            self.seen = None;
+            return true;
+        }
+        match &mut self.seen {
+            Some((_, at, old)) if same => *old |= now.duration_since(*at) > OFF_BAND_NEW,
+            seen => *seen = Some((b.clone(), now, false)),
+        }
+        false
+    }
+}
+
+/// Update the last real move with heading `az`: a change of MOVING_DEG or more (the short
+/// way round) counts, the first heading heard does not.
+fn note_move(
+    last: Option<(f32, Option<Instant>)>,
+    az: f32,
+    now: Instant,
+) -> Option<(f32, Option<Instant>)> {
+    match last {
+        None => Some((az, None)),
+        Some((from, _)) => {
+            let d = (az - from).rem_euclid(360.0);
+            if d.min(360.0 - d) >= MOVING_DEG {
+                Some((az, Some(now)))
+            } else {
+                last
+            }
+        }
+    }
 }
 
 /// `AZ:123` and / or `TGA:45` lines (CR or LF separated) -> (azimuth, target), 0-359.
@@ -259,6 +332,38 @@ fn parse_reports(text: &str) -> (Option<f32>, Option<f32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_turns_only_on_the_rotators_bands() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        let a = ("W1AW".to_string(), 80);
+        let b = ("G3ABC".to_string(), 45);
+        let mut o = OffBand::default();
+        assert!(o.may_turn(true, Some(&a), t));
+        // Looked up on 40 M, then on to 20 M a minute later: left over, so no turn...
+        assert!(!o.may_turn(false, Some(&b), t));
+        assert!(!o.may_turn(false, Some(&b), s(60)));
+        assert!(!o.may_turn(true, Some(&b), s(61)));
+        assert!(!o.may_turn(true, Some(&b), s(90)));
+        // ...but a new call turns, and so does the same one looked up afresh
+        assert!(!o.may_turn(true, None, s(91)));
+        assert!(o.may_turn(true, Some(&b), s(92)));
+        // A spot clicked on 20 M from 40 M: looked up just before the radio got there
+        assert!(!o.may_turn(false, Some(&a), s(100)));
+        assert!(o.may_turn(true, Some(&a), s(101)));
+    }
+
+    #[test]
+    fn a_move_is_more_than_jitter() {
+        let now = Instant::now();
+        let first = note_move(None, 359.5, now);
+        assert_eq!(first, Some((359.5, None)));
+        // 1 degree of jitter, across north
+        assert_eq!(note_move(first, 0.5, now), first);
+        // A real turn, across north
+        assert_eq!(note_move(first, 3.0, now), Some((3.0, Some(now))));
+    }
 
     #[test]
     fn reads_reports() {
