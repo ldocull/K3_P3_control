@@ -374,7 +374,7 @@ fn unix_now() -> u64 {
 fn pota_worker(every: Duration, max_age: Duration, c: Common) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent(concat!("K3_P3/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Radio_Head/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(cl) => cl,

@@ -13,7 +13,8 @@
 ///  1. a tag build on GitHub Actions: the tag itself (e.g. "v1.9.1"); its checkout has
 ///     no tags, so it comes from GITHUB_REF_NAME
 ///  2. a local build: `git describe --tags`, e.g. "v1.9.1", or "v1.9.1-3-gabc1234" for
-///     the 3rd commit after that tag
+///     the 3rd commit after that tag. Until the version in Cargo.toml has its tag, it is
+///     that version and the commit: "v2.0.0-test-gabc1234"
 ///  3. no git: "v" + the Cargo.toml version
 fn app_version() -> String {
     if std::env::var("GITHUB_REF_TYPE").as_deref() == Ok("tag") {
@@ -29,7 +30,15 @@ fn app_version() -> String {
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| s.starts_with('v'));
-    described.unwrap_or_else(|| format!("v{}", std::env::var("CARGO_PKG_VERSION").unwrap()))
+    let cargo = format!("v{}", std::env::var("CARGO_PKG_VERSION").unwrap());
+    match described {
+        Some(d) if d == cargo || d.starts_with(&format!("{}-", cargo)) => d,
+        Some(d) => match d.rsplit_once("-g") {
+            Some((_, commit)) => format!("{}-test-g{}", cargo, commit),
+            None => d, // an older release, built from its own tag
+        },
+        None => cargo,
+    }
 }
 
 fn main() {
@@ -51,8 +60,8 @@ fn main() {
             let mut res = winres::WindowsResource::new();
             res.set_icon("wr9r.ico");
             res.set("ProductVersion", &version);
-            res.set("ProductName", "K3 P3 Control Application");
-            res.set("FileDescription", "Elecraft K3/P3 Control");
+            res.set("ProductName", "Radio Head Control");
+            res.set("FileDescription", "Radio Head Control");
             res.set("CompanyName", "WR9R");
             res.set("LegalCopyright", "Larry O'Cull");
             if let Err(e) = res.compile() {

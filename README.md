@@ -1,7 +1,12 @@
-# K3_P3 Control
+# Radio Head Control by WR9R
 
-A Windows and Linux desktop app for the **Elecraft K3 / K3S** and **KX3**, with or without a
-panadapter. (Linux: see [Linux](#linux).)
+A Windows and Linux desktop app for the **Elecraft K3 / K3S** and **KX3** and the **Yaesu
+FT-710** and **FT-891**, with or without a panadapter. Save each radio as a rig and switch
+between them from one list. (Linux: see [Linux](#linux).)
+
+*This is the new name of **K3_P3 Control**, from version 2. See
+[Upgrading from K3_P3](#upgrading-from-k3_p3). It has nothing to do with the RadioHead
+Arduino library.*
 
 - **K3 with a P3**: it shows the P3's SVGA video on your PC screen, and you tune the K3 by
   clicking, dragging or scrolling right on the panadapter.
@@ -10,6 +15,8 @@ panadapter. (Linux: see [Linux](#linux).)
   flags and markers. On the KX3 this is the RX I/Q jack, or the PX3's RX I/Q PC jack.
 - **RTL-SDR panadapter (K3 without a P3)**: the same display from an RTL-SDR dongle on
   the K3's IF output, the jack the P3 uses.
+- **FT-710**: the radio's own scope, over its USB cable.
+- **RTL-SDR on the FT-891**: an RTL-SDR dongle on a tap of the radio's first IF.
 - **No panadapter**: the **Deck** choice fills the window: a K3-style amber LCD, the
   meters, both, or nothing at all (for the least radio traffic in digital modes).
 
@@ -19,8 +26,8 @@ Every way, it also has:
 
 - the main front-panel buttons (each radio's own switch codes)
 - analog S / power / SWR meters
-- CW/data text decode
-- CW messages on F1-F10 and a CW keyboard, sent by the K3's own keyer, with contest serial
+- CW/data text decode (K3 and KX3)
+- CW messages on F1-F10 and a CW keyboard, sent by the radio's own keyer, with contest serial
   numbers
 - DX spot flags on the panadapter from N3FJP, a DX cluster and POTA; click to tune
 - a lightning warning from NOAA's GOES lightning data
@@ -45,18 +52,29 @@ lit.*
 
 From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
 
-- **`K3_P3-windows-x64.zip`**: unzip it (right-click > **Extract All**) and run `K3_P3.exe`
-  from the extracted `K3_P3` folder; running it from inside the zip leaves the
+- **`Radio_Head-windows-x64.zip`**: unzip it (right-click > **Extract All**) and run `Radio_Head.exe`
+  from the extracted `Radio_Head` folder; running it from inside the zip leaves the
   `rtl-sdr` folder behind. It includes
   `rtl_tcp` for the [RTL-SDR panadapter](#rtl-sdr-panadapter-k3-if-out) in the
   `rtl-sdr` folder.
-- **`K3_P3.exe`** on its own, to upgrade an existing install (put it in place of the old
+- **`Radio_Head.exe`** on its own, to upgrade an existing install (put it in place of the old
   one).
 
 Using an RTL-SDR dongle for the first time? Install its WinUSB driver once with
 [Zadig](https://zadig.akeo.ie) (see `rtl-sdr\README.txt` in the zip).
 
 On Linux, see [Linux](#linux) for the `.deb` and the tarball.
+
+### Upgrading from K3_P3
+
+Version 2 is the same program under a new name, with Yaesu radios and a list of rigs added.
+
+- **Windows:** put `Radio_Head.exe` in the folder `K3_P3.exe` is in, and start that one. It
+  reads the same settings files. Change any shortcut to the new name.
+- **Linux:** the `.deb` replaces the old `k3-p3` package. Settings stay in `~/.config/k3_p3/`.
+- **Going back:** the last version for Elecraft radios only is v1.22.2. Copy
+  `p3_config.json` somewhere safe before upgrading: the old program cannot read a settings
+  file in which a Yaesu is the radio in use, and starts with its defaults.
 
 ## Linux
 
@@ -67,10 +85,10 @@ expected to work on Debian 12+, Mint 21+ and other current distros with X11 or W
 
 From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
 
-- **`k3-p3_<version>_amd64.deb`** (Debian, Ubuntu, Mint, Raspberry Pi OS on x86):
-  `sudo apt install ./k3-p3_<version>_amd64.deb`. It puts `K3_P3` in `/usr/bin` and adds
-  **K3 P3 Control** to the menu. It recommends the `rtl-sdr` package.
-- **`K3_P3-linux-x86_64.tar.gz`** (any distro): unpack it and run `./K3_P3`, or run
+- **`radio-head-control_<version>_amd64.deb`** (Debian, Ubuntu, Mint, Raspberry Pi OS on x86):
+  `sudo apt install ./radio-head-control_<version>_amd64.deb`. It puts `Radio_Head` in `/usr/bin` and adds
+  **Radio Head Control** to the menu. It recommends the `rtl-sdr` package.
+- **`Radio_Head-linux-x86_64.tar.gz`** (any distro): unpack it and run `./Radio_Head`, or run
   `./install.sh` to put it in `~/.local/bin` with a menu entry (no root needed).
 
 It needs ALSA (`libasound2`), `libudev1` and OpenSSL 3, which every desktop distro has.
@@ -97,7 +115,7 @@ It needs ALSA (`libasound2`), `libudev1` and OpenSSL 3, which every desktop dist
   step and is not needed.
 - **Stay on top**: works on X11. Most Wayland desktops ignore "always on top" requests
   from apps; if you need it, log in to an X11 session, or start the app with
-  `WINIT_UNIX_BACKEND=x11 K3_P3` to run it through XWayland.
+  `WINIT_UNIX_BACKEND=x11 Radio_Head` to run it through XWayland.
 - **Lightning alert sound**: plays through the default output device.
 
 Settings are kept in `~/.config/k3_p3/` (see [Settings files](#settings-files)), so it
@@ -357,7 +375,7 @@ With **Radio: KX3** in Setup, the app talks to a KX3 instead:
 - The **PX3** has no video output. Use the **I/Q panadapter** below, or set
   **Panadapter: None** with **Deck: K3 LCD** for the LCD display.
 
-### Yaesu FT-710 (Radio Head branch, being tested)
+### Yaesu FT-710
 
 In **Setup**, set **Radio** to **Yaesu FT-710** and pick its COM port (the *Enhanced* one).
 The Elecraft's port and panadapter choice are kept for when you switch back.
@@ -384,7 +402,7 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
 - `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,
   start the program with `K3P3_CAT_LOG=1` and look in `cat_log.txt`.
 
-### Yaesu FT-891 (Radio Head branch, being tested)
+### Yaesu FT-891
 
 In **Setup**, set **Radio** to **Yaesu FT-891** and pick its *Enhanced* COM port. On the
 radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best), and
@@ -402,7 +420,7 @@ under FT-710 applies except its scope, and:
   being sent carry on. Touch the paddle to stop them at once.
 - VFO B's mode cannot be set over CAT, and receive is always on VFO A.
 
-### Rigs (Radio Head branch)
+### Rigs
 
 The **Rig** list at the top of **Setup** switches between saved rigs. Set up a radio, click
 **Save as...** and name it; then set up the next one and save that too. Picking a rig changes
@@ -517,11 +535,11 @@ RTL-SDR tools:
 1. Install the dongle's **WinUSB** driver once with **Zadig** (the standard step for any
    RTL-SDR software).
 2. Connect the dongle to the K3's IF OUT.
-3. Get rtl_tcp. The release zip **`K3_P3-windows-x64.zip`** already has it: unzip it
-   and `rtl_tcp.exe` is in the `rtl-sdr` folder beside `K3_P3.exe`. Otherwise, from the
+3. Get rtl_tcp. The release zip **`Radio_Head-windows-x64.zip`** already has it: unzip it
+   and `rtl_tcp.exe` is in the `rtl-sdr` folder beside `Radio_Head.exe`. Otherwise, from the
    **RTL-SDR Blog** driver release for Windows x64 (`rtlsdrblog/rtl-sdr-blog` on GitHub,
    V1.4.1), copy `rtl_tcp.exe` **and `rtlsdr.dll`** from its `x64` folder into a folder
-   named **`rtl-sdr`** beside `K3_P3.exe`. The app starts it by itself (no window) when the
+   named **`rtl-sdr`** beside `Radio_Head.exe`. The app starts it by itself (no window) when the
    panadapter starts, and closes it again when it stops. (`rtl-sdr\` is ignored by git.)
 4. In Setup, choose **Panadapter: RTL-SDR (K3 IF out)** and set:
    - **rtl_tcp**: host:port, default `127.0.0.1:1234`. rtl_tcp can also run on another
@@ -835,7 +853,7 @@ sudo apt install build-essential pkg-config libasound2-dev libudev-dev libssl-de
 cargo build --release
 ```
 
-The program is `target/release/K3_P3`. To make the `.deb` as the release does:
+The program is `target/release/Radio_Head`. To make the `.deb` as the release does:
 `cargo install cargo-deb`, then `cargo deb`; it ends up in `target/debian/`. The `.deb`
 settings are under `[package.metadata.deb]` in `Cargo.toml`, and the menu entry, icon and
 `install.sh` for the tarball are in `packaging/linux/`.
@@ -847,6 +865,8 @@ The version in the title bar comes from the git release tags (see `build.rs`):
 - A release built by GitHub from a tag such as `v1.9.1` shows `v1.9.1`.
 - A local build shows the nearest tag plus the commits since, such as
   `v1.9.1-3-gabc1234`.
+- While `Cargo.toml` has a version that is not tagged yet, it shows that version and the
+  commit: `v2.0.0-test-gabc1234`.
 - Without git, it falls back to the version in `Cargo.toml`.
 
 Versions are `vMAJOR.MINOR.PATCH`, always with the `v` and no other suffix: a new
@@ -862,13 +882,13 @@ To make a release:
    `git checkout master`, `git pull`, `git tag v1.12.0`, `git push origin v1.12.0`.
 3. The build workflow builds the `.exe` and creates the GitHub Release with it attached,
    with notes listing the pull requests since the last tag. It also attaches
-   **`K3_P3-windows-x64.zip`**: `K3_P3.exe` plus an `rtl-sdr` folder with `rtl_tcp.exe`
+   **`Radio_Head-windows-x64.zip`**: `Radio_Head.exe` plus an `rtl-sdr` folder with `rtl_tcp.exe`
    and `rtlsdr.dll` from a fixed RTL-SDR Blog release (V1.4.1, checked against its
    SHA-256 in `.github/workflows/build.yml`), their licences, and
    `packaging/rtl-sdr/README.txt`. To move to a newer RTL-SDR Blog release, change
    `RTL_URL` and `RTL_SHA256` there.
    A second job builds on Ubuntu 22.04 and attaches the Linux `.deb` and
-   **`K3_P3-linux-x86_64.tar.gz`** to the same release.
+   **`Radio_Head-linux-x86_64.tar.gz`** to the same release.
 
 `build.rs` embeds `wr9r.ico` and the version information into the Windows `.exe`.
 
@@ -880,7 +900,7 @@ the folder it was started from is still read the first time, then saved to the n
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | Radio (K3 / KX3), COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `p3_config.json` | The saved rigs, radio, COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), FT-710 scope averaging, RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table, stay on top |
 
@@ -900,6 +920,10 @@ wr9r.ico        App icon
 src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
+  yaesu.rs      Yaesu radios: K3 CAT to Yaesu CAT and back
+  ft710.rs      The FT-710's scope over USB (LibFT4222)
+  rotator.rs    PstRotatorAz link and compass
+  logline.rs    The log line (N3FJP's entry boxes)
   video.rs      P3 video capture thread
   lcd.rs        K3-style LCD display
   meters.rs     Analog S / power / SWR meters and peak hold

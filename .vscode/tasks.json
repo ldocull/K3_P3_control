@@ -21,7 +21,7 @@
     {
       "label": "Run Release",
       "type": "shell",
-      "command": "${workspaceFolder}\\target\\release\\K3_P3.exe",
+      "command": "${workspaceFolder}\\target\\release\\Radio_Head.exe",
       "dependsOn": "Build Release",
       "problemMatcher": [],
       "options": {

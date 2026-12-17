@@ -1,5 +1,5 @@
 /*
-    K3 P3 Control Application
+    Radio Head Control (K3_P3 Control before version 2)
     Version: WR9R (Rust)
     Nov 30, 2026
     Author: Larry O'Cull c/o copilot
@@ -1953,7 +1953,7 @@ impl ElecraftP3App {
                             ui.label(egui::RichText::new("N3FJP logger link (optional)").strong());
                             ui.label(
                                 egui::RichText::new(
-                                    "Sends the K3's frequency and mode to N3FJP, and tunes VFO A when you \
+                                    "Sends the radio's frequency and mode to N3FJP, and tunes VFO A when you \
                                      click a spot in N3FJP. In N3FJP, check \"TCP API Enabled\" and leave \
                                      its rig interface set to None.",
                                 )
@@ -2054,7 +2054,7 @@ impl ElecraftP3App {
                         ui.label(
                             egui::RichText::new(
                                 "Lets WSJT-X, N3FJP and other programs share the radio over TCP. \
-                                 This app keeps the only serial connection to the K3.",
+                                 This app keeps the only serial connection to the radio.",
                             )
                             .small()
                             .weak(),
@@ -6722,7 +6722,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        &format!("Radio Head by WR9R  {}", VERSION),
+        &format!("Radio Head Control by WR9R  {}", VERSION),
         options,
         Box::new(|cc| Ok(Box::new(ElecraftP3App::new(cc, config)))),
     )

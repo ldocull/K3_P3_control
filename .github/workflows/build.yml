@@ -1,8 +1,8 @@
-# Builds K3_P3 for Windows and Linux at GitHub.
+# Builds Radio_Head for Windows and Linux at GitHub.
 #  - Every push to master: builds and saves the .exe, and the Linux .deb and tarball
 #    (download them from the Actions tab).
 #  - Push a tag like v1.9.0: also creates a GitHub Release with the .exe, the
-#    ready-to-run zip (K3_P3.exe + rtl-sdr\ with rtl_tcp for the RTL-SDR panadapter),
+#    ready-to-run zip (Radio_Head.exe + rtl-sdr\ with rtl_tcp for the RTL-SDR panadapter),
 #    the Linux .deb and the Linux tarball.
 #  - "Run workflow" button on the Actions tab: build on demand.
 
@@ -37,8 +37,8 @@ jobs:
       - name: Test the Windows-only code
         run: cargo test --release --locked platform
 
-      # The ready-to-run zip: K3_P3.exe, plus rtl_tcp from the RTL-SDR Blog drivers (a fixed
-      # release, checked against its SHA-256) with their licences, in K3_P3\rtl-sdr\
+      # The ready-to-run zip: Radio_Head.exe, plus rtl_tcp from the RTL-SDR Blog drivers (a fixed
+      # release, checked against its SHA-256) with their licences, in Radio_Head\rtl-sdr\
       - name: Package the zip (with rtl_tcp for the RTL-SDR panadapter)
         shell: pwsh
         env:
@@ -50,20 +50,20 @@ jobs:
           $hash = (Get-FileHash rtl.zip -Algorithm SHA256).Hash.ToLower()
           if ($hash -ne $env:RTL_SHA256) { throw "RTL-SDR Blog Release.zip has SHA-256 $hash, expected $env:RTL_SHA256" }
           Expand-Archive rtl.zip -DestinationPath rtl
-          New-Item -ItemType Directory pkg/K3_P3/rtl-sdr -Force | Out-Null
-          Copy-Item target/release/K3_P3.exe pkg/K3_P3/
-          Copy-Item rtl/x64/rtl_tcp.exe, rtl/x64/rtlsdr.dll pkg/K3_P3/rtl-sdr/
-          Copy-Item packaging/rtl-sdr/* pkg/K3_P3/rtl-sdr/
-          Compress-Archive -Path pkg/K3_P3 -DestinationPath K3_P3-windows-x64.zip
+          New-Item -ItemType Directory pkg/Radio_Head/rtl-sdr -Force | Out-Null
+          Copy-Item target/release/Radio_Head.exe pkg/Radio_Head/
+          Copy-Item rtl/x64/rtl_tcp.exe, rtl/x64/rtlsdr.dll pkg/Radio_Head/rtl-sdr/
+          Copy-Item packaging/rtl-sdr/* pkg/Radio_Head/rtl-sdr/
+          Compress-Archive -Path pkg/Radio_Head -DestinationPath Radio_Head-windows-x64.zip
           Get-ChildItem -Recurse pkg | Select-Object FullName, Length
 
       - name: Save the .exe and the zip
         uses: actions/upload-artifact@v4
         with:
-          name: K3_P3-windows
+          name: Radio_Head-windows
           path: |
-            target/release/K3_P3.exe
-            K3_P3-windows-x64.zip
+            target/release/Radio_Head.exe
+            Radio_Head-windows-x64.zip
           retention-days: 30
 
       - name: Create GitHub Release (tags only)
@@ -71,8 +71,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/release/K3_P3.exe
-            K3_P3-windows-x64.zip
+            target/release/Radio_Head.exe
+            Radio_Head-windows-x64.zip
           generate_release_notes: true
 
   build-linux:
@@ -111,19 +111,19 @@ jobs:
       # A plain tarball for other distros: the program, its menu entry and icon
       - name: Package the tarball
         run: |
-          mkdir -p pkg/K3_P3
-          cp target/release/K3_P3 packaging/linux/k3_p3.desktop packaging/linux/k3_p3.png \
-             packaging/linux/install.sh README.md pkg/K3_P3/
-          tar -C pkg -czf K3_P3-linux-x86_64.tar.gz K3_P3
-          tar -tzvf K3_P3-linux-x86_64.tar.gz
+          mkdir -p pkg/Radio_Head
+          cp target/release/Radio_Head packaging/linux/radio_head.desktop packaging/linux/radio_head.png \
+             packaging/linux/install.sh README.md pkg/Radio_Head/
+          tar -C pkg -czf Radio_Head-linux-x86_64.tar.gz Radio_Head
+          tar -tzvf Radio_Head-linux-x86_64.tar.gz
 
       - name: Save the .deb and the tarball
         uses: actions/upload-artifact@v4
         with:
-          name: K3_P3-linux
+          name: Radio_Head-linux
           path: |
             *.deb
-            K3_P3-linux-x86_64.tar.gz
+            Radio_Head-linux-x86_64.tar.gz
           retention-days: 30
 
       - name: Add them to the GitHub Release (tags only)
@@ -132,4 +132,4 @@ jobs:
         with:
           files: |
             *.deb
-            K3_P3-linux-x86_64.tar.gz
+            Radio_Head-linux-x86_64.tar.gz

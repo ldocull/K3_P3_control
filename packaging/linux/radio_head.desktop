@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Radio Head Control
+GenericName=Amateur radio control
+Comment=Elecraft K3 / KX3 and Yaesu FT-710 / FT-891 control with a panadapter
+Exec=Radio_Head
+Icon=radio_head
+Terminal=false
+Categories=HamRadio;Network;Utility;
+Keywords=K3;KX3;P3;Elecraft;Yaesu;FT-710;FT-891;CAT;panadapter;ham;

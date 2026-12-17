@@ -66,9 +66,10 @@ pub fn window_place_visible(_x: f32, _y: f32) -> bool {
 
 /// The folder the settings files live in.
 ///
-/// Windows: the working folder, as always (normally the folder K3_P3.exe is in).
+/// Windows: the working folder, as always (normally the folder Radio_Head.exe is in).
 /// Linux: `$XDG_CONFIG_HOME/k3_p3`, else `~/.config/k3_p3`, so the settings are found
-/// whatever folder the app is started from.
+/// whatever folder the app is started from. (The name from before version 2, kept so
+/// nobody's settings are lost.)
 #[cfg(not(windows))]
 fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")

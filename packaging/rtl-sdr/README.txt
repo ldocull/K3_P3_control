@@ -1,9 +1,9 @@
-rtl-sdr folder: rtl_tcp for the K3_P3 RTL-SDR panadapter
+rtl-sdr folder: rtl_tcp for the Radio_Head RTL-SDR panadapter
 =========================================================
 
-K3_P3 starts rtl_tcp.exe from this folder by itself when you choose
+Radio_Head starts rtl_tcp.exe from this folder by itself when you choose
 Panadapter: RTL-SDR (K3 IF out) in Setup, and closes it when the panadapter stops.
-Keep this folder beside K3_P3.exe.
+Keep this folder beside Radio_Head.exe.
 
 FIRST TIME WITH A DONGLE (once per PC, per dongle)
   The dongle needs the WinUSB driver. Install it with Zadig (https://zadig.akeo.ie):
@@ -13,7 +13,7 @@ FIRST TIME WITH A DONGLE (once per PC, per dongle)
 
 KEEP THE BIAS TEE OFF
   An RTL-SDR Blog V3 can put 4.5 V DC on its antenna jack. Connected to the K3's
-  IF OUT, that DC would go into the radio. K3_P3 always turns the bias tee off when
+  IF OUT, that DC would go into the radio. Radio_Head always turns the bias tee off when
   it connects.
 
 WHAT IS IN THIS FOLDER
@@ -27,6 +27,6 @@ WHAT IS IN THIS FOLDER
       https://github.com/libusb/libusb
       Licence: GNU Lesser General Public License version 2.1 (COPYING-libusb.txt).
 
-  These programs are separate from K3_P3, which talks to rtl_tcp over a local
+  These programs are separate from Radio_Head, which talks to rtl_tcp over a local
   network connection. They are included unchanged for convenience; their source is
   at the links above.

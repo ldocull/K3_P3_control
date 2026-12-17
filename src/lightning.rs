@@ -164,7 +164,7 @@ impl LightningMonitor {
 fn worker(lat: f64, lon: f64, radius_mi: f64, bucket: &str, sat: &str, sh: Shared) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
-        .user_agent(concat!("K3_P3/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Radio_Head/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
