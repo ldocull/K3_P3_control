@@ -113,6 +113,8 @@ enum Cw {
     Idle,
     /// Asked whether break-in is on and what the memory holds
     Ask { until: Instant },
+    /// Text written; it is played once the memory reads back as `loading`
+    Load { next: Instant, tries: u32 },
     /// Playing; it should be over at `until`
     Play { until: Instant, asked: Instant },
 }
@@ -164,6 +166,9 @@ pub struct YaesuLink<P> {
     wpm: u32,
     /// What the keyer memory held, and break-in as it was, while they are borrowed
     memory_was: Option<String>,
+    /// The text being written to the memory, and what the memory last read back as
+    loading: String,
+    got_memory: Option<String>,
     break_in_was_off: bool,
     got_break_in: Option<bool>,
     got_tx: Option<bool>,
@@ -205,6 +210,8 @@ impl<P: Read + Write> YaesuLink<P> {
             cw_last: Instant::now(),
             wpm: 20,
             memory_was: None,
+            loading: String::new(),
+            got_memory: None,
             break_in_was_off: false,
             got_break_in: None,
             got_tx: None,
@@ -312,13 +319,33 @@ impl<P: Read + Write> YaesuLink<P> {
                     };
                     let part = text[..cut].trim_end().to_string();
                     self.cw_text = text[cut..].to_string();
-                    let ms = morse_dots(&part) as u64 * 1200 / self.wpm.max(4) as u64;
+                    self.loading = part;
+                    self.got_memory = None;
+                    self.cw_last = now;
+                    self.cw = Cw::Load { next: now + Duration::from_millis(150), tries: 0 };
+                    send.push_str(&format!("KM{}{};KM{};", CW_MEMORY, self.loading, CW_MEMORY));
+                    return send;
+                }
+            }
+            Cw::Load { next, tries } => {
+                let same = self.got_memory.as_ref().is_some_and(|m| m.trim() == self.loading.trim());
+                // (after a second, play it anyway: the radio may write it back differently)
+                if same || (now >= next && tries >= 6) {
+                    let ms = morse_dots(&self.loading) as u64 * 1200 / self.wpm.max(4) as u64;
                     let until = now + Duration::from_millis(ms + 250);
                     self.got_tx = None;
                     self.cw = Cw::Play { until, asked: until };
                     self.cw_last = until;
-                    send.push_str(&format!("KM{}{};KY0{};", CW_MEMORY, part, CW_MEMORY));
-                    return send;
+                    return format!("KY0{};", CW_MEMORY);
+                }
+                if now >= next {
+                    self.cw = Cw::Load { next: now + Duration::from_millis(150), tries: tries + 1 };
+                    // Still storing, or it missed the text: every other time, send that again
+                    return if tries % 2 == 1 {
+                        format!("KM{}{};KM{};", CW_MEMORY, self.loading, CW_MEMORY)
+                    } else {
+                        format!("KM{};", CW_MEMORY)
+                    };
                 }
             }
             Cw::Play { until, asked } if now >= until => {
@@ -792,7 +819,14 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.say(&format!("KS{};", arg));
             }
             "BI" => self.got_break_in = Some(flag(arg) == '1'),
-            "KM" if arg.starts_with(CW_MEMORY) => self.memory_was = Some(arg[1..].to_string()),
+            "KM" if arg.starts_with(CW_MEMORY) => {
+                // Before anything is written, it is the radio's own message
+                if matches!(self.cw, Cw::Ask { .. }) && self.memory_was.is_none() {
+                    self.memory_was = Some(arg[1..].to_string());
+                } else {
+                    self.got_memory = Some(arg[1..].to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -1083,7 +1117,10 @@ mod tests {
     }
 
     /// Run the link against a keyer that plays what is in its memory
+    /// and takes `STORE` to store it, ignoring a play meanwhile
     fn keyer(l: &mut YaesuLink<Fake>, ms: u64, log: &mut Vec<String>, over: &mut Instant, break_in: bool) {
+        const STORE: Duration = Duration::from_millis(220);
+        let mut stored = Instant::now();
         let end = Instant::now() + Duration::from_millis(ms);
         while Instant::now() < end {
             let _ = l.read(&mut [0u8; 512]);
@@ -1093,9 +1130,19 @@ mod tests {
                     "TX" => format!("TX{};", if playing { 2 } else { 0 }),
                     "BI" => format!("BI{};", break_in as u8),
                     "KS" => "KS060;".into(),
-                    "KM5" => "KM5MY OWN MESSAGE;".into(),
+                    "KM5" => {
+                        let new = log.iter().rev().find(|c| c.starts_with("KM5")).filter(|_| Instant::now() >= stored);
+                        format!("{};", new.map_or("KM5MY OWN MESSAGE", |s| s.as_str()))
+                    }
                     _ => {
+                        if c.starts_with("KM5") {
+                            if log.last().is_some_and(|l| l == c) {
+                                continue; // sent again while storing
+                            }
+                            stored = Instant::now() + STORE;
+                        }
                         if c == "KY05" {
+                            assert!(Instant::now() >= stored, "played before it was stored");
                             assert!(!playing, "played over the last one");
                             let text = log.iter().rev().find(|c| c.starts_with("KM5")).unwrap();
                             *over = Instant::now() + Duration::from_millis(morse_dots(&text[3..]) as u64 * 20);
@@ -1143,7 +1190,7 @@ mod tests {
         let (mut l, mut log, mut over) = (link(), vec![], Instant::now());
         heard(&mut l, "MD03;");
         l.write_all(format!("KY {};", "PARIS ".repeat(20)).as_bytes()).unwrap();
-        keyer(&mut l, 900, &mut log, &mut over, true);
+        keyer(&mut l, 1300, &mut log, &mut over, true);
         l.write_all("KY \u{4};".as_bytes()).unwrap();
         keyer(&mut l, 800, &mut log, &mut over, true);
         assert_eq!(log[log.len() - 2..], ["KY00", "TX0"]);
