@@ -196,6 +196,9 @@ pub struct YaesuLink<P> {
     got_memory: Option<String>,
     break_in_was_off: bool,
     got_break_in: Option<bool>,
+    /// The same for the FT-891's KEYER switch: with it off no memory plays
+    keyer_was_off: bool,
+    got_keyer: Option<bool>,
     got_tx: Option<bool>,
     /// Keyed by the app's own PTT
     ptt: bool,
@@ -242,6 +245,8 @@ impl<P: Read + Write> YaesuLink<P> {
             got_memory: None,
             break_in_was_off: false,
             got_break_in: None,
+            keyer_was_off: false,
+            got_keyer: None,
             got_tx: None,
             ptt: false,
             tune: Tune::Off,
@@ -305,11 +310,18 @@ impl<P: Read + Write> YaesuLink<P> {
         }
     }
 
+    /// Text as it goes into the memory. The FT-891 marks the end with '}'.
+    fn cw_load(&self) -> String {
+        let end = if self.model == Model::Ft891 { "}" } else { "" };
+        format!("KM{}{}{};", CW_MEMORY, self.loading, end)
+    }
+
     /// Play the CW memory
     fn cw_play(&self) -> String {
         match self.model {
             Model::Ft710 => format!("KY0{};", CW_MEMORY),
-            Model::Ft891 => format!("KY{};", CW_MEMORY),
+            // 6 to A are the five text memories; 1 to 5 play what was recorded with a paddle
+            Model::Ft891 => "KYA;".into(),
         }
     }
 
@@ -345,29 +357,38 @@ impl<P: Read + Write> YaesuLink<P> {
                     return String::new();
                 }
                 self.got_break_in = None;
+                self.got_keyer = None;
+                let keyer = if self.model == Model::Ft891 { "KR;" } else { "" };
                 self.cw = Cw::Ask { until: now + Duration::from_millis(400) };
                 let memory = if self.memory_was.is_none() { format!("KM{};", CW_MEMORY) } else { String::new() };
-                return format!("BI;KS;{}", memory);
+                return format!("BI;KS;{}{}", keyer, memory);
             }
             Cw::Idle => {
-                if (self.memory_was.is_some() || self.break_in_was_off) && now >= self.cw_last + CW_IDLE {
+                if (self.memory_was.is_some() || self.break_in_was_off || self.keyer_was_off) && now >= self.cw_last + CW_IDLE {
                     return self.cw_give_back();
                 }
             }
             Cw::Ask { until } => {
-                if (self.got_break_in.is_some() && self.memory_was.is_some()) || now >= until {
+                let keyer = self.got_keyer.is_some() || self.model != Model::Ft891;
+                if (self.got_break_in.is_some() && keyer && self.memory_was.is_some()) || now >= until {
                     let mut send = String::new();
                     if self.got_break_in == Some(false) {
                         // Without break-in the radio only makes the sidetone
                         self.break_in_was_off = true;
                         send.push_str("BI1;");
                     }
+                    if self.got_keyer == Some(false) {
+                        self.keyer_was_off = true;
+                        send.push_str("KR1;");
+                    }
+                    // (room for the FT-891's end mark)
+                    let room = CW_MEMORY_CHARS - (self.model == Model::Ft891) as usize;
                     // As much as fits, up to a space if there is one
                     let text = self.cw_text.trim_start().to_string();
-                    let cut = if text.len() <= CW_MEMORY_CHARS {
+                    let cut = if text.len() <= room {
                         text.len()
                     } else {
-                        text[..=CW_MEMORY_CHARS].rfind(' ').filter(|&i| i > 0).unwrap_or(CW_MEMORY_CHARS)
+                        text[..=room].rfind(' ').filter(|&i| i > 0).unwrap_or(room)
                     };
                     let part = text[..cut].trim_end().to_string();
                     self.cw_text = text[cut..].to_string();
@@ -375,12 +396,14 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.got_memory = None;
                     self.cw_last = now;
                     self.cw = Cw::Load { next: now + Duration::from_millis(150), tries: 0 };
-                    send.push_str(&format!("KM{}{};KM{};", CW_MEMORY, self.loading, CW_MEMORY));
+                    send.push_str(&format!("{}KM{};", self.cw_load(), CW_MEMORY));
                     return send;
                 }
             }
             Cw::Load { next, tries } => {
-                let same = self.got_memory.as_ref().is_some_and(|m| m.trim() == self.loading.trim());
+                let same = self.got_memory.as_ref().is_some_and(|m| {
+                    m.split('}').next().unwrap_or("").trim() == self.loading.trim()
+                });
                 // (after a second, play it anyway: the radio may write it back differently)
                 if same || (now >= next && tries >= 6) {
                     let ms = morse_dots(&self.loading) as u64 * 1200 / self.wpm.max(4) as u64;
@@ -394,7 +417,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.cw = Cw::Load { next: now + Duration::from_millis(150), tries: tries + 1 };
                     // Still storing, or it missed the text: every other time, send that again
                     return if tries % 2 == 1 {
-                        format!("KM{}{};KM{};", CW_MEMORY, self.loading, CW_MEMORY)
+                        format!("{}KM{};", self.cw_load(), CW_MEMORY)
                     } else {
                         format!("KM{};", CW_MEMORY)
                     };
@@ -431,6 +454,9 @@ impl<P: Read + Write> YaesuLink<P> {
         }
         if std::mem::take(&mut self.break_in_was_off) {
             send.push_str("BI0;");
+        }
+        if std::mem::take(&mut self.keyer_was_off) {
+            send.push_str("KR0;");
         }
         send
     }
@@ -926,6 +952,7 @@ impl<P: Read + Write> YaesuLink<P> {
                 self.say(&format!("KS{};", arg));
             }
             "BI" => self.got_break_in = Some(flag(arg) == '1'),
+            "KR" => self.got_keyer = Some(flag(arg) == '1'),
             "KM" if arg.starts_with(CW_MEMORY) => {
                 // Before anything is written, it is the radio's own message
                 if matches!(self.cw, Cw::Ask { .. }) && self.memory_was.is_none() {
@@ -945,7 +972,7 @@ fn is_question(cmd: &str) -> bool {
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
             | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
-            | "OI"
+            | "OI" | "KR"
     )
 }
 
@@ -1073,10 +1100,21 @@ mod tests {
         heard(&mut l, "MD03;");
         l.write_all(b"KY CQ CQ DE WR9R;").unwrap();
         keyer(&mut l, 1300, &mut log, &mut over, true);
-        assert_eq!(log, ["KM5CQ CQ DE WR9R", "KY5"]);
+        assert_eq!(log, ["KR1", "KM5CQ CQ DE WR9R}", "KYA"]);
         l.write_all("KY \u{4};".as_bytes()).unwrap();
         keyer(&mut l, 50, &mut log, &mut over, true);
         assert!(log.last().unwrap() == "TX0" && !log.iter().any(|c| c == "TX1"));
+        // The radio's own message, break-in and keyer settings go back
+        l.cw = Cw::Idle;
+        l.cw_last = Instant::now() - CW_IDLE;
+        log.clear();
+        keyer(&mut l, 50, &mut log, &mut over, true);
+        assert_eq!(log, ["KM5MY OWN MESSAGE", "KR0"]);
+        // Long text leaves room for the end mark
+        over = Instant::now();
+        l.write_all(format!("KY {};", "E".repeat(60)).as_bytes()).unwrap();
+        keyer(&mut l, 900, &mut log, &mut over, true);
+        assert!(log.contains(&format!("KM5{}}}", "E".repeat(49))), "{:?}", log);
         let (mut l, mut r) = (link_891(), radio(false));
         l.write_all(b"SWH16;").unwrap();
         r.run(&mut l, 1600);
@@ -1278,6 +1316,7 @@ mod tests {
                 let playing = Instant::now() < *over;
                 let r = match c {
                     "TX" => format!("TX{};", if playing { 2 } else { 0 }),
+                    "KR" => "KR0;".into(),
                     "BI" => format!("BI{};", break_in as u8),
                     "KS" => "KS060;".into(),
                     "KM5" => {
@@ -1291,7 +1330,7 @@ mod tests {
                             }
                             stored = Instant::now() + STORE;
                         }
-                        if c == "KY05" || c == "KY5" {
+                        if c == "KY05" || c == "KYA" {
                             assert!(Instant::now() >= stored, "played before it was stored");
                             assert!(!playing, "played over the last one");
                             let text = log.iter().rev().find(|c| c.starts_with("KM5")).unwrap();
