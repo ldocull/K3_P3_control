@@ -5109,6 +5109,9 @@ impl eframe::App for ElecraftP3App {
 
         // Capture live window position & size so they persist reliably on exit
         ctx.input(|i| {
+            if i.viewport().minimized == Some(true) {
+                return; // (Windows puts it far off the screen)
+            }
             if let Some(outer) = i.viewport().outer_rect {
                 self.config.window_x = outer.min.x;
                 self.config.window_y = outer.min.y;
@@ -6701,9 +6704,13 @@ fn main() -> eframe::Result<()> {
             config.window_width.max(MIN_WIN_W),
             config.window_height.max(MIN_WIN_H_FLOOR),
         ])
-        .with_position([config.window_x, config.window_y])
         // Per-view minimum height is applied on the first frame (apply_min_window_size)
         .with_min_inner_size([MIN_WIN_W, MIN_WIN_H_FLOOR]);
+
+    // Where it was last time, unless that is off the screen: then Windows picks the place
+    if platform::window_place_visible(config.window_x, config.window_y) {
+        viewport = viewport.with_position([config.window_x, config.window_y]);
+    }
 
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));

@@ -32,6 +32,38 @@ pub fn default_serial_port() -> String {
     }
 }
 
+/// Whether a window at (x, y) would have its title bar on a monitor that is there now. The
+/// saved place may be from another PC, a monitor since unplugged, or a minimized window.
+#[cfg(windows)]
+pub fn window_place_visible(x: f32, y: f32) -> bool {
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn MonitorFromRect(rect: *const Rect, flags: u32) -> *mut std::ffi::c_void;
+    }
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    // A piece of the title bar big enough to drag
+    let (x, y) = (x as i32, y as i32);
+    let bar = Rect {
+        left: x.saturating_add(40),
+        top: y.saturating_add(8),
+        right: x.saturating_add(200),
+        bottom: y.saturating_add(28),
+    };
+    // SAFETY: reads the rectangle and returns a monitor handle or null; nothing to free
+    unsafe { !MonitorFromRect(&bar, MONITOR_DEFAULTTONULL).is_null() }
+}
+#[cfg(not(windows))]
+pub fn window_place_visible(_x: f32, _y: f32) -> bool {
+    true // (window managers bring such a window back themselves)
+}
+
 /// The folder the settings files live in.
 ///
 /// Windows: the working folder, as always (normally the folder K3_P3.exe is in).
@@ -215,6 +247,14 @@ fn play_pcm16_mono(wav: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn window_far_away_is_not_visible() {
+        assert!(!window_place_visible(-32000.0, -32000.0)); // where minimized windows are
+        assert!(!window_place_visible(90000.0, 100.0));
+        assert!(!window_place_visible(f32::MAX, f32::MIN));
+    }
 
     #[test]
     fn rtl_tcp_name() {
