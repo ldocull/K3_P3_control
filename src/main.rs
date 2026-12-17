@@ -5058,13 +5058,12 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
-        // On 2 m both radios are low power: the KX3-2M gives about 3 W, the K144XV 10
+        // On 2 m a K3 (K144XV) gives 10 W at most; a KX3 keeps its HF scale there
         let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
         self.meters.full_scale_w = match (self.config.radio, on_vhf) {
             (Radio::K3, false) => meters::K3_FULL_SCALE_W,
-            (Radio::KX3, false) => meters::KX3_FULL_SCALE_W,
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
-            (Radio::KX3, true) => meters::KX3_VHF_FULL_SCALE_W,
+            (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };
         let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
         let live = Live {

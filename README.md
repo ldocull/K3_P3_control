@@ -368,9 +368,11 @@ radio: in **Setup**, under **Radio**, tick **2 m**.
   While the box is not ticked they are refused, as a radio without the band would go to
   another one instead.
 - Above 100 MHz the readouts drop the last digit, as the KX3 does: 144.200.00.
-- The power meter scale is 0-4 W on a KX3 and 0-12 W on a K3.
+- The power meter scale is 0-12 W on a K3. A KX3 keeps its 0-15 W scale (the KX3-2M gives
+  about 3 W).
 - The HF antenna switch, KAT500 and GPA100 are left as they were on the last HF band: the
-  2 m signal does not go through them. The GPA100 is never keyed over Bluetooth above 6 m.
+  2 m signal does not go through them. The GPA100 is never keyed over Bluetooth above 6 m. If
+  its KEY jack is wired to the radio, put the amp in standby on 2 m: the radio keys it then.
 
 ### I/Q panadapter (sound card)
 
