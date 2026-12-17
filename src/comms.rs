@@ -42,14 +42,14 @@ pub(crate) fn cat_log(dir: &str, s: &str) {
 /// Where the radio is: a COM port, or a Hamlib rigctld server that has the radio.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatTarget {
-    /// `yaesu`: a Yaesu radio, behind the translator in yaesu.rs
-    Serial { port: String, rate: u32, yaesu: bool },
+    /// `yaesu`: which Yaesu radio, if one, behind the translator in yaesu.rs
+    Serial { port: String, rate: u32, yaesu: Option<crate::yaesu::Model> },
     Hamlib { host: String, port: u16 },
 }
 
 impl CatTarget {
     pub fn is_yaesu(&self) -> bool {
-        matches!(self, CatTarget::Serial { yaesu: true, .. })
+        matches!(self, CatTarget::Serial { yaesu: Some(_), .. })
     }
 
     /// For the status line: "COM5" or "Hamlib 127.0.0.1:4532"
@@ -269,8 +269,8 @@ fn open_link(target: &CatTarget) -> Option<Box<dyn CatPort>> {
                 .ok()?;
             let _ = p.write_data_terminal_ready(false);
             let _ = p.write_request_to_send(false);
-            if *yaesu {
-                return Some(Box::new(crate::yaesu::YaesuLink::new(SerialLink(p))));
+            if let Some(model) = yaesu {
+                return Some(Box::new(crate::yaesu::YaesuLink::new(SerialLink(p), *model)));
             }
             Some(Box::new(SerialLink(p)))
         }

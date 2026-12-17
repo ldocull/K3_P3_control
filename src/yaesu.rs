@@ -1,4 +1,4 @@
-//! Yaesu radios (FT-710 first) behind the app's K3 CAT.
+//! Yaesu radios (FT-710, FT-891) behind the app's K3 CAT.
 //!
 //! The rest of the app speaks K3 commands. For a Yaesu radio this link sits at the COM port
 //! and translates both ways: "FA00014074000;" goes out as "FA014074000;", and the radio's
@@ -13,6 +13,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Which Yaesu: they share the commands, but not all of their details
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Model {
+    Ft710,
+    /// No VS (which VFO) and no second mode: VFO A is always the one in use, and VFO B's
+    /// mode comes with the OI answer. Below 1.9 kHz (SSB) or 500 Hz (CW) the widths belong
+    /// to the NAR setting.
+    Ft891,
+}
+
 /// The FT-710's filter widths (Hz) by SH number (0 = the mode's default). Its SSB chart has
 /// 2250 and 2450 where other Yaesus have 2200 and 2300; 13 = 2400 was checked on the radio.
 const SSB_WIDTHS: [u32; 24] = [
@@ -23,6 +33,14 @@ const CW_WIDTHS: [u32; 22] = [
     0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1200, 1400, 1700, 2000, 2400,
     3000, 3200, 3500, 4000,
 ];
+/// The FT-891's: numbers 1-9 are its narrow ones
+const SSB_WIDTHS_891: [u32; 22] = [
+    0, 200, 400, 600, 850, 1100, 1350, 1500, 1650, 1800, 1950, 2100, 2200, 2300, 2400, 2500, 2600,
+    2700, 2800, 2900, 3000, 3200,
+];
+const CW_WIDTHS_891: [u32; 18] = [
+    0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 800, 1200, 1400, 1700, 2000, 2400, 3000,
+];
 /// Meter readings (0-255) against what they mean, from Hamlib's FT-710 calibration.
 const S_CAL: [(f32, f32); 16] = [
     // S units to 9, then 9 + (dB over S9) / 5, as the K3's bars count
@@ -32,6 +50,8 @@ const S_CAL: [(f32, f32); 16] = [
 ];
 const PO_CAL: [(f32, f32); 6] =
     [(0.0, 0.0), (27.0, 5.0), (94.0, 25.0), (147.0, 50.0), (176.0, 75.0), (205.0, 100.0)];
+const PO_CAL_891: [(f32, f32); 6] =
+    [(0.0, 0.0), (10.0, 0.8), (50.0, 8.0), (100.0, 26.0), (150.0, 54.0), (205.0, 100.0)];
 const SWR_CAL: [(f32, f32); 8] = [
     (0.0, 1.0), (26.0, 1.2), (52.0, 1.5), (89.0, 2.0), (126.0, 3.0), (173.0, 4.0), (236.0, 5.0),
     (255.0, 25.0),
@@ -159,6 +179,11 @@ fn yaesu_text(text: &str) -> String {
 
 pub struct YaesuLink<P> {
     port: P,
+    model: Model,
+    /// FT-891: the NAR setting, and whether SH takes its on / off digit (Yaesu's older
+    /// FT-891 CAT book has none; the radio's first answer shows which it is)
+    narrow: bool,
+    sh_switch: bool,
     cw: Cw,
     cw_text: String,
     /// When text last came, and when the last of it was played
@@ -202,9 +227,12 @@ pub struct YaesuLink<P> {
 }
 
 impl<P: Read + Write> YaesuLink<P> {
-    pub fn new(port: P) -> Self {
+    pub fn new(port: P, model: Model) -> Self {
         YaesuLink {
             port,
+            model,
+            narrow: false,
+            sh_switch: true,
             cw: Cw::Idle,
             cw_text: String::new(),
             cw_last: Instant::now(),
@@ -269,14 +297,38 @@ impl<P: Read + Write> YaesuLink<P> {
         format!("PC{:03};MD0{};PC{:03};MD0;PC;", watts, mode, watts)
     }
 
-    /// Stop CW: the radio ignores TX0 alone while a memory plays
+    /// RTTY's mode letter: 9 is RTTY in every edition of the FT-891's CAT book
+    fn rtty(&self) -> char {
+        match self.model {
+            Model::Ft710 => '6',
+            Model::Ft891 => '9',
+        }
+    }
+
+    /// Play the CW memory
+    fn cw_play(&self) -> String {
+        match self.model {
+            Model::Ft710 => format!("KY0{};", CW_MEMORY),
+            Model::Ft891 => format!("KY{};", CW_MEMORY),
+        }
+    }
+
+    /// End a playing memory. (The FT-891 has no command for it but TX0.)
+    fn cw_end(&self) -> &'static str {
+        match self.model {
+            Model::Ft710 => "KY00;",
+            Model::Ft891 => "TX0;",
+        }
+    }
+
+    /// Stop CW: the FT-710 ignores TX0 alone while a memory plays
     fn cw_stop(&mut self) -> &'static str {
         self.cw_text.clear();
         self.cw_last = Instant::now();
         if std::mem::replace(&mut self.cw, Cw::Idle) == Cw::Idle {
             ""
         } else {
-            "KY00;"
+            self.cw_end()
         }
     }
 
@@ -336,7 +388,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.got_tx = None;
                     self.cw = Cw::Play { until, asked: until };
                     self.cw_last = until;
-                    return format!("KY0{};", CW_MEMORY);
+                    return self.cw_play();
                 }
                 if now >= next {
                     self.cw = Cw::Load { next: now + Duration::from_millis(150), tries: tries + 1 };
@@ -358,7 +410,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     self.cw = Cw::Idle;
                     if !self.ptt {
                         self.cw_text.clear();
-                        return "KY00;TX0;".into();
+                        return format!("{}TX0;", self.cw_end());
                     }
                 } else if now >= asked {
                     self.got_tx = None;
@@ -451,7 +503,7 @@ impl<P: Read + Write> YaesuLink<P> {
                         return "RM5;".into();
                     }
                     Some(po) if po < 8 && self.tune_mode == '3' => {
-                        self.tune_mode = '6';
+                        self.tune_mode = self.rtty();
                         self.tune = Tune::Set { next: now + Duration::from_millis(150), tries: 0 };
                         // (not confirmed yet, so this unkeys now and sets RTTY when due)
                         self.got_mode = None;
@@ -489,9 +541,25 @@ impl<P: Read + Write> YaesuLink<P> {
     }
 
     fn widths(&self) -> &'static [u32] {
-        match self.mode {
-            '1' | '2' => &SSB_WIDTHS,
-            _ => &CW_WIDTHS,
+        match (self.model, self.mode) {
+            (Model::Ft710, '1' | '2') => &SSB_WIDTHS,
+            (Model::Ft710, _) => &CW_WIDTHS,
+            (Model::Ft891, '1' | '2') => &SSB_WIDTHS_891,
+            (Model::Ft891, _) => &CW_WIDTHS_891,
+        }
+    }
+
+    /// The width with none chosen
+    fn default_width(&self) -> u32 {
+        match (self.model, self.mode, self.narrow) {
+            (Model::Ft891, '1' | '2', true) => 1500,
+            (Model::Ft891, '1' | '2', false) => 2400,
+            (Model::Ft891, '3' | '7', true) => 500,
+            (Model::Ft891, '3' | '7', false) => 2400,
+            (Model::Ft891, _, true) => 300,
+            (Model::Ft891, _, false) => 500,
+            _ if self.is_cw() => 500,
+            _ => 2400,
         }
     }
 
@@ -516,6 +584,20 @@ impl<P: Read + Write> YaesuLink<P> {
             return format!("{};", raw);
         }
         let on = |b: bool| if b { '1' } else { '0' };
+        if self.model == Model::Ft891 {
+            match c {
+                "MD$" => return "OI;".into(),
+                "FR" => {
+                    self.say("FR0;");
+                    return String::new();
+                }
+                "BW" => return "NA0;SH0;".into(),
+                "SWT42" => return if self.is_cw() { "ZI;".into() } else { String::new() },
+                // (VFO B's mode, and receiving on VFO B, cannot be set)
+                _ if c.starts_with("MD$") || c.starts_with("FR") => return String::new(),
+                _ => {}
+            }
+        }
         match c {
             "FA" | "FB" | "KS" | "LK" | "VX" => return format!("{};", c),
             "MD" => return "MD0;".into(),
@@ -659,13 +741,23 @@ impl<P: Read + Write> YaesuLink<P> {
                         std::cmp::Ordering::Equal => i,
                     };
                     self.width = table[i];
-                    return format!("SH00{:02};", i);
+                    return match self.model {
+                        Model::Ft710 => format!("SH00{:02};", i),
+                        // The NAR setting first, or the number is refused
+                        Model::Ft891 => {
+                            self.narrow = i <= 9;
+                            let sw = if self.sh_switch { "1" } else { "" };
+                            format!("NA0{};SH0{}{:02};", on(self.narrow), sw, i)
+                        }
+                    };
                 }
                 "IS" => {
                     if let Ok(v) = arg.trim().parse::<i64>() {
                         let shift = ((v - self.centre()) as f64 / 20.0).round() as i64 * 20;
                         let shift = shift.clamp(-1200, 1200);
-                        return format!("IS00{}{:04};", if shift < 0 { '-' } else { '+' }, shift.abs());
+                        // (the FT-891's second digit turns the shift on)
+                        let sw = on(self.model == Model::Ft891 && shift != 0);
+                        return format!("IS0{}{}{:04};", sw, if shift < 0 { '-' } else { '+' }, shift.abs());
                     }
                 }
                 _ => {}
@@ -729,7 +821,7 @@ impl<P: Read + Write> YaesuLink<P> {
                     // Between CW and RTTY, and until the carrier has been seen: still tuning,
                     // as far as the app knows (an answer from just before keying may say 0,
                     // and would put the button out)
-                    Tune::Set { .. } if self.tune_mode == '6' => self.say("TQ1;"),
+                    Tune::Set { .. } if self.tune_mode != '3' => self.say("TQ1;"),
                     Tune::On { checked: false, .. } => self.say("TQ1;"),
                     // Unkeyed at the radio: put things back
                     Tune::On { checked: true, .. } if tx == '0' => {
@@ -750,9 +842,13 @@ impl<P: Read + Write> YaesuLink<P> {
                     if arg.starts_with('5') {
                         self.got_po = Some(v as u32);
                     }
+                    let po_cal = match self.model {
+                        Model::Ft710 => &PO_CAL,
+                        Model::Ft891 => &PO_CAL_891,
+                    };
                     match arg.as_bytes()[0] {
                         // Four digits (the KX3 sends three): tenths of a watt up to 100 W
-                        b'5' => self.say(&format!("PO{:04};", (interpolate(&PO_CAL, v) * 10.0).round() as u32)),
+                        b'5' => self.say(&format!("PO{:04};", (interpolate(po_cal, v) * 10.0).round() as u32)),
                         b'6' => {
                             let swr = (interpolate(&SWR_CAL, v) * 10.0).round() as u32;
                             // (209 is the K3's "no reading")
@@ -762,16 +858,25 @@ impl<P: Read + Write> YaesuLink<P> {
                     }
                 }
             }
-            "SH" if arg.len() >= 4 => {
-                if let Ok(i) = arg[2..4].parse::<usize>() {
+            "NA" => self.narrow = flag(&arg[1..]) == '1',
+            // VFO B: memory channel, frequency, clarifier (5) and its two switches, then mode
+            "OI" => {
+                if let Some(k) = arg.chars().nth(19).and_then(k3_mode) {
+                    self.say(&format!("MD${};", k));
+                }
+            }
+            "SH" if arg.len() >= 3 => {
+                self.sh_switch = arg.len() >= 4;
+                let off = self.model == Model::Ft891 && self.sh_switch && arg[1..].starts_with('0');
+                let i = arg[arg.len() - 2..].parse::<usize>().map(|i| if off { 0 } else { i });
+                if let Ok(i) = i {
                     let hz = match self.mode {
                         '5' => 9000,
                         'D' => 6000,
                         '4' | 'A' => 16000,
                         'B' | 'F' => 9000,
                         _ => match self.widths().get(i) {
-                            Some(0) if self.is_cw() => 500,
-                            Some(0) => 2400,
+                            Some(0) => self.default_width(),
                             Some(&w) => w,
                             None => return,
                         },
@@ -781,7 +886,9 @@ impl<P: Read + Write> YaesuLink<P> {
                 }
             }
             "IS" => {
-                if let Ok(shift) = arg[arg.len().min(2)..].parse::<i64>() {
+                if let Some(Ok(shift)) = arg.find(['+', '-']).map(|i| arg[i..].parse::<i64>()) {
+                    let off = self.model == Model::Ft891 && arg.starts_with("00");
+                    let shift = if off { 0 } else { shift };
                     let c = (self.centre() + shift).max(0);
                     self.say(&format!("IS {:04};", c));
                 }
@@ -837,7 +944,8 @@ fn is_question(cmd: &str) -> bool {
     matches!(
         cmd,
         "FA" | "FB" | "MD0" | "MD1" | "VS" | "ST" | "TX" | "SM0" | "RM5" | "RM6" | "SH0" | "IS0" | "KP"
-            | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS"
+            | "PC" | "BI" | "KM5" | "NB0" | "NR0" | "BC0" | "GT0" | "PA0" | "RA0" | "VX" | "LK" | "KS" | "NA0"
+            | "OI"
     )
 }
 
@@ -933,7 +1041,49 @@ mod tests {
         b[..n].iter().map(|&c| c as char).collect()
     }
     fn link() -> YaesuLink<Fake> {
-        YaesuLink::new(Fake::default())
+        YaesuLink::new(Fake::default(), Model::Ft710)
+    }
+    fn link_891() -> YaesuLink<Fake> {
+        YaesuLink::new(Fake::default(), Model::Ft891)
+    }
+
+    #[test]
+    fn ft891_differences() {
+        let mut l = link_891();
+        // No VS; VFO B's mode from OI
+        assert_eq!(sent(&mut l, "FR;FT;MD$;FR1;MD$3;"), "ST;OI;");
+        assert_eq!(heard(&mut l, "ST1;OI000007030000+000000301000;"), "FR0;");
+        assert_eq!(heard(&mut l, ""), "FT1;MD$3;");
+        // Width: NAR with it, on / off digit, and the default when off
+        assert_eq!(sent(&mut l, "BW;"), "NA0;SH0;");
+        assert_eq!(heard(&mut l, "MD02;NA00;SH0114;IS01+0200;"), "MD2;BW0240;IS 1700;");
+        assert_eq!(sent(&mut l, "BW0270;BW0150;IS 1500;IS 1400;"), "NA00;SH0117;NA01;SH0107;IS00+0000;IS01-0100;");
+        assert_eq!(heard(&mut l, "NA01;SH0014;IS00+0200;"), "BW0150;IS 1500;");
+        // As in Yaesu's older CAT book, without that digit
+        assert_eq!(heard(&mut l, "SH014;IS0-0200;"), "BW0240;IS 1300;");
+        assert_eq!(sent(&mut l, "BW0270;"), "NA00;SH017;");
+        assert_eq!(heard(&mut l, "MD03;"), "MD3;");
+        assert_eq!(sent(&mut l, "SWT42;"), "ZI;");
+        assert_eq!(heard(&mut l, "RM5205;RM6052;"), "PO1000;SW015;");
+    }
+
+    #[test]
+    fn ft891_cw_and_tune() {
+        let (mut l, mut log, mut over) = (link_891(), vec![], Instant::now());
+        heard(&mut l, "MD03;");
+        l.write_all(b"KY CQ CQ DE WR9R;").unwrap();
+        keyer(&mut l, 1300, &mut log, &mut over, true);
+        assert_eq!(log, ["KM5CQ CQ DE WR9R", "KY5"]);
+        l.write_all("KY \u{4};".as_bytes()).unwrap();
+        keyer(&mut l, 50, &mut log, &mut over, true);
+        assert!(log.last().unwrap() == "TX0" && !log.iter().any(|c| c == "TX1"));
+        let (mut l, mut r) = (link_891(), radio(false));
+        l.write_all(b"SWH16;").unwrap();
+        r.run(&mut l, 1600);
+        assert!(r.tx && r.keyed == [('3', 10), ('9', 10)], "{:?}", r.keyed);
+        l.write_all(b"RX;").unwrap();
+        r.run(&mut l, 700);
+        assert!(!r.tx && (r.mode, r.watts) == ('2', 100));
     }
 
     #[test]
@@ -1035,7 +1185,7 @@ mod tests {
                         "MD0" => r = format!("MD0{};", self.mode),
                         "PC" => r = format!("PC{:03};", self.watts),
                         "RM5" => {
-                            let po = self.tx && (self.mode == '6' || self.cw_carrier);
+                            let po = self.tx && (matches!(self.mode, '6' | '9') || self.cw_carrier);
                             r = format!("RM5{}000;", if po { "044" } else { "000" });
                         }
                         "TX1" => {
@@ -1141,7 +1291,7 @@ mod tests {
                             }
                             stored = Instant::now() + STORE;
                         }
-                        if c == "KY05" {
+                        if c == "KY05" || c == "KY5" {
                             assert!(Instant::now() >= stored, "played before it was stored");
                             assert!(!playing, "played over the last one");
                             let text = log.iter().rev().find(|c| c.starts_with("KM5")).unwrap();

@@ -360,6 +360,8 @@ struct ElecraftP3App {
     amp: amp::Amp,
     // Setup window (serial / video settings + optional Hamlib server)
     setup_open: bool,
+    /// The name being typed for a rig, and whether it is a new one (else a rename)
+    rig_name: Option<(String, bool)>,
     rigctl: rigctl::RigctlServer,
     // Optional client link to N3FJP's TCP API
     n3fjp: n3fjp::N3fjpLink,
@@ -579,6 +581,7 @@ impl ElecraftP3App {
             station: station::StationPanel::new(Arc::clone(&running)),
             amp: amp::Amp::new(amp_ptt_ble),
             setup_open: false,
+            rig_name: None,
             rigctl: rigctl::RigctlServer::new(),
             n3fjp: n3fjp::N3fjpLink::new(spot_list.clone()),
             log_line: logline::LogLine::default(),
@@ -720,7 +723,7 @@ impl ElecraftP3App {
         // Retuning the dongle up moves the samples down (mirrored when swapped)
         let step = if self.config.rtl_swap { -err } else { err };
         let old = self.config.rtl_if_hz;
-        self.config.rtl_if_hz = (old as f64 + step).round().clamp(1_000_000.0, 30_000_000.0) as u32;
+        self.config.rtl_if_hz = (old as f64 + step).round().clamp(1_000_000.0, 500_000_000.0) as u32;
         self.config.rtl_offsets.clear();
         self.config.save();
         self.start_iq();
@@ -1371,6 +1374,7 @@ impl ElecraftP3App {
         let mut open = true;
         let mut p3_changed = false;
         let mut radio_changed = false;
+        let mut use_rig = None;
         egui::Window::new("Setup")
             .open(&mut open)
             .collapsible(false)
@@ -1379,6 +1383,8 @@ impl ElecraftP3App {
             .vscroll(true)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
+                use_rig = self.show_rig_row(ui);
+                ui.separator();
                 // Two columns: radio / panadapter on the left, the network links on the right,
                 // so the window is wide and short rather than taller than most screens.
                 ui.horizontal_top(|ui| {
@@ -1396,7 +1402,7 @@ impl ElecraftP3App {
                                     .width(90.0)
                                     .selected_text(self.config.radio.label())
                                     .show_ui(ui, |ui| {
-                                        for r in [Radio::K3, Radio::KX3, Radio::FT710] {
+                                        for r in [Radio::K3, Radio::KX3, Radio::FT710, Radio::FT891] {
                                             ui.selectable_value(&mut radio, r, r.label());
                                         }
                                     })
@@ -1473,7 +1479,11 @@ impl ElecraftP3App {
                                     "None",
                                     "FT-710 scope (USB)",
                                 ];
-                                let offered: &[usize] = if yaesu { &[4, 2, 3] } else { &[0, 1, 2, 3] };
+                                let offered: &[usize] = match self.config.radio {
+                                    Radio::K3 | Radio::KX3 => &[0, 1, 2, 3],
+                                    Radio::FT710 => &[4, 2, 3],
+                                    Radio::FT891 => &[2, 3],
+                                };
                                 let mut pick = before;
                                 egui::ComboBox::from_id_salt("p3_combo")
                                     .width(150.0)
@@ -1574,17 +1584,23 @@ impl ElecraftP3App {
                                     ui.horizontal(|ui| {
                                         ui.add(
                                             egui::DragValue::new(&mut self.config.rtl_if_hz)
-                                                .range(1_000_000..=30_000_000)
+                                                .range(1_000_000..=500_000_000)
                                                 .speed(10.0)
                                                 .suffix(" Hz"),
                                         )
                                         .on_hover_text(
-                                            "The radio's IF centre: 8,215,000 Hz for the K3's IF OUT. \
+                                            "The radio's IF centre: 8,215,000 Hz for the K3's IF OUT, \
+                                             69,450,000 Hz for a tap on the FT-891's first IF. \
                                              Small errors (the dongle's crystal) are taken up by the \
                                              per-mode offset below.",
                                         );
-                                        if ui.small_button("K3").on_hover_text("8.215 MHz").clicked() {
-                                            self.config.rtl_if_hz = 8_215_000;
+                                        let (name, mhz, hz) = if self.config.radio == Radio::FT891 {
+                                            ("FT-891", "69.450 MHz", config::FT891_IF_HZ)
+                                        } else {
+                                            ("K3", "8.215 MHz", config::K3_IF_HZ)
+                                        };
+                                        if ui.small_button(name).on_hover_text(mhz).clicked() {
+                                            self.config.rtl_if_hz = hz;
                                         }
                                         if ui
                                             .button("Calibrate on carrier")
@@ -1592,7 +1608,7 @@ impl ElecraftP3App {
                                                 "Tune VFO A exactly to a steady carrier (WWV, a beacon), \
                                                  ideally in CW, then click: the IF frequency is corrected \
                                                  so the carrier sits on the centre line. This takes up \
-                                                 the K3's and the dongle's frequency errors for every mode \
+                                                 the radio's and the dongle's frequency errors for every mode \
                                                  at once, and puts the per-mode offsets back to their \
                                                  defaults.",
                                             )
@@ -1618,7 +1634,8 @@ impl ElecraftP3App {
                                             .on_hover_text(
                                                 "Direct sampling. An RTL-SDR Blog V3 reaches HF through \
                                                  direct sampling on the Q branch; a V4 tunes HF with its \
-                                                 own tuner (no direct sampling).",
+                                                 own tuner (no direct sampling). Above 28 MHz, as for \
+                                                 the FT-891's IF, every dongle uses its tuner.",
                                             );
                                         ui.checkbox(&mut self.config.rtl_agc, "RTL AGC")
                                             .on_hover_text("The RTL2832's own AGC (helps with direct sampling)");
@@ -2147,6 +2164,11 @@ impl ElecraftP3App {
             });
         if !open {
             self.setup_open = false;
+            self.rig_name = None;
+        }
+        if let Some(i) = use_rig {
+            self.use_rig(i);
+            return;
         }
         if p3_changed {
             self.apply_p3_present();
@@ -2156,6 +2178,117 @@ impl ElecraftP3App {
             self.sync_display_flags();
             self.config.save();
         }
+    }
+
+    /// The top of Setup: the saved rigs, and buttons to save, rename and delete them.
+    /// Returns the rig just picked.
+    fn show_rig_row(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        let mut pick = None;
+        let current = self.config.rig.filter(|&i| i < self.config.rigs.len());
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Rig:").strong());
+            // Not while transmitting: the radio must be unkeyed over its own connection
+            let tx = self.rig_state.lock().map_or(false, |s| s.connected && s.is_tx);
+            ui.add_enabled_ui(!self.config.rigs.is_empty() && !tx, |ui| {
+                egui::ComboBox::from_id_salt("rig_combo")
+                    .width(230.0)
+                    .selected_text(match current {
+                        Some(i) => self.config.rigs[i].name.as_str(),
+                        None if self.config.rigs.is_empty() => "(none saved yet)",
+                        None => "(not saved)",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (i, r) in self.config.rigs.iter().enumerate() {
+                            if ui.selectable_label(current == Some(i), &r.name).clicked() && current != Some(i) {
+                                pick = Some(i);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "Switches radio, connection and panadapter at once. Each rig keeps what you \
+                         change while it is in use; the logger, spots, CW messages and the rest are \
+                         shared by all of them.",
+                    );
+            });
+            if ui
+                .button("Save as...")
+                .on_hover_text("Keep the radio, connection and panadapter settings below as a new rig")
+                .clicked()
+            {
+                self.rig_name = Some((self.config.next_rig_name(), true));
+            }
+            if let Some(i) = current {
+                if ui.button("Rename").clicked() {
+                    self.rig_name = Some((self.config.rigs[i].name.clone(), false));
+                }
+                ui.menu_button("Delete", |ui| {
+                    if ui.button(format!("Delete \"{}\"", self.config.rigs[i].name)).clicked() {
+                        self.config.delete_rig();
+                        self.config.save();
+                        self.rig_name = None;
+                        ui.close_menu();
+                    }
+                })
+                .response
+                .on_hover_text("Forget this rig. The settings in use stay as they are.");
+            }
+        });
+        if let Some((mut name, new)) = self.rig_name.take() {
+            let mut done = false;
+            ui.horizontal(|ui| {
+                ui.label(if new { "New rig's name:" } else { "Name:" });
+                let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(260.0).char_limit(60));
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !enter && ui.memory(|m| m.focused().is_none()) {
+                    edit.request_focus();
+                }
+                let ok = ui.add_enabled(!name.trim().is_empty(), egui::Button::new("Save")).clicked();
+                if (ok || enter) && !name.trim().is_empty() {
+                    if new {
+                        self.config.save_rig_as(&name);
+                    } else if let Some(r) = self.config.rig.and_then(|i| self.config.rigs.get_mut(i)) {
+                        r.name = name.trim().to_string();
+                    }
+                    self.config.save();
+                    done = true;
+                }
+                done |= ui.button("Cancel").clicked();
+            });
+            if !done {
+                self.rig_name = Some((name, new));
+            }
+        } else if self.config.rig_radio_differs() {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 160, 40),
+                    "Radio changed and not saved: use Save as for a new rig, or",
+                );
+                if ui.small_button("change this rig").clicked() {
+                    self.config.update_rig();
+                    self.config.save();
+                }
+            });
+        }
+        pick
+    }
+
+    /// Change to a saved rig: leave the old radio receiving, then reconnect with the new one's
+    /// settings.
+    fn use_rig(&mut self, i: usize) {
+        self.cw_stop();
+        self.stop_tune_if_active();
+        if !self.config.use_rig(i) {
+            return;
+        }
+        self.rig_name = None;
+        self.scope_avg.store(self.config.scope_avg, Ordering::Relaxed);
+        self.rig_state.lock().unwrap().has_2m = self.config.has_2m;
+        self.sync_display_flags();
+        let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
+        let _ = self.video_source_tx.send(self.config.video_source);
+        self.apply_p3_present();
+        self.config.save();
     }
 
     /// Switch between the P3 panadapter and the K3 display (no P3) right away.
@@ -3197,7 +3330,7 @@ impl ElecraftP3App {
             (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
             (Radio::KX3, true) => "MN135;MP000;MN082;MP000;MN255;",
             (Radio::KX3, false) => "MN135;MP016;MN082;MP001;MN255;",
-            (Radio::FT710, _) => return, // (no such button)
+            (Radio::FT710 | Radio::FT891, _) => return, // (no such button)
         });
         self.config.mic_line_in = Some(line_in);
         self.config.save();
@@ -5114,7 +5247,7 @@ impl eframe::App for ElecraftP3App {
         // On 2 m a K3 (K144XV) gives 10 W at most; a KX3 keeps its HF scale there
         let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
         self.meters.full_scale_w = match (self.config.radio, on_vhf) {
-            (Radio::K3, false) | (Radio::FT710, _) => meters::K3_FULL_SCALE_W,
+            (Radio::K3, false) | (Radio::FT710 | Radio::FT891, _) => meters::K3_FULL_SCALE_W,
             (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
             (Radio::KX3, _) => meters::KX3_FULL_SCALE_W,
         };

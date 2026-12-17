@@ -384,6 +384,30 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
 - `src/yaesu.rs` translates between the app's K3 commands and the radio. To log both sides,
   start the program with `K3P3_CAT_LOG=1` and look in `cat_log.txt`.
 
+### Yaesu FT-891 (Radio Head branch, not yet tried on a radio)
+
+In **Setup**, set **Radio** to **Yaesu FT-891** and pick its *Enhanced* COM port. On the
+radio: menu **05-06 CAT RATE** the same as the baud rate in Setup (38400 is best), and
+**05-08 CAT RTS** to **DISABLE** (with it enabled the radio does not answer). Everything
+under FT-710 applies except its scope, and:
+
+- **Panadapter: RTL-SDR (IF tap)** shows the first IF, 69.450 MHz, from a tap inside the
+  radio, 200 kHz wide. It starts with the spectrum swapped, since this IF runs backwards.
+  Tune to a steady carrier and click **Calibrate on carrier**. The tap must be buffered or
+  lightly coupled, and protect the dongle while transmitting. The dongle setting is
+  **Tuner (V4)** for every model of dongle.
+- **CW messages** need **04-11 CW MEMORY 5** set to TEXT (as it comes). This radio has no
+  command to stop a memory, so Esc may let the 50 characters being sent finish.
+- VFO B's mode cannot be set over CAT, and receive is always on VFO A.
+
+### Rigs (Radio Head branch)
+
+The **Rig** list at the top of **Setup** switches between saved rigs. Set up a radio, click
+**Save as...** and name it; then set up the next one and save that too. Picking a rig changes
+the radio, its connection, panadapter, deck and RTL-SDR or sound card settings together, and
+reconnects. Each rig keeps what you change while it is in use. The window, logger, spots, CW
+messages, rotator and amplifier settings are shared.
+
 ### 2 m
 
 For a KX3 with the KX3-2M module, a K3 / K3S with the K144XV, or a transverter set up in the

@@ -173,9 +173,18 @@ pub struct AppConfig {
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
     pub radio: Radio,
-    // The other make's connection and panadapter, kept while this one is in use
+    // The other radios' connections and panadapters, kept while this one is in use
     #[serde(default)]
+    pub setups: std::collections::BTreeMap<String, MakeSetup>,
+    // The same from earlier test versions, which knew one Yaesu (only read)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_make: Option<MakeSetup>,
+    // Saved rigs (Setup's Rig list) and which one is in use. The settings above are always
+    // the live ones; a rig's copy is brought up to date when another is picked.
+    #[serde(default)]
+    pub rigs: Vec<Rig>,
+    #[serde(default)]
+    pub rig: Option<usize>,
     // Frames of the FT-710's scope averaged into each waterfall line
     #[serde(default = "default_scope_avg")]
     pub scope_avg: u32,
@@ -280,7 +289,7 @@ fn default_rtl_addr() -> String {
 }
 
 fn default_rtl_if() -> u32 {
-    8_215_000
+    K3_IF_HZ
 }
 
 fn default_rtl_direct() -> u8 {
@@ -454,7 +463,10 @@ impl Default for AppConfig {
             rotator_port: default_rotator_port(),
             rotator_auto: false,
             rotator_bands: default_rotator_bands(),
+            setups: Default::default(),
             other_make: None,
+            rigs: Vec::new(),
+            rig: None,
             scope_avg: default_scope_avg(),
             has_2m: false,
             radio: Radio::K3,
@@ -492,6 +504,7 @@ pub enum Radio {
     K3,
     KX3,
     FT710,
+    FT891,
 }
 
 impl Radio {
@@ -500,19 +513,37 @@ impl Radio {
             Radio::K3 => "K3 / K3S",
             Radio::KX3 => "KX3",
             Radio::FT710 => "Yaesu FT-710",
+            Radio::FT891 => "Yaesu FT-891",
         }
     }
 
     /// A Yaesu radio: reached through yaesu.rs, and without the Elecraft-only controls
     pub fn is_yaesu(self) -> bool {
-        self == Radio::FT710
+        self.yaesu().is_some()
+    }
+
+    pub fn yaesu(self) -> Option<crate::yaesu::Model> {
+        match self {
+            Radio::FT710 => Some(crate::yaesu::Model::Ft710),
+            Radio::FT891 => Some(crate::yaesu::Model::Ft891),
+            Radio::K3 | Radio::KX3 => None,
+        }
+    }
+
+    /// Whose COM port and panadapter settings it uses (see AppConfig::setups)
+    fn setup_key(self) -> &'static str {
+        match self {
+            Radio::K3 | Radio::KX3 => "Elecraft",
+            Radio::FT710 => "FT-710",
+            Radio::FT891 => "FT-891",
+        }
     }
 
     /// Switch codes for SWT / SWH (K3 Table 7, KX3 Table 8 of the programmer's reference).
     pub fn switches(self) -> Switches {
         match self {
             // (yaesu.rs turns the K3's codes into the radio's own commands)
-            Radio::K3 | Radio::FT710 => Switches {
+            Radio::K3 | Radio::FT710 | Radio::FT891 => Switches {
                 swap_ab: 11,
                 copy_ab: 13,
                 split: 13,
@@ -534,6 +565,21 @@ impl Radio {
     }
 }
 
+/// A saved rig: a name, and the settings that belong to that radio and its station.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Rig {
+    pub name: String,
+    pub settings: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The settings a rig keeps, with everything that starts "iq_" or "rtl_". The rest (window,
+/// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
+const RIG_SETTINGS: [&str; 15] = [
+    "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
+    "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
+    "scope_avg",
+];
+
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct MakeSetup {
@@ -542,7 +588,23 @@ pub struct MakeSetup {
     pub p3_present: bool,
     pub iq_pan: bool,
     pub iq_source: IqSource,
+    // (none in setups saved by earlier test versions)
+    #[serde(default)]
+    pub rtl: Option<RtlSetup>,
 }
+
+/// The RTL-SDR settings that belong to a radio's IF output.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct RtlSetup {
+    pub if_hz: u32,
+    pub direct: u8,
+    pub swap: bool,
+    pub offsets: std::collections::BTreeMap<String, i32>,
+}
+
+/// The K3's IF output, and the FT-891's first IF
+pub const K3_IF_HZ: u32 = 8_215_000;
+pub const FT891_IF_HZ: u32 = 69_450_000;
 
 /// SWT (tap) / SWH (hold) codes for the buttons this app presses.
 #[derive(Clone, Copy, Debug)]
@@ -599,12 +661,91 @@ pub enum CatLink {
 }
 
 impl AppConfig {
-    /// Change radio. Between an Elecraft and a Yaesu the COM port and panadapter change too:
-    /// each make keeps its own. Returns whether they did.
+    fn rig_settings(&self) -> serde_json::Map<String, serde_json::Value> {
+        let Ok(serde_json::Value::Object(all)) = serde_json::to_value(self) else {
+            return Default::default();
+        };
+        all.into_iter()
+            .filter(|(k, _)| RIG_SETTINGS.contains(&k.as_str()) || k.starts_with("iq_") || k.starts_with("rtl_"))
+            .collect()
+    }
+
+    /// The rig in use was saved for another radio than the one now set: its copy is left
+    /// alone until the user says which rig this is.
+    pub fn rig_radio_differs(&self) -> bool {
+        self.rig.and_then(|i| self.rigs.get(i)).is_some_and(|r| {
+            r.settings.get("radio") != serde_json::to_value(self.radio).ok().as_ref()
+        })
+    }
+
+    /// Keep the live settings as a new rig, and make it the one in use.
+    pub fn save_rig_as(&mut self, name: &str) {
+        self.rigs.push(Rig { name: name.trim().to_string(), settings: self.rig_settings() });
+        self.rig = Some(self.rigs.len() - 1);
+    }
+
+    /// Bring the rig in use up to date with the live settings.
+    pub fn update_rig(&mut self) {
+        let settings = self.rig_settings();
+        if let Some(r) = self.rig.and_then(|i| self.rigs.get_mut(i)) {
+            r.settings = settings;
+        }
+    }
+
+    /// Change to saved rig `i`, keeping what was changed on the one before.
+    pub fn use_rig(&mut self, i: usize) -> bool {
+        if i >= self.rigs.len() {
+            return false;
+        }
+        if !self.rig_radio_differs() {
+            self.update_rig();
+        }
+        let Ok(serde_json::Value::Object(mut all)) = serde_json::to_value(&*self) else {
+            return false;
+        };
+        all.extend(self.rigs[i].settings.clone());
+        match serde_json::from_value::<AppConfig>(all.into()) {
+            Ok(cfg) => {
+                *self = AppConfig { rig: Some(i), ..cfg };
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Forget the rig in use. The live settings stay as they are.
+    pub fn delete_rig(&mut self) {
+        if let Some(i) = self.rig.take().filter(|&i| i < self.rigs.len()) {
+            self.rigs.remove(i);
+        }
+    }
+
+    /// A name to offer for a new rig: "Rig-2 Yaesu FT-891"
+    pub fn next_rig_name(&self) -> String {
+        let n = (1..).find(|n| !self.rigs.iter().any(|r| {
+            r.name.strip_prefix(&format!("Rig-{}", n)).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+        }));
+        format!("Rig-{} {}", n.unwrap_or(1), self.radio.label())
+    }
+
+    /// Change radio. The K3 and KX3 share a COM port and panadapter; each Yaesu keeps its
+    /// own, with its own RTL-SDR settings. Returns whether those changed.
     pub fn set_radio(&mut self, radio: Radio) -> bool {
-        let new_make = radio.is_yaesu() != self.radio.is_yaesu();
+        let (from, to) = (self.radio.setup_key(), radio.setup_key());
+        // Saved before there was more than one Yaesu
+        if let Some(mut old) = self.other_make.take() {
+            // (they shared the RTL-SDR settings)
+            old.rtl.get_or_insert(RtlSetup {
+                if_hz: self.rtl_if_hz,
+                direct: self.rtl_direct,
+                swap: self.rtl_swap,
+                offsets: self.rtl_offsets.clone(),
+            });
+            let key = if self.radio.is_yaesu() { Radio::K3 } else { Radio::FT710 }.setup_key();
+            self.setups.entry(key.into()).or_insert(old);
+        }
         self.radio = radio;
-        if !new_make {
+        if from == to {
             return false;
         }
         let now = MakeSetup {
@@ -613,12 +754,33 @@ impl AppConfig {
             p3_present: self.p3_present,
             iq_pan: self.iq_pan,
             iq_source: self.iq_source,
+            rtl: Some(RtlSetup {
+                if_hz: self.rtl_if_hz,
+                direct: self.rtl_direct,
+                swap: self.rtl_swap,
+                offsets: self.rtl_offsets.clone(),
+            }),
         };
-        // First time on a Yaesu: the same port until another is picked, and its own scope
-        let to = self.other_make.take().unwrap_or(MakeSetup {
+        // First time on this radio: the same port until another is picked
+        let to = self.setups.remove(to).unwrap_or(MakeSetup {
             p3_present: false,
             iq_pan: radio.is_yaesu(),
-            iq_source: if radio.is_yaesu() { IqSource::Scope } else { IqSource::Sound },
+            iq_source: match radio {
+                Radio::FT710 => IqSource::Scope,
+                Radio::FT891 => IqSource::Rtl,
+                _ => IqSource::Sound,
+            },
+            rtl: match radio {
+                // First LO above the signal, so its IF runs backwards; any dongle's own
+                // tuner reaches it
+                Radio::FT891 => Some(RtlSetup {
+                    if_hz: FT891_IF_HZ,
+                    direct: 0,
+                    swap: true,
+                    offsets: Default::default(),
+                }),
+                _ => now.rtl.clone(),
+            },
             ..now.clone()
         });
         self.comm_port = to.port;
@@ -626,7 +788,13 @@ impl AppConfig {
         self.p3_present = to.p3_present;
         self.iq_pan = to.iq_pan;
         self.iq_source = to.iq_source;
-        self.other_make = Some(now);
+        if let Some(r) = to.rtl {
+            self.rtl_if_hz = r.if_hz;
+            self.rtl_direct = r.direct;
+            self.rtl_swap = r.swap;
+            self.rtl_offsets = r.offsets;
+        }
+        self.setups.insert(from.into(), now);
         true
     }
 
@@ -638,7 +806,7 @@ impl AppConfig {
             CatLink::ComPort => crate::comms::CatTarget::Serial {
                 port: self.comm_port.clone(),
                 rate: self.comm_rate,
-                yaesu: self.radio.is_yaesu(),
+                yaesu: self.radio.yaesu(),
             },
             CatLink::Hamlib => crate::comms::CatTarget::Hamlib {
                 host: self.rigctld_host.trim().to_string(),
@@ -788,6 +956,81 @@ mod tests {
         assert!(c.set_radio(Radio::K3));
         assert!(c.comm_port == "COM4" && c.p3_present && !c.iq_active() && !c.cat_target().is_yaesu());
         assert!(c.set_radio(Radio::FT710) && c.comm_port == "COM12" && !c.p3_present);
+    }
+
+    #[test]
+    fn each_yaesu_keeps_its_setup_too() {
+        let mut c = AppConfig { comm_port: "COM4".into(), ..AppConfig::default() };
+        c.rtl_if_hz = 8_215_120;
+        c.rtl_direct = 2;
+        c.rtl_offsets.insert("CW".into(), 40);
+        let k3 = (c.rtl_if_hz, c.rtl_direct, c.rtl_swap, c.rtl_offsets.clone());
+        assert!(c.set_radio(Radio::FT710));
+        c.comm_port = "COM12".into();
+        assert!(c.set_radio(Radio::FT891)); // both Yaesu, not the same radio
+        assert!(c.iq_active() && c.iq_source == IqSource::Rtl && c.rtl_swap && c.rtl_offsets.is_empty());
+        assert_eq!((c.rtl_if_hz, c.rtl_direct), (FT891_IF_HZ, 0));
+        assert_eq!(c.cat_target().label(), "COM12");
+        c.comm_port = "COM20".into();
+        c.rtl_if_hz = 69_451_000;
+        assert!(c.set_radio(Radio::FT710) && c.comm_port == "COM12" && c.iq_source == IqSource::Scope);
+        assert!(c.set_radio(Radio::K3) && c.comm_port == "COM4");
+        assert_eq!((c.rtl_if_hz, c.rtl_direct, c.rtl_swap, c.rtl_offsets.clone()), k3);
+        assert!(c.set_radio(Radio::FT891) && c.comm_port == "COM20" && c.rtl_if_hz == 69_451_000);
+    }
+
+    #[test]
+    fn rigs_switch_and_keep_their_settings() {
+        let mut c = AppConfig { comm_port: "COM4".into(), p3_present: true, ..AppConfig::default() };
+        c.cw_my_call = "WR9R".into();
+        c.rtl_offsets.insert("CW".into(), 40);
+        assert_eq!(c.next_rig_name(), "Rig-1 K3 / K3S");
+        c.save_rig_as("Rig-1 K3 / K3S");
+        // Setting up the next radio does not touch the saved K3
+        c.set_radio(Radio::FT891);
+        c.comm_port = "COM20".into();
+        assert!(c.rig_radio_differs());
+        assert_eq!(c.next_rig_name(), "Rig-2 Yaesu FT-891");
+        c.save_rig_as("Shack 891");
+        assert!(!c.rig_radio_differs());
+        assert!(c.use_rig(0));
+        assert!(c.radio == Radio::K3 && c.comm_port == "COM4" && c.p3_present && c.rtl_if_hz == K3_IF_HZ);
+        assert_eq!(c.rtl_offsets.get("CW"), Some(&40));
+        // What was changed on a rig is there on the way back; the rest is shared
+        c.iq_span_hz = 12_345;
+        c.cw_my_call = "W9XYZ".into();
+        assert!(c.use_rig(1));
+        assert!(c.radio == Radio::FT891 && c.comm_port == "COM20" && c.iq_active() && c.cw_my_call == "W9XYZ");
+        assert!(c.rtl_offsets.is_empty() && c.iq_span_hz != 12_345);
+        // Left with another radio set and not saved: the rig keeps its own
+        c.set_radio(Radio::FT710);
+        assert!(c.use_rig(0) && c.iq_span_hz == 12_345);
+        assert!(c.use_rig(1) && c.radio == Radio::FT891 && c.comm_port == "COM20");
+        // Survives the file; deleting leaves the live settings
+        let mut c: AppConfig = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(c.rigs.len() == 2 && c.rig == Some(1));
+        c.delete_rig();
+        assert!(c.rigs.len() == 1 && c.rig.is_none() && c.radio == Radio::FT891);
+        assert!(!c.use_rig(5) && c.use_rig(0) && c.radio == Radio::K3);
+    }
+
+    /// A config from the first Radio Head test versions, with one `other_make`
+    #[test]
+    fn earlier_test_config_keeps_both_ports() {
+        let mut c = AppConfig { comm_port: "COM12".into(), radio: Radio::FT710, ..AppConfig::default() };
+        c.other_make = Some(MakeSetup {
+            port: "COM4".into(),
+            rate: 38400,
+            p3_present: true,
+            iq_pan: false,
+            iq_source: IqSource::Sound,
+            rtl: None,
+        });
+        assert!(c.set_radio(Radio::FT891));
+        assert!(c.set_radio(Radio::K3) && c.comm_port == "COM4" && c.p3_present);
+        // (the saved K3 setup had no RTL-SDR settings: the K3's IF, not the FT-891's)
+        assert_eq!(c.rtl_if_hz, K3_IF_HZ);
+        assert!(c.set_radio(Radio::FT710) && c.comm_port == "COM12");
     }
 
     #[test]
