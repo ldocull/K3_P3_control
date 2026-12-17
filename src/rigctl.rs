@@ -300,6 +300,8 @@ pub(crate) fn band_of_hz(hz: i64) -> Option<u8> {
         24_890_000..=24_990_000 => Some(8),
         28_000_000..=29_700_000 => Some(9),
         50_000_000..=54_000_000 => Some(10),
+        144_000_000..=148_000_000 => Some(crate::comms::BAND_2M),
+        420_000_000..=450_000_000 => Some(crate::comms::BAND_70CM),
         _ => None,
     }
 }
@@ -326,6 +328,8 @@ fn set_frequency(sh: &Shared, vfo_b: bool, hz: i64) {
         // VFO A to a new band: VFO B goes with it (the KX3 cannot work cross-band)
         let move_b = !vfo_b
             && band_of_hz(hz).is_some()
+            // 2 m / 70 cm: the CAT worker decides, by radio, once the radio is there
+            && !crate::comms::is_vhf(band_of_hz(hz))
             && band_of_hz(old) != band_of_hz(hz)
             && band_of_hz(st.frequency_b) != band_of_hz(hz);
         if vfo_b {
@@ -339,9 +343,9 @@ fn set_frequency(sh: &Shared, vfo_b: bool, hz: i64) {
         (old, move_b)
     };
     let reg = if vfo_b { "FB" } else { "FA" };
-    send(sh, format!("{}000{:08};{};", reg, hz, reg));
+    send(sh, format!("{}{:011};{};", reg, hz, reg));
     if move_b {
-        send(sh, format!("FB000{:08};FB;", hz));
+        send(sh, format!("FB{:011};FB;", hz));
     }
     if band_of_hz(old) != band_of_hz(hz) {
         let _ = sh.tx.send(SerialCmd::Pause(500));
@@ -372,7 +376,13 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
 
     match cmd {
         "\\chk_vfo" | "chk_vfo" => ("0\n".to_string(), false),
-        "\\dump_state" | "dump_state" => (dump_state(), false),
+        "\\dump_state" | "dump_state" => {
+            let (two_m, seventy_cm) = {
+                let st = sh.rig.lock().unwrap();
+                (st.has_2m, st.has_70cm)
+            };
+            (dump_state(two_m, seventy_cm), false)
+        },
         "\\get_powerstat" | "get_powerstat" => ("1\n".to_string(), false),
         "q" | "Q" | "\\quit" => (String::new(), true),
 
@@ -390,7 +400,7 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
                 return (rprt(-1), false);
             };
             let hz = f.round() as i64;
-            if !(100_000..=60_000_000).contains(&hz) {
+            if !sh.rig.lock().unwrap().can_tune(hz) {
                 return (rprt(-1), false);
             }
             let b = vfo.unwrap_or_else(|| sh.rig.lock().unwrap().rx_vfo_b);
@@ -514,7 +524,7 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
                 return (rprt(-1), false);
             };
             let hz = f.round() as i64;
-            if !(100_000..=60_000_000).contains(&hz) {
+            if !sh.rig.lock().unwrap().can_tune(hz) {
                 return (rprt(-1), false);
             }
             set_frequency(sh, true, hz);
@@ -540,7 +550,7 @@ fn handle_command(line: &str, sh: &Shared, keyed: &mut bool) -> (String, bool) {
 
 /// Capability block a Hamlib NET client reads when it connects. Describes a plain HF
 /// transceiver with VFO A/B, the modes we map, and CAT PTT.
-fn dump_state() -> String {
+fn dump_state(two_m: bool, seventy_cm: bool) -> String {
     // Modes: AM CW USB LSB FM CWR PKTLSB PKTUSB
     let modes = "0xcaf";
     let mut s = String::new();
@@ -551,11 +561,24 @@ fn dump_state() -> String {
         "100000.000000 60000000.000000 {} -1 -1 0x3 0x1\n",
         modes
     ));
+    let vhf: Vec<&str> = [
+        (two_m, "144000000.000000 148000000.000000"),
+        (seventy_cm, "420000000.000000 450000000.000000"),
+    ]
+    .into_iter()
+    .filter_map(|(on, range)| on.then_some(range))
+    .collect();
+    for range in &vhf {
+        s.push_str(&format!("{} {} -1 -1 0x3 0x1\n", range, modes));
+    }
     s.push_str("0 0 0 0 0 0 0\n"); // end of RX ranges
     s.push_str(&format!(
         "100000.000000 60000000.000000 {} 5000 110000 0x3 0x1\n",
         modes
     ));
+    for range in &vhf {
+        s.push_str(&format!("{} {} 100 10000 0x3 0x1\n", range, modes));
+    }
     s.push_str("0 0 0 0 0 0 0\n"); // end of TX ranges
     s.push_str(&format!("{} 10\n", modes)); // tuning step
     s.push_str("0 0\n");
@@ -574,4 +597,26 @@ fn dump_state() -> String {
     s.push_str("timeout=0\n");
     s.push_str("done\n");
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::comms::{BAND_2M, BAND_70CM};
+
+    #[test]
+    fn bands() {
+        assert_eq!(band_of_hz(14_074_000), Some(5));
+        assert_eq!(band_of_hz(144_200_000), Some(BAND_2M));
+        assert_eq!(band_of_hz(446_000_000), Some(BAND_70CM));
+        assert_eq!(band_of_hz(44_200_000), None);
+    }
+
+    #[test]
+    fn dump_state_lists_vhf_only_when_fitted() {
+        assert!(!dump_state(false, false).contains("144000000"));
+        let s = dump_state(true, false);
+        assert_eq!(s.matches("144000000.000000 148000000.000000").count(), 2);
+        assert!(!s.contains("420000000"));
+    }
 }

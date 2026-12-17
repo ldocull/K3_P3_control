@@ -374,8 +374,25 @@ fn draw_icons(painter: &egui::Painter, g: &Grid, d: &LcdData, passband_hover: bo
 // Seven-segment frequency readout: "MM.KKK.HH", or "MM.KKK.HHH" with the 1 Hz digit
 // ---------------------------------------------------------------------------------------
 
-/// Place value (Hz) of each digit, 10 MHz down to 1 Hz.
-const DIGIT_STEPS: [i64; 8] = [10_000_000, 1_000_000, 100_000, 10_000, 1_000, 100, 10, 1];
+/// The digits to show for a frequency (None = blank), the place value (Hz) of the last one,
+/// and how many are MHz. With 8 digits the last is 1 Hz, with 7 it is 10 Hz. Above 100 MHz
+/// the number gains a digit in front and loses its last, as on the KX3: "144.200.00".
+fn freq_digits(freq: i64, n: usize) -> (Vec<Option<u8>>, i64, usize) {
+    let freq = freq.max(0);
+    let vhf = freq >= 100_000_000;
+    let unit = 10_i64.pow((8 - n + usize::from(vhf)) as u32);
+    let mut v = freq / unit;
+    let mut ds = vec![None; n];
+    for d in ds.iter_mut().rev() {
+        *d = Some((v % 10) as u8);
+        v /= 10;
+    }
+    // No leading zero below 10 MHz
+    if ds[0] == Some(0) {
+        ds[0] = None;
+    }
+    (ds, unit, if vhf { 3 } else { 2 })
+}
 
 /// Draw a frequency with its left edge at `x`, top at `y`, digits `h` tall; `hz_digit`
 /// adds the 1 Hz digit. Returns the tuning step of the digit under `hover`, if any.
@@ -393,26 +410,14 @@ fn draw_freq(
     let w = h * 0.5;
     let pitch = w * 1.32;
     let n = if hz_digit { 8 } else { 7 };
-    let mut v = if hz_digit { freq.max(0) } else { freq.max(0) / 10 };
-    let digits: Vec<Option<u8>> = {
-        let mut ds = vec![None; n];
-        for i in (0..n).rev() {
-            ds[i] = Some((v % 10) as u8);
-            v /= 10;
-        }
-        // No leading zero below 10 MHz
-        if ds[0] == Some(0) {
-            ds[0] = None;
-        }
-        ds
-    };
+    let (digits, unit, mhz_digits) = freq_digits(freq, n);
 
     let mut hovered = None;
     for (i, dgt) in digits.iter().enumerate() {
         let dx = x + i as f32 * pitch;
         draw_7seg(painter, g, dx, y, w, h, *dgt);
         // Decimal points after the MHz and the kHz digits
-        if i == 1 || i == 4 {
+        if i + 1 == mhz_digits || i + 1 == mhz_digits + 3 {
             let s = h * 0.09;
             let px = dx + w + (pitch - w) / 2.0;
             painter.rect_filled(g.r(px - s / 2.0, y + h - s, px + s / 2.0, y + h), 0.0, LCD_INK);
@@ -430,7 +435,7 @@ fn draw_freq(
             [g.p(dx, y + h + 6.0), g.p(dx + w, y + h + 6.0)],
             Stroke::new(2.5 * g.u, LCD_INK),
         );
-        DIGIT_STEPS[i]
+        unit * 10_i64.pow((n - 1 - i) as u32)
     })
 }
 
@@ -485,5 +490,25 @@ fn draw_7seg(painter: &egui::Painter, g: &Grid, x: f32, y: f32, w: f32, h: f32, 
     for (i, poly) in segs.into_iter().enumerate() {
         let color = if on & (1 << i) != 0 { LCD_INK } else { LCD_GHOST };
         painter.add(egui::Shape::convex_polygon(poly, color, Stroke::NONE));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(freq: i64, n: usize) -> (String, i64, usize) {
+        let (d, unit, mhz) = freq_digits(freq, n);
+        let text = d.iter().map(|d| d.map_or(' ', |d| (b'0' + d) as char)).collect();
+        (text, unit, mhz)
+    }
+
+    #[test]
+    fn lcd_digits() {
+        assert_eq!(shown(14_074_123, 8), ("14074123".into(), 1, 2));
+        assert_eq!(shown(14_074_123, 7), ("1407412".into(), 10, 2));
+        assert_eq!(shown(7_013_500, 8), (" 7013500".into(), 1, 2));
+        assert_eq!(shown(144_200_120, 8), ("14420012".into(), 10, 3));
+        assert_eq!(shown(144_200_120, 7), ("1442001".into(), 100, 3));
     }
 }

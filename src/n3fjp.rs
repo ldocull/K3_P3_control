@@ -653,7 +653,7 @@ fn handle_message(msg: &str, sh: &Shared) {
             let Some(v) = tag(msg, "VALUE") else { return };
             let hz = v.parse::<f64>().map(|mhz| (mhz * 1_000_000.0).round() as i64);
             match hz {
-                Ok(hz) if (100_000..=60_000_000).contains(&hz) => {
+                Ok(hz) if sh.rig.lock().unwrap().can_tune(hz) => {
                     tune_vfo_a(sh, hz);
                     push_log(&sh.log, format!("<- CHANGEFREQ {} : VFO A -> {} Hz", v, hz));
                 }
@@ -750,7 +750,7 @@ fn tune_vfo_a(sh: &Shared, hz: i64) {
         let mut st = sh.rig.lock().unwrap();
         std::mem::replace(&mut st.frequency, hz)
     };
-    let _ = sh.tx.send(SerialCmd::Write(format!("FA000{:08};FA;", hz)));
+    let _ = sh.tx.send(SerialCmd::Write(format!("FA{:011};FA;", hz)));
     if band_of_hz(old) != band_of_hz(hz) {
         let _ = sh.tx.send(SerialCmd::Pause(500));
     }

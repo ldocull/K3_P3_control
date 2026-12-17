@@ -56,6 +56,18 @@ pub fn format_freq(hz: i64) -> String {
     )
 }
 
+/// A VFO readout: "14.074.000", or above 100 MHz "144.200.00", without the 1 Hz digit, as
+/// the KX3 shows it. Also the place value (Hz) of the last digit.
+pub fn format_vfo(hz: i64) -> (String, i64) {
+    let mut s = format_freq(hz);
+    if hz >= 100_000_000 {
+        s.pop();
+        (s, 10)
+    } else {
+        (s, 1)
+    }
+}
+
 /// A small padlock, closed when `locked`, open (shackle raised) when not. `size` is its
 /// overall height.
 pub fn draw_padlock(painter: &egui::Painter, center: egui::Pos2, size: f32, locked: bool, color: Color32) {
@@ -191,7 +203,7 @@ pub fn vfo_card(
         (true, false, true) => Color32::from_rgb(170, 0, 170),
         (true, false, false) => Color32::from_rgb(135, 115, 135),
     };
-    let freq_text = format_freq(freq);
+    let (freq_text, last_digit_hz) = format_vfo(freq);
     let freq_rect = painter.text(
         egui::pos2(rect.left() + 46.0, rect.top() + 21.0),
         egui::Align2::LEFT_CENTER,
@@ -225,7 +237,7 @@ pub fn vfo_card(
                 .iter()
                 .filter(|c| c.is_ascii_digit())
                 .count();
-            wheel_step = Some(10_i64.pow(places as u32));
+            wheel_step = Some(last_digit_hz * 10_i64.pow(places as u32));
             let x0 = freq_rect.left() + idx as f32 * char_w;
             let y = freq_rect.bottom() + 1.0;
             painter.line_segment(
@@ -363,4 +375,16 @@ pub fn centered_row<R>(
         ui.ctx().request_repaint();
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vfo_readout() {
+        assert_eq!(format_vfo(14_074_000), ("14.074.000".to_string(), 1));
+        assert_eq!(format_vfo(1_840_500), ("01.840.500".to_string(), 1));
+        assert_eq!(format_vfo(144_200_120), ("144.200.12".to_string(), 10));
+    }
 }

@@ -173,6 +173,11 @@ pub struct AppConfig {
     // K3 but has different switch codes, menus and meter readings.
     #[serde(default)]
     pub radio: Radio,
+    // The radio also covers 2 m / 70 cm (a KX3-2M or K144XV module, or a transverter)
+    #[serde(default)]
+    pub has_2m: bool,
+    #[serde(default)]
+    pub has_70cm: bool,
     // I/Q panadapter (no P3): spectrum and waterfall from the radio's I/Q output through a
     // stereo sound-card input. Used only when p3_present is off.
     #[serde(default)]
@@ -439,6 +444,8 @@ impl Default for AppConfig {
             rotator_port: default_rotator_port(),
             rotator_auto: false,
             rotator_bands: default_rotator_bands(),
+            has_2m: false,
+            has_70cm: false,
             radio: Radio::K3,
             iq_pan: false,
             iq_device: String::new(),

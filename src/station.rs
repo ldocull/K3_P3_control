@@ -251,6 +251,7 @@ fn kat_addr(addr: &str, port: u16) -> String {
 
 /// K3 band as the KAT500 names it: "40 M" -> "40m". None for transverter bands.
 fn kat_band_name(band: Option<u8>) -> Option<String> {
+    let band = band.filter(|&b| !crate::comms::is_vhf(Some(b)));
     crate::comms::band_name_of(band).map(|n| n.replace(' ', "").to_lowercase())
 }
 
@@ -1735,6 +1736,7 @@ mod tests {
         assert_eq!(kat_addr("shack-pc", 4628), "shack-pc:4628");
         assert_eq!(kat_band_name(Some(3)).as_deref(), Some("40m"));
         assert_eq!(kat_band_name(Some(0)).as_deref(), Some("160m"));
+        assert_eq!(kat_band_name(Some(crate::comms::BAND_2M)), None);
     }
 
     #[test]

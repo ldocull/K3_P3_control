@@ -221,7 +221,7 @@ fn queue_cat(cmds: &mut Vec<SerialCmd>, settle: &mut bool, text: String, changes
 }
 
 /// "14074.5" (kHz) -> 14_074_500 (Hz). Accepts "," as the decimal mark.
-fn parse_khz(text: &str) -> Result<i64, String> {
+fn parse_khz(text: &str, can_tune: impl Fn(i64) -> bool) -> Result<i64, String> {
     let t = text.trim().replace(',', ".");
     if t.is_empty() {
         return Err("Enter a frequency in kHz".to_string());
@@ -230,8 +230,12 @@ fn parse_khz(text: &str) -> Result<i64, String> {
         .parse()
         .map_err(|_| format!("\"{}\" is not a number", text.trim()))?;
     let hz = (khz * 1000.0).round() as i64;
-    if !(100_000..=60_000_000).contains(&hz) {
-        return Err("Enter a frequency between 100 and 60000 kHz".to_string());
+    if !can_tune(hz) {
+        return Err(match comms::band_name_of(rigctl::band_of_hz(hz)) {
+            Some(band) => format!("{} is not ticked in Setup (Radio)", band),
+            None => "Enter a frequency between 100 and 60000 kHz, or on a band ticked in Setup"
+                .to_string(),
+        });
     }
     Ok(hz)
 }
@@ -284,6 +288,8 @@ const DECK_LCD_H: f32 = 150.0;
 struct ElecraftP3App {
     config: AppConfig,
     rig_state: Arc<Mutex<RigState>>,
+    // VFO A's last frequency up to 60 MHz, for the amplifier while the radio is on 2 m
+    last_hf_hz: Option<i64>,
     // Last mouse-wheel frequency sent from a VFO card (VFO, Hz, when), so quick
     // wheel notches add up before the rig reports the new frequency back
     wheel_pending: Option<(TuneTarget, i64, Instant)>,
@@ -449,7 +455,11 @@ impl ElecraftP3App {
         let lcd_active = Arc::new(AtomicBool::new(config.lcd_shown()));
         let passband_active = Arc::new(AtomicBool::new(config.iq_active()));
         let kx3_active = Arc::new(AtomicBool::new(config.radio == Radio::KX3));
-        let rig_state = Arc::new(Mutex::new(RigState::default()));
+        let rig_state = Arc::new(Mutex::new(RigState {
+            has_2m: config.has_2m,
+            has_70cm: config.has_70cm,
+            ..RigState::default()
+        }));
         let (serial_tx, serial_rx) = mpsc::channel::<SerialCmd>();
         let (video_tx, video_rx) = mpsc::channel::<VideoFrame>();
         let (video_status_tx, video_status_rx) = mpsc::channel::<VideoStatus>();
@@ -601,6 +611,7 @@ impl ElecraftP3App {
             p3_active,
             lcd_active,
             passband_active,
+            last_hf_hz: None,
             kx3_active,
             meters: MeterBallistics::new(),
             l_slider_ready: false,
@@ -1100,7 +1111,7 @@ impl ElecraftP3App {
                 ui.add_space(2.0);
                 ui.label("Bands (untick to hide):");
                 ui.horizontal_wrapped(|ui| {
-                    for &(name, id) in comms::band_list() {
+                    for (name, id) in comms::all_bands() {
                         let mut shown = !self.config.spot_hidden_bands.contains(&id);
                         if ui.checkbox(&mut shown, name.trim_end_matches(" M")).changed() {
                             self.config.spot_hidden_bands.retain(|&b| b != id);
@@ -1392,6 +1403,30 @@ impl ElecraftP3App {
                                 if self.config.radio != before {
                                     radio_changed = true;
                                 }
+                                ui.end_row();
+
+                                ui.label("Also has:");
+                                ui.horizontal(|ui| {
+                                    let mut vhf = ui
+                                        .checkbox(&mut self.config.has_2m, "2 m")
+                                        .on_hover_text(
+                                            "A KX3-2M or K144XV module, or a 2 m transverter set up \
+                                             in the radio. Adds 2 M to the band buttons and lets \
+                                             WSJT-X, N3FJP and typed frequencies go there.",
+                                        )
+                                        .changed();
+                                    vhf |= ui
+                                        .checkbox(&mut self.config.has_70cm, "70 cm")
+                                        .on_hover_text("A 70 cm transverter set up in the radio.")
+                                        .changed();
+                                    if vhf {
+                                        let mut st = self.rig_state.lock().unwrap();
+                                        st.has_2m = self.config.has_2m;
+                                        st.has_70cm = self.config.has_70cm;
+                                        drop(st);
+                                        self.config.save();
+                                    }
+                                });
                                 ui.end_row();
 
                                 ui.label("Video source:");
@@ -2858,11 +2893,14 @@ impl ElecraftP3App {
         let mut settle = false;
         match target {
             TuneTarget::A => {
-                if let Some(b) = ch.band {
+                // 2 m / 70 cm have no band code of their own: go there by frequency
+                let vhf = ch.band.filter(|&b| comms::is_vhf(Some(b)));
+                if let Some(b) = ch.band.filter(|_| vhf.is_none()) {
                     queue_cat(&mut cmds, &mut settle, format!("BN{:02};", b), true);
                 }
-                if let Some(f) = ch.freq {
-                    queue_cat(&mut cmds, &mut settle, format!("FA000{:08};", f), true);
+                let vhf_hz = vhf.map(|b| self.rig_state.lock().unwrap().vhf_start_hz(b));
+                if let Some(f) = ch.freq.or(vhf_hz) {
+                    queue_cat(&mut cmds, &mut settle, format!("FA{:011};", f), true);
                 }
                 if let Some(m) = ch.mode {
                     queue_cat(&mut cmds, &mut settle, format!("MD{};", m), false);
@@ -2874,7 +2912,7 @@ impl ElecraftP3App {
                 // frequency wins; otherwise a picked band moves B to a typical frequency in it.
                 let freq = ch.freq.or(ch.band.map(comms::band_default_hz));
                 if let Some(f) = freq {
-                    queue_cat(&mut cmds, &mut settle, format!("FB000{:08};", f), true);
+                    queue_cat(&mut cmds, &mut settle, format!("FB{:011};", f), true);
                 }
                 if let Some(m) = ch.mode {
                     queue_cat(&mut cmds, &mut settle, format!("MD${};", m), false);
@@ -2932,7 +2970,14 @@ impl ElecraftP3App {
 
                 ui.add_space(8.0);
                 ui.label(egui::RichText::new("Band").strong());
-                for row in comms::band_list().chunks(6) {
+                let bands: Vec<(&str, u8)> = comms::all_bands()
+                    .filter(|&(_, id)| match id {
+                        comms::BAND_2M => self.config.has_2m,
+                        comms::BAND_70CM => self.config.has_70cm,
+                        _ => true,
+                    })
+                    .collect();
+                for row in bands.chunks(6) {
                     ui.horizontal(|ui| {
                         for &(name, id) in row {
                             let active = dlg.pending_band == Some(id);
@@ -3018,7 +3063,10 @@ impl ElecraftP3App {
             let freq = if typed.is_empty() {
                 Ok(None)
             } else {
-                parse_khz(&typed).map(Some)
+                {
+                    let st = self.rig_state.lock().unwrap();
+                    parse_khz(&typed, |hz| st.can_tune(hz)).map(Some)
+                }
             };
             match freq {
                 Ok(f) => {
@@ -3092,7 +3140,11 @@ impl ElecraftP3App {
             Some((t, f, when)) if t == target && when.elapsed() < Duration::from_millis(600) => f,
             _ => current,
         };
-        let new = (base + notches * step).clamp(0, 99_999_999);
+        let new = (base + notches * step).clamp(0, 999_999_999);
+        // Never from one side of 100 MHz to the other: that digit is not a tuning step
+        if (new >= 100_000_000) != (base >= 100_000_000) {
+            return;
+        }
         self.wheel_pending = Some((target, new, Instant::now()));
         // Show the new frequency at once; the FA;/FB; read-back confirms it
         {
@@ -3103,8 +3155,8 @@ impl ElecraftP3App {
             }
         }
         match target {
-            TuneTarget::A => self.send_cat(&format!("FA000{:08};FA;", new)),
-            TuneTarget::B => self.send_cat(&format!("FB000{:08};FB;", new)),
+            TuneTarget::A => self.send_cat(&format!("FA{:011};FA;", new)),
+            TuneTarget::B => self.send_cat(&format!("FB{:011};FB;", new)),
         }
     }
 
@@ -3574,8 +3626,8 @@ impl ElecraftP3App {
         );
         let mut bands_changed = false;
         ui.horizontal_wrapped(|ui| {
-            // 40 M to 6 M
-            for &(name, id) in comms::band_list().iter().filter(|&&(_, id)| id >= 3) {
+            // 40 M to 6 M, 2 M and 70 CM
+            for (name, id) in comms::all_bands().filter(|&(_, id)| id >= 3) {
                 let mut on = self.config.rotator_bands.contains(&id);
                 if ui.checkbox(&mut on, name.trim_end_matches(" M")).changed() {
                     self.config.rotator_bands.retain(|&b| b != id);
@@ -3778,11 +3830,11 @@ impl ElecraftP3App {
             freq
         };
         match self.active_marker {
-            ActiveMarker::A => format!("#MFA 000{:08};", freq),
-            ActiveMarker::B => format!("#MFB 000{:08};", freq),
+            ActiveMarker::A => format!("#MFA {:011};", freq),
+            ActiveMarker::B => format!("#MFB {:011};", freq),
             ActiveMarker::None => match self.tune_target {
-                TuneTarget::A => format!("FA000{:08};FA;", freq),
-                TuneTarget::B => format!("FB000{:08};FB;", freq),
+                TuneTarget::A => format!("FA{:011};FA;", freq),
+                TuneTarget::B => format!("FB{:011};FB;", freq),
             },
         }
     }
@@ -4950,10 +5002,10 @@ impl eframe::App for ElecraftP3App {
             }
             if Instant::now() >= self.ignore_poll_until {
                 if let Some(bid) = state.band_id.take() {
-                    if let Some((name, _)) = comms::band_list().iter().find(|&&(_, id)| id == bid) {
+                    if let Some(name) = comms::band_name_of(Some(bid)) {
                         // Only a real band change invalidates the P3 sliders (per-band SCL/REF);
                         // the fast poll window that follows re-reads #SCL / #REF and re-arms them.
-                        if self.config.band != *name {
+                        if self.config.band != name {
                             self.config.band = name.to_string();
                             self.l_slider_ready = false;
                             self.r_slider_ready = false;
@@ -5021,9 +5073,13 @@ impl eframe::App for ElecraftP3App {
         }
 
         // 3. Update Meter Ballistics & Peak Hold (matching K3 Triple Meter logic)
-        self.meters.full_scale_w = match self.config.radio {
-            Radio::K3 => meters::K3_FULL_SCALE_W,
-            Radio::KX3 => meters::KX3_FULL_SCALE_W,
+        // On 2 m / 70 cm both radios are low power: the KX3-2M gives about 3 W, the K144XV 10
+        let on_vhf = comms::is_vhf(rigctl::band_of_hz(freq));
+        self.meters.full_scale_w = match (self.config.radio, on_vhf) {
+            (Radio::K3, false) => meters::K3_FULL_SCALE_W,
+            (Radio::KX3, false) => meters::KX3_FULL_SCALE_W,
+            (Radio::K3, true) => meters::K3_VHF_FULL_SCALE_W,
+            (Radio::KX3, true) => meters::KX3_VHF_FULL_SCALE_W,
         };
         let readings = self.meters.update(is_tx, s_bars, pwr_watts, swr_val);
         let live = Live {
@@ -5949,7 +6005,7 @@ impl eframe::App for ElecraftP3App {
                     if qsy.clicked() {
                         if let Some((hz, cmd, locked, _, _)) = target {
                             if !locked {
-                                self.send_cat(&format!("{}000{:08};{};", cmd, hz, cmd));
+                                self.send_cat(&format!("{}{:011};{};", cmd, hz, cmd));
                             }
                         }
                     }
@@ -6349,12 +6405,21 @@ impl eframe::App for ElecraftP3App {
                 (band, Some(st.frequency))
             })
             .unwrap_or((None, None));
+        // On 2 m and up the signal leaves by the module's own antenna jack, so the HF antenna
+        // switch, tuner and amplifier are left as they were: no band, frequency or TX state.
+        let is_vhf = vfo_a.is_some_and(|hz| hz > 60_000_000);
+        let (k3_band, vfo_a) = if is_vhf { (None, None) } else { (k3_band, vfo_a) };
         self.station.follow_band(k3_band, vfo_a);
         // ...and send it VFO A (kHz) once the VFO settles
         self.station.follow_freq(vfo_a);
         // GPA100: VFO A for its band, and the TX state (sent only with PTT over Bluetooth)
         let is_tx = self.rig_state.lock().map_or(false, |st| st.connected && st.is_tx);
-        self.amp.feed(vfo_a, is_tx);
+        // (the amplifier keeps the last HF frequency, so its queries are still answered)
+        if vfo_a.is_some() {
+            self.last_hf_hz = vfo_a;
+        }
+        let amp_hz = if is_vhf { self.last_hf_hz } else { vfo_a };
+        self.amp.feed(amp_hz, is_tx && !is_vhf);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
         if self.station.is_tuning() {
             let _ = self.serial_tx.send(SerialCmd::Wake);

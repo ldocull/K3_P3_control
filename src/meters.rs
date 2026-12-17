@@ -7,6 +7,9 @@ use std::{f32::consts::PI, time::Instant};
 /// Power meter full scale: K3 (with KPA3) and KX3.
 pub const K3_FULL_SCALE_W: f32 = 120.0;
 pub const KX3_FULL_SCALE_W: f32 = 15.0;
+/// The same on 2 m / 70 cm (K144XV: up to 10 W; KX3-2M: about 3 W).
+pub const K3_VHF_FULL_SCALE_W: f32 = 12.0;
+pub const KX3_VHF_FULL_SCALE_W: f32 = 4.0;
 pub const PEAK_HOLD_TIME: f32 = 1.2;
 pub const DECAY_RATE: f32 = 1.0;
 pub const TX_DEBOUNCE_TIME: f32 = 0.250;
@@ -187,7 +190,7 @@ pub fn draw_meter_row_sized(
         // Power Meter
         // Ticks at quarters of full scale (0-30-60-90-120 W on the K3, 0-5-10-15 W on the KX3)
         let fs = ballistics.full_scale_w;
-        let step = if fs <= KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
+        let step = if fs == KX3_FULL_SCALE_W { 5.0 } else { fs / 4.0 };
         let p_labels: Vec<(f32, String)> = (0..)
             .map(|i| i as f32 * step)
             .take_while(|w| *w <= fs + 0.01)

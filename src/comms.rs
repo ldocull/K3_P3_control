@@ -326,6 +326,12 @@ fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
 pub struct RigState {
     pub frequency: i64,
     pub frequency_b: i64,
+    // 2 m / 70 cm ticked in Setup: the radio has the module or a transverter for it
+    pub has_2m: bool,
+    pub has_70cm: bool,
+    // Last VFO A frequency read on 2 m and on 70 cm, to return to
+    pub last_2m: Option<i64>,
+    pub last_70cm: Option<i64>,
     // TX / RX VFO selection (FT; / FR;) -- split = TX on B while RX on A
     pub tx_vfo_b: bool,
     pub rx_vfo_b: bool,
@@ -404,6 +410,10 @@ impl Default for RigState {
         Self {
             frequency: 14_074_000,
             frequency_b: 14_074_000,
+            has_2m: false,
+            has_70cm: false,
+            last_2m: None,
+            last_70cm: None,
             tx_vfo_b: false,
             rx_vfo_b: false,
             band_b: None,
@@ -454,6 +464,26 @@ impl RigState {
     pub fn is_split(&self) -> bool {
         self.tx_vfo_b && !self.rx_vfo_b
     }
+
+    /// A frequency the radio may be sent to: up to 60 MHz, and 2 m / 70 cm when ticked in
+    /// Setup. (Asked for a band it lacks, a K3 goes to the nearest one it has instead.)
+    pub fn can_tune(&self, hz: i64) -> bool {
+        match crate::rigctl::band_of_hz(hz) {
+            Some(BAND_2M) => self.has_2m,
+            Some(BAND_70CM) => self.has_70cm,
+            _ => (100_000..=60_000_000).contains(&hz),
+        }
+    }
+
+    /// Where to go when 2 m / 70 cm is picked: where VFO A last was on it.
+    pub fn vhf_start_hz(&self, band: u8) -> i64 {
+        match band {
+            BAND_2M => self.last_2m,
+            BAND_70CM => self.last_70cm,
+            _ => None,
+        }
+        .unwrap_or_else(|| band_default_hz(band))
+    }
 }
 
 pub fn band_list() -> &'static [(&'static str, u8)] {
@@ -472,6 +502,38 @@ pub fn band_list() -> &'static [(&'static str, u8)] {
     ]
 }
 
+/// App codes for the bands above 6 m. Not radio codes: a K3 / KX3 reports these as one of
+/// its transverter bands (BN 16-24), whichever the owner assigned, so the app tells them by
+/// frequency and selects them by frequency, never with BN.
+pub const BAND_2M: u8 = 102;
+pub const BAND_70CM: u8 = 170;
+
+/// The VHF / UHF bands the app knows, in the same form as `band_list`.
+pub const VHF_BANDS: [(&str, u8); 2] = [("2 M", BAND_2M), ("70 CM", BAND_70CM)];
+
+pub fn is_vhf(band: Option<u8>) -> bool {
+    VHF_BANDS.iter().any(|&(_, id)| Some(id) == band)
+}
+
+/// Every band: `band_list` (160 M to 6 M, the radio's own BN codes), then 2 M and 70 CM.
+pub fn all_bands() -> impl Iterator<Item = (&'static str, u8)> {
+    band_list().iter().copied().chain(VHF_BANDS)
+}
+
+/// The band to show for a BN / BN$ report: a transverter band (16-24) on 2 m or 70 cm is
+/// that band; any other code is kept as it is.
+pub fn band_from_report(code: u8, hz: i64) -> u8 {
+    match crate::rigctl::band_of_hz(hz) {
+        Some(b) if (16..=24).contains(&code) && is_vhf(Some(b)) => b,
+        _ => code,
+    }
+}
+
+/// Frequency (Hz) in an FA / FB reply such as "FA00144200000;": 11 digits.
+fn parse_vfo_hz(reply: &str) -> Option<i64> {
+    reply.get(2..)?.strip_suffix(';')?.parse().ok()
+}
+
 pub fn mode_list() -> &'static [(&'static str, u8)] {
     &[
         ("LSB", 1),
@@ -487,7 +549,7 @@ pub fn mode_list() -> &'static [(&'static str, u8)] {
 
 pub fn band_name_of(id: Option<u8>) -> Option<&'static str> {
     let id = id?;
-    band_list().iter().find(|&&(_, i)| i == id).map(|&(n, _)| n)
+    all_bands().find(|&(_, i)| i == id).map(|(n, _)| n)
 }
 
 pub fn mode_name_of(id: Option<u8>) -> Option<&'static str> {
@@ -496,10 +558,7 @@ pub fn mode_name_of(id: Option<u8>) -> Option<&'static str> {
 }
 
 pub fn band_id_of(name: &str) -> Option<u8> {
-    band_list()
-        .iter()
-        .find(|&&(n, _)| n == name)
-        .map(|&(_, i)| i)
+    all_bands().find(|&(n, _)| n == name).map(|(_, i)| i)
 }
 
 pub fn mode_id_of(name: &str) -> Option<u8> {
@@ -524,6 +583,8 @@ pub fn band_default_hz(band_id: u8) -> i64 {
         8 => 24_950_000,  // 12 M
         9 => 28_400_000,  // 10 M
         10 => 50_125_000, // 6 M
+        BAND_2M => 144_200_000,
+        BAND_70CM => 432_100_000,
         _ => 14_200_000,
     }
 }
@@ -784,7 +845,9 @@ pub fn serial_worker(
                                 st.is_tx = tx;
                                 if tx {
                                     st.pwr_bars = val;
-                                    st.pwr_watts = val * 10.0;
+                                    // 10 W a bar on HF; on 2 m / 70 cm (10 W at most) 1 W a bar
+                                    let vhf = is_vhf(crate::rigctl::band_of_hz(st.frequency));
+                                    st.pwr_watts = val * if vhf { 1.0 } else { 10.0 };
                                 } else {
                                     st.s_meter_bars = val;
                                     st.pwr_bars = 0.0;
@@ -812,18 +875,31 @@ pub fn serial_worker(
                         } else if let Some(m) = re_fa.find(&msg) {
                             let s = m.as_str();
                             if s.len() > 6 {
-                                if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
+                                if let Some(f) = parse_vfo_hz(s) {
                                     changed |= st.frequency != f;
                                     st.frequency = f;
                                     let band = crate::rigctl::band_of_hz(f);
+                                    match band {
+                                        Some(BAND_2M) => st.last_2m = Some(f),
+                                        Some(BAND_70CM) => st.last_70cm = Some(f),
+                                        _ => {}
+                                    }
+                                    // The radio's BN only says "transverter band" here
+                                    if is_vhf(band) && st.band_a != band {
+                                        st.band_a = band;
+                                        st.band_id = band;
+                                    }
                                     if band.is_some() && band != fa_band_seen {
                                         let first = fa_band_seen.is_none();
                                         fa_band_seen = band;
                                         // Not at start-up: only when A actually changes band
-                                        if !first && crate::rigctl::band_of_hz(st.frequency_b) != band {
+                                        // (a K3's VFO B may stay on HF while A is on 2 m: the
+                                        // sub receiver still works there)
+                                        let stay = is_vhf(band) && !kx3_active.load(Ordering::Relaxed);
+                                        if !first && !stay && crate::rigctl::band_of_hz(st.frequency_b) != band {
                                             st.frequency_b = f;
                                             pending.push_back(SerialCmd::Write(format!(
-                                                "FB000{:08};FB;BN$;",
+                                                "FB{:011};FB;BN$;",
                                                 f
                                             )));
                                         }
@@ -833,7 +909,7 @@ pub fn serial_worker(
                         } else if let Some(m) = re_fb.find(&msg) {
                             let s = m.as_str();
                             if s.len() > 6 {
-                                if let Ok(f) = s[5..s.len() - 1].parse::<i64>() {
+                                if let Some(f) = parse_vfo_hz(s) {
                                     changed |= st.frequency_b != f;
                                     st.frequency_b = f;
                                 }
@@ -868,6 +944,7 @@ pub fn serial_worker(
                             let s = m.as_str();
                             if s.len() > 4 {
                                 if let Ok(b) = s[3..s.len() - 1].parse::<u8>() {
+                                    let b = band_from_report(b, st.frequency_b);
                                     changed |= st.band_b != Some(b);
                                     st.band_b = Some(b);
                                 }
@@ -892,6 +969,7 @@ pub fn serial_worker(
                                         quiet_until = Instant::now() + BAND_SETTLE;
                                     }
                                     last_band = Some(b);
+                                    let b = band_from_report(b, st.frequency);
                                     st.band_a = Some(b);
                                     st.band_id = Some(b);
                                 }
@@ -1219,6 +1297,47 @@ pub fn serial_worker(
 mod tests {
     use super::*;
     use std::io::BufRead;
+
+    #[test]
+    fn vfo_reply_above_100_mhz() {
+        assert_eq!(parse_vfo_hz("FA00014074000;"), Some(14_074_000));
+        assert_eq!(parse_vfo_hz("FA00001840000;"), Some(1_840_000));
+        assert_eq!(parse_vfo_hz("FB00144200000;"), Some(144_200_000));
+        assert_eq!(parse_vfo_hz("FA00432100000;"), Some(432_100_000));
+        assert_eq!(parse_vfo_hz("FA;"), None);
+    }
+
+    /// HF commands must stay exactly as they were ("FA000" and 8 digits)
+    #[test]
+    fn vfo_commands_are_11_digits() {
+        for hz in [136_000_i64, 1_840_000, 14_074_000, 54_000_000] {
+            assert_eq!(format!("FA{:011};", hz), format!("FA000{:08};", hz));
+        }
+        assert_eq!(format!("FA{:011};", 144_200_000_i64), "FA00144200000;");
+    }
+
+    #[test]
+    fn transverter_band_is_told_by_frequency() {
+        assert_eq!(band_from_report(16, 144_200_000), BAND_2M);
+        assert_eq!(band_from_report(24, 432_100_000), BAND_70CM);
+        assert_eq!(band_from_report(16, 14_074_000), 16); // frequency not read yet
+        assert_eq!(band_from_report(5, 144_200_000), 5); // just left 2 m
+        assert_eq!(band_from_report(16, 222_100_000), 16);
+        assert_eq!(band_name_of(Some(BAND_2M)), Some("2 M"));
+        assert_eq!(band_id_of("70 CM"), Some(BAND_70CM));
+    }
+
+    #[test]
+    fn vhf_only_when_ticked() {
+        let mut st = RigState::default();
+        assert!(st.can_tune(14_074_000) && st.can_tune(60_000_000));
+        assert!(!st.can_tune(144_174_000) && !st.can_tune(60_000_001));
+        st.has_2m = true;
+        assert!(st.can_tune(144_174_000) && !st.can_tune(432_174_000));
+        assert_eq!(st.vhf_start_hz(BAND_2M), 144_200_000);
+        st.last_2m = Some(146_520_000);
+        assert_eq!(st.vhf_start_hz(BAND_2M), 146_520_000);
+    }
 
     /// A stand-in rigctld that answers the way Hamlib 4.7.2 does
     #[test]
