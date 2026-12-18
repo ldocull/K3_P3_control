@@ -387,6 +387,7 @@ pub struct RigState {
     pub agc_slow: Option<bool>, // GT; 002 fast, 004 slow
     pub preamp: Option<bool>,   // PA;
     pub atten: Option<bool>,    // RA;
+    pub front_end: Option<(u8, u8)>, // FE; Yaesu preamp and attenuator steps (yaesu.rs)
     pub bw_hz: Option<u32>,     // BW; (10 Hz units on the wire)
     pub vox: Option<bool>,      // VX;
     pub nb: Option<bool>,       // NB; (main receiver)
@@ -455,6 +456,7 @@ impl Default for RigState {
             agc_slow: None,
             preamp: None,
             atten: None,
+            front_end: None,
             bw_hz: None,
             vox: None,
             nb: None,
@@ -642,6 +644,7 @@ pub fn serial_worker(
     let re_gt = Regex::new(r"GT\d{3}[^;]*;").unwrap();
     let re_pa = Regex::new(r"PA[01];").unwrap();
     let re_ra = Regex::new(r"RA\d{2};").unwrap();
+    let re_fe = Regex::new(r"^FE\d\d;").unwrap();
     let re_bw = Regex::new(r"BW\d{4};").unwrap();
     // VFO B's filter width (BW$), 10 Hz units
     let re_bw_b = Regex::new(r"^BW\$(\d{4});").unwrap();
@@ -791,6 +794,7 @@ pub fn serial_worker(
                     );
                     let mut st = rig_state.lock().unwrap();
                     st.b_follows_a = !target.is_yaesu();
+                    st.front_end = None;
                     st.connected = port.is_some();
                     st.status_msg = if port.is_some() {
                         format!("CAT: {}", target.label())
@@ -1040,6 +1044,11 @@ pub fn serial_worker(
                             let v = &m.as_str()[2..4] != "00";
                             changed |= st.atten != Some(v);
                             st.atten = Some(v);
+                        } else if let Some(m) = re_fe.find(&msg) {
+                            let b = m.as_str().as_bytes();
+                            let v = (b[2] - b'0', b[3] - b'0');
+                            changed |= st.front_end != Some(v);
+                            st.front_end = Some(v);
                         } else if let Some(m) = re_vx.find(&msg) {
                             let v = m.as_str().as_bytes()[2] == b'1';
                             changed |= st.vox != Some(v);
@@ -1287,8 +1296,12 @@ pub fn serial_worker(
                                 }
                                 c.extend_from_slice(b"SB;");
                             }
+                            if slow_step == 1 && target.is_yaesu() {
+                                c.extend_from_slice(b"FE;");
+                            }
                             c
                         }
+                        4 if target.is_yaesu() => b"BN;BN$;FT;LK;LK$;KS;FE;".to_vec(),
                         4 => b"BN;BN$;FT;LK;LK$;KS;".to_vec(),
                         _ => b"MD;MD$;FR;".to_vec(),
                     }
@@ -1299,6 +1312,9 @@ pub fn serial_worker(
                         c.extend_from_slice(b"TQ;");
                     }
                     c.extend_from_slice(if idle_step == 0 { b"BN$;MD$;" as &[u8] } else { b"FT;FR;SB;" });
+                    if target.is_yaesu() {
+                        c.extend_from_slice(b"FE;");
+                    }
                     if lcd {
                         c.extend_from_slice(if idle_step == 0 { b"AN;PA;RA;VX;" as &[u8] } else { b"GT;BW;IS;CW;NB;IC;" });
                     } else if passband && idle_step == 1 {

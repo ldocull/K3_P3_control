@@ -5460,6 +5460,22 @@ impl eframe::App for ElecraftP3App {
                                 }
                                 self.tune_seen_tx = false;
                             }
+                            // In SUB's place on a Yaesu: the receiver's front end
+                            if let Some(model) = self.config.radio.yaesu() {
+                                let now = self.rig_state.lock().ok().and_then(|s| s.front_end);
+                                let (name, all) = match now {
+                                    Some((pre, att)) => crate::yaesu::front_end_names(model, pre, att),
+                                    None => ("--", "not read from the radio yet".into()),
+                                };
+                                let round = match model {
+                                    crate::yaesu::Model::Ft710 => "ATT, IPO, AMP1, AMP2",
+                                    crate::yaesu::Model::Ft891 => "ATT, IPO, AMP",
+                                };
+                                let tip = format!("Receiver front end: {}. Click for the next of {}.", all, round);
+                                if widgets::pill_button(ui, name, false, &tip).clicked() {
+                                    self.send_cat("FE+;");
+                                }
+                            }
                             // Sub receiver on/off (needs the KRX3 sub receiver in the K3);
                             // on the KX3 the same SB command is dual watch
                             if !yaesu && widgets::pill_button(

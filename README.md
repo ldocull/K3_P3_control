@@ -392,6 +392,10 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
   confirms both, and puts the mode and power back afterwards. If CW gives no carrier it
   uses RTTY instead. NTCH is the auto notch.
 - **ZIN** is in SPOT's place: it tunes to the CW signal you are hearing (CW only).
+- **ATT / IPO / AMP1 / AMP2** is in SUB's place. It shows the receiver's front end as the radio
+  has it, also when it is changed on the radio, and each click goes one further: ATT, IPO, AMP1,
+  AMP2, ATT. ATT is the attenuator step last used on the radio (12 dB to start with) with IPO.
+  The FT-891 has ATT, IPO and AMP.
 - **CW messages and keyboard sending** (F1-F10, F12) work in CW. The radio has no command for
   sending text directly, so the app writes it to the radio's **keyer memory 5** and plays
   it, 50 characters at a time, turning break-in (BK-IN) on if it is off. Your own message

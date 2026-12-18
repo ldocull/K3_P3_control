@@ -23,6 +23,34 @@ pub enum Model {
     Ft891,
 }
 
+/// The receiver's front end, which the radio keeps as two settings: the preamp (PA: 0 IPO,
+/// 1 AMP1, 2 AMP2) and the attenuator (RA: 0 off, then its steps).
+#[derive(Default)]
+struct FrontEnd {
+    pre: Option<u8>,
+    att: Option<u8>,
+    /// The attenuator step last seen on the radio, used again when ATT comes round
+    att_step: Option<u8>,
+    /// Clicks on the app's button that still have to be carried out, and since when
+    clicks: u8,
+    since: Option<Instant>,
+}
+
+/// What the front end button says, and the whole setting for its tooltip
+pub fn front_end_names(model: Model, pre: u8, att: u8) -> (&'static str, String) {
+    let amp = match (model, pre) {
+        (_, 0) => "IPO",
+        (Model::Ft891, _) => "AMP",
+        (Model::Ft710, 1) => "AMP1",
+        (Model::Ft710, _) => "AMP2",
+    };
+    if att == 0 {
+        return (amp, amp.into());
+    }
+    let db = if model == Model::Ft891 { 12 } else { att as u32 * 6 };
+    ("ATT", format!("attenuator {} dB with {}", db, amp))
+}
+
 /// The FT-710's filter widths (Hz) by SH number (0 = the mode's default). Its SSB chart has
 /// 2250 and 2450 where other Yaesus have 2200 and 2300; 13 = 2400 was checked on the radio.
 const SSB_WIDTHS: [u32; 24] = [
@@ -183,6 +211,7 @@ pub struct YaesuLink<P> {
     /// FT-891: the NAR setting, and whether SH takes its on / off digit (Yaesu's older
     /// FT-891 CAT book has none; the radio's first answer shows which it is)
     narrow: bool,
+    front_end: FrontEnd,
     sh_switch: bool,
     cw: Cw,
     cw_text: String,
@@ -235,6 +264,7 @@ impl<P: Read + Write> YaesuLink<P> {
             port,
             model,
             narrow: false,
+            front_end: FrontEnd::default(),
             sh_switch: true,
             cw: Cw::Idle,
             cw_text: String::new(),
@@ -575,6 +605,34 @@ impl<P: Read + Write> YaesuLink<P> {
         }
     }
 
+    /// Carry out clicks on the front end button: ATT, IPO, AMP1, AMP2 and round again, from
+    /// where the radio says it is now.
+    fn front_end_step(&mut self) -> String {
+        let f = &mut self.front_end;
+        if f.clicks == 0 {
+            return String::new();
+        }
+        let (Some(pre), Some(att)) = (f.pre, f.att) else {
+            if f.since.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                f.clicks = 0; // no answer: do nothing rather than guess
+            }
+            return String::new();
+        };
+        // (the FT-891 has one preamp, and one attenuator step)
+        let (amps, first_att) = match self.model {
+            Model::Ft710 => (2, 2),
+            Model::Ft891 => (1, 1),
+        };
+        let now = if att > 0 { 0 } else { 1 + pre.min(amps) };
+        let next = (now + std::mem::take(&mut f.clicks)) % (2 + amps);
+        let set = if next == 0 {
+            format!("PA00;RA0{};", f.att_step.unwrap_or(first_att))
+        } else {
+            format!("RA00;PA0{};", next - 1)
+        };
+        set + "PA0;RA0;"
+    }
+
     /// The width with none chosen
     fn default_width(&self) -> u32 {
         match (self.model, self.mode, self.narrow) {
@@ -646,6 +704,18 @@ impl<P: Read + Write> YaesuLink<P> {
             "CW" => return "KP;".into(),
             "NB" => return "NB0;".into(),
             "GT" => return "GT0;".into(),
+            // The front end: what it is, and (FE+) the button's next setting. A click asks
+            // the radio first, so a change made on its own panel counts.
+            "FE" => return "PA0;RA0;".into(),
+            "FE+" => {
+                let f = &mut self.front_end;
+                f.clicks = (f.clicks + 1).min(12);
+                if f.clicks > 1 {
+                    return String::new();
+                }
+                (f.pre, f.att, f.since) = (None, None, Some(Instant::now()));
+                return "PA0;RA0;".into();
+            }
             "PA" => return "PA0;".into(),
             "RA" => return "RA0;".into(),
             // NR and notch, which the K3 reports together
@@ -944,8 +1014,21 @@ impl<P: Read + Write> YaesuLink<P> {
                 let slow = matches!(arg.as_bytes().get(1), Some(b'3' | b'6'));
                 self.say(if slow { "GT004;" } else { "GT002;" });
             }
-            "PA" => self.say(&format!("PA{};", flag(&arg[1..]))),
-            "RA" => self.say(&format!("RA0{};", flag(&arg[1..]))),
+            "PA" => {
+                self.front_end.pre = arg[1..].parse().ok();
+                self.say(&format!("PA{};", flag(&arg[1..])));
+            }
+            "RA" => {
+                let att = arg[1..].parse().ok();
+                self.front_end.att = att;
+                if att > Some(0) {
+                    self.front_end.att_step = att;
+                }
+                self.say(&format!("RA0{};", flag(&arg[1..])));
+                if let (Some(pre), Some(att)) = (self.front_end.pre, att) {
+                    self.say(&format!("FE{}{};", pre.min(9), att.min(9)));
+                }
+            }
             "VX" => self.say(&format!("VX{};", flag(arg))),
             "KS" => {
                 self.wpm = arg.parse().unwrap_or(self.wpm);
@@ -981,6 +1064,8 @@ impl<P: Read + Write> Read for YaesuLink<P> {
         let step = self.tune_step();
         self.send(&step)?;
         let step = self.cw_step();
+        self.send(&step)?;
+        let step = self.front_end_step();
         self.send(&step)?;
         if self.out.is_empty() {
             let mut tmp = [0u8; 512];
@@ -1072,6 +1157,46 @@ mod tests {
     }
     fn link_891() -> YaesuLink<Fake> {
         YaesuLink::new(Fake::default(), Model::Ft891)
+    }
+
+    /// Click the front end button, answer as the radio stands, and return what is then set
+    fn front_end_click(l: &mut YaesuLink<Fake>, clicks: usize, radio: &str) -> String {
+        assert_eq!(sent(l, &"FE+;".repeat(clicks)), "PA0;RA0;"); // asks first
+        heard(l, radio);
+        l.port.sent.clear();
+        while heard(l, "") != "" {}
+        l.port.sent.clone()
+    }
+
+    #[test]
+    fn front_end_goes_round_from_where_the_radio_is() {
+        let mut l = link();
+        assert_eq!(sent(&mut l, "FE;"), "PA0;RA0;");
+        assert_eq!(heard(&mut l, "PA02;RA00;"), "PA1;RA00;FE20;");
+        assert_eq!(front_end_click(&mut l, 1, "PA00;RA00;"), "RA00;PA01;PA0;RA0;");
+        // The radio's own panel was used since: from AMP2, not from the AMP1 set above
+        assert_eq!(front_end_click(&mut l, 1, "PA02;RA00;"), "PA00;RA02;PA0;RA0;");
+        assert_eq!(front_end_click(&mut l, 1, "PA00;RA02;"), "RA00;PA00;PA0;RA0;");
+        // 18 dB chosen on the radio is used again; with a preamp on as well it is still ATT
+        assert_eq!(front_end_click(&mut l, 1, "PA01;RA03;"), "RA00;PA00;PA0;RA0;");
+        assert_eq!(front_end_click(&mut l, 1, "PA02;RA00;"), "PA00;RA03;PA0;RA0;");
+        // Two quick clicks are two steps
+        assert_eq!(front_end_click(&mut l, 2, "PA00;RA00;"), "RA00;PA02;PA0;RA0;");
+        // No answer: nothing is set, then or later
+        assert_eq!(sent(&mut l, "FE+;"), "PA0;RA0;");
+        l.front_end.since = Some(Instant::now() - Duration::from_secs(2));
+        l.port.sent.clear();
+        heard(&mut l, "");
+        heard(&mut l, "PA00;RA00;");
+        heard(&mut l, "");
+        assert_eq!(l.port.sent, "");
+        // FT-891: ATT, IPO, AMP
+        let mut l = link_891();
+        assert_eq!(front_end_click(&mut l, 1, "PA01;RA00;"), "PA00;RA01;PA0;RA0;");
+        assert_eq!(front_end_click(&mut l, 1, "PA00;RA01;"), "RA00;PA00;PA0;RA0;");
+        assert_eq!(front_end_click(&mut l, 1, "PA00;RA00;"), "RA00;PA01;PA0;RA0;");
+        assert_eq!(front_end_names(Model::Ft710, 2, 0).0, "AMP2");
+        assert_eq!(front_end_names(Model::Ft710, 0, 3), ("ATT", "attenuator 18 dB with IPO".into()));
     }
 
     #[test]
