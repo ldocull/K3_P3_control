@@ -2,7 +2,8 @@ rtl-sdr folder: rtl_tcp for the Radio_Head RTL-SDR panadapter
 =========================================================
 
 Radio_Head starts rtl_tcp.exe from this folder by itself when you choose
-Panadapter: RTL-SDR (K3 IF out) in Setup, and closes it when the panadapter stops.
+Panadapter: RTL-SDR in Setup (K3 IF out, or an IF tap on the FT-891), and closes it
+when the panadapter stops.
 Keep this folder beside Radio_Head.exe.
 
 FIRST TIME WITH A DONGLE (once per PC, per dongle)
@@ -13,7 +14,7 @@ FIRST TIME WITH A DONGLE (once per PC, per dongle)
 
 KEEP THE BIAS TEE OFF
   An RTL-SDR Blog V3 can put 4.5 V DC on its antenna jack. Connected to the K3's
-  IF OUT, that DC would go into the radio. Radio_Head always turns the bias tee off when
+  IF OUT or an IF tap, that DC would go into the radio. Radio_Head always turns the bias tee off when
   it connects.
 
 WHAT IS IN THIS FOLDER
