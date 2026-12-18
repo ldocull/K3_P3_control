@@ -369,10 +369,12 @@ struct ElecraftP3App {
     log_line: logline::LogLine,
     // The log line used Enter / Esc this frame (the app's own handling skips it)
     log_line_took_key: bool,
-    // PstRotatorAz link for the compass, the space kept for it right of SPKRS, and the
+    // PstRotatorAz link for the compass, the space kept for it at the right edge, and the
     // N3FJP bearing last turned to in AUTO: (call, degrees)
     rotator: rotator::RotatorLink,
     compass_slot: Option<egui::Rect>,
+    /// The width the menu row needs with everything in it (it depends on what its lists say)
+    menu_row_w: f32,
     rotator_auto_sent: Option<(String, u32)>,
     // A bearing that came up on a band without the rotator
     rotator_off_band: rotator::OffBand,
@@ -588,6 +590,7 @@ impl ElecraftP3App {
             log_line_took_key: false,
             rotator: rotator::RotatorLink::default(),
             compass_slot: None,
+            menu_row_w: 0.0,
             rotator_auto_sent: None,
             rotator_off_band: rotator::OffBand::default(),
             rotator_click: None,
@@ -3596,7 +3599,7 @@ impl ElecraftP3App {
     }
 
     /// Rotator: AUTO turns to each new bearing N3FJP looks up; the compass, with
-    /// AUTO/MAN, GO and STOP, is drawn in the space kept right of SPKRS. On a band not
+    /// AUTO/MAN, GO and STOP, is drawn in the space kept at the right edge. On a band not
     /// ticked for the rotator nothing turns, and the compass is hidden.
     fn rotator_frame(&mut self, ctx: &egui::Context) {
         if !self.rotator.is_running() {
@@ -3785,7 +3788,7 @@ impl ElecraftP3App {
         ui.label(egui::RichText::new("Rotator: PstRotatorAz (UDP, optional)").strong());
         ui.label(
             egui::RichText::new(
-                "A compass right of SPKRS shows the antenna heading, with AUTO/MAN, GO and STOP. \
+                "A compass at the window's right edge shows the antenna heading, with AUTO/MAN, GO and STOP. \
                  In PstRotatorAz: Setup > UDP Control on; Communication > UDP Control Port: port \
                  12000 and IP = this computer (127.0.0.1 if the same one), or the network's \
                  broadcast address (e.g. 192.168.1.255) to use the compass from several \
@@ -4046,10 +4049,9 @@ const CALL_HISTORY_ASK: usize = 200;
 const COMPASS_NUM_W: f32 = 50.0;
 /// The narrowest the classic meter is drawn beside the top row
 const CLASSIC_MIN_W: f32 = 160.0;
-/// The narrowest window with the classic meter beside a K3's top row
-const CLASSIC_K3_W: f32 = 1110.0;
-/// Below this width the menu row leaves out what it can
-const MENU_ROW_COMPACT_W: f32 = 990.0;
+/// What the menu row gains, at least, by leaving out what it can (a little more than it does,
+/// so it does not go back and forth)
+const MENU_ROW_SAVES: f32 = 150.0;
 /// Width of the Yaesu attenuator button ("ATT OFF")
 const ATT_W: f32 = 70.0;
 /// Width kept in the top row for the compass, its headings and buttons.
@@ -5325,9 +5327,7 @@ impl eframe::App for ElecraftP3App {
             // the window is too narrow for that, it lies over the panadapter's upper left
             // corner, or without one gets a strip of its own above.
             let room = ui.available_width() - group_w - compass_w - gap;
-            // (A K3 also needs the menu row's end for the mouse readout.)
-            let classic_beside = room >= CLASSIC_MIN_W
-                && (self.config.radio != Radio::K3 || ui.available_width() - compass_w >= CLASSIC_K3_W);
+            let classic_beside = room >= CLASSIC_MIN_W;
             classic_over_pan = !classic_beside && self.config.pan_shown();
             let classic = self.config.classic_meter.filter(|_| !classic_over_pan).map(|_| {
                 let w = if classic_beside { room } else { ui.available_width() };
@@ -5649,7 +5649,7 @@ impl eframe::App for ElecraftP3App {
             // What the mouse tunes, with the cursor readout above it: at the far left, over
             // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
             // With the classic meter there, it goes under VFO B, or on a K3, which has VFO B's
-            // filter there, at the end of the menu row.
+            // filter there, under SPKRS.
             let (tgt_label, tgt_color) = match self.active_marker {
                 ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
                 ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
@@ -5658,21 +5658,25 @@ impl eframe::App for ElecraftP3App {
                 }
             };
             let moved = classic.is_some() && classic_beside;
-            let mouse_in_menu_row = moved && self.config.radio == Radio::K3;
-            if self.config.pan_shown() && moved && !mouse_in_menu_row {
-                let locked = if self.mouse_target_locked() { " (locked)" } else { "" };
-                let at = b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0);
+            if self.config.pan_shown() && moved {
+                let what = if self.mouse_target_locked() { "Locked" } else { "Mouse" };
+                let (at, align) = if self.config.radio == Radio::K3 {
+                    let x = b_card_rect.right() + gap + widgets::PILL_W / 2.0;
+                    (egui::pos2(x, b_card_rect.bottom() + 2.0), egui::Align2::CENTER_TOP)
+                } else {
+                    (b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0), egui::Align2::RIGHT_TOP)
+                };
                 let r = ui.painter().text(
                     at,
-                    egui::Align2::RIGHT_TOP,
-                    format!("Mouse: {}{}", tgt_label, locked),
+                    align,
+                    format!("{}: {}", what, tgt_label),
                     egui::FontId::proportional(11.0),
                     tgt_color,
                 );
                 if let Some(h_freq) = self.hover_freq {
                     ui.painter().text(
                         egui::pos2(at.x, r.bottom()),
-                        egui::Align2::RIGHT_TOP,
+                        align,
                         widgets::format_freq(h_freq),
                         egui::FontId::monospace(11.0),
                         ui.visuals().weak_text_color(),
@@ -5708,8 +5712,8 @@ impl eframe::App for ElecraftP3App {
 
             // Row 2: TX / RX, then the menus and view toggles (the compass hangs over the
             // right of the row)
-            let compact = ui.available_width() - compass_w < MENU_ROW_COMPACT_W;
-            ui.horizontal(|ui| {
+            let compact = ui.available_width() - compass_w < self.menu_row_w;
+            let menu_row = ui.horizontal(|ui| {
                 // TX / RX Indicator Badge
                 let (badge_txt, badge_bg) = if is_tx {
                     (" TX ", egui::Color32::from_rgb(210, 45, 45))
@@ -5854,26 +5858,10 @@ impl eframe::App for ElecraftP3App {
                         Self::apply_theme(ctx, self.config.dark_mode);
                         self.config.save();
                     }
-
-                    if self.config.pan_shown() && mouse_in_menu_row {
-                        let locked = if self.mouse_target_locked() { " (locked)" } else { "" };
-                        ui.label(
-                            egui::RichText::new(format!("Mouse: {}{}", tgt_label, locked))
-                                .size(11.0)
-                                .color(tgt_color),
-                        )
-                        .on_hover_text("What the mouse tunes: click, drag or scroll");
-                        if let Some(h_freq) = self.hover_freq {
-                            ui.label(
-                                egui::RichText::new(widgets::format_freq(h_freq))
-                                    .size(11.0)
-                                    .monospace()
-                                    .weak(),
-                            );
-                        }
-                    }
                 });
             });
+            let w = menu_row.response.rect.width();
+            self.menu_row_w = if compact { w + MENU_ROW_SAVES } else { w };
             // The compass hangs below the top rows: start the spectrum under it
             if let Some(slot) = self.compass_slot {
                 let short = slot.min.y + COMPASS_D + 2.0 * COMPASS_PAD + 2.0 - ui.cursor().min.y;
@@ -6766,7 +6754,7 @@ impl eframe::App for ElecraftP3App {
                 }
             });
 
-        // Rotator compass (PstRotatorAz) with AUTO/MAN, GO and STOP, right of SPKRS
+        // Rotator compass (PstRotatorAz) with AUTO/MAN, GO and STOP, at the right edge
         self.rotator_frame(ctx);
         // Earlier QSOs with the call in the log line, over the spectrum
         self.call_history_frame(ctx);
