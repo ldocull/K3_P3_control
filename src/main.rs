@@ -3405,8 +3405,8 @@ impl ElecraftP3App {
         }
     }
 
-    /// The width of the top row: the VFO cards, the buttons and, with it, the compass.
-    fn top_group_w(&self, gap: f32, compass: bool) -> f32 {
+    /// The width of the top row: the VFO cards and the buttons between and beside them.
+    fn top_group_w(&self, gap: f32) -> f32 {
         // (The KX3 has no SPKRS menu entry, so that button goes; a Yaesu has neither that
         // nor MIC / LINE.)
         let pills = match self.config.radio {
@@ -3414,8 +3414,7 @@ impl ElecraftP3App {
             Radio::KX3 => 4.0,
             Radio::FT710 | Radio::FT891 => 3.0,
         };
-        let w = 2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap;
-        if compass { w + gap + COMPASS_SLOT_W } else { w }
+        2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap
     }
 
     /// The line between the I/Q spectrum and waterfall: drag it up or down to share the
@@ -5315,18 +5314,20 @@ impl eframe::App for ElecraftP3App {
             let dark = self.config.dark_mode;
             ui.add_space(6.0);
 
-            // The whole of row 1: MIC button, 2 cards, a 3-button-wide column, SPKRS button,
-            // the compass, and the gaps between them
+            // The middle of row 1: MIC button, 2 cards, a 3-button-wide column, SPKRS button,
+            // and the gaps between them
             let gap = ui.spacing().item_spacing.x;
-            let group_w = self.top_group_w(gap, self.rotator_shown());
-            // The classic meter goes in the upper left corner, beside that group (with the
-            // compass counted in also while it is hidden, so the meter stays put). Where the
-            // window is too narrow for that, it lies over the panadapter's upper left corner,
-            // or without one gets a strip of its own above.
-            let room = ui.available_width() - self.top_group_w(gap, self.rotator.is_running()) - gap;
+            let group_w = self.top_group_w(gap);
+            // The compass keeps to the window's right edge. Its place counts also while it is
+            // hidden, so nothing else moves when it comes and goes.
+            let compass_w = if self.rotator.is_running() { gap + COMPASS_SLOT_W } else { 0.0 };
+            // The classic meter goes in the upper left corner, beside the middle group. Where
+            // the window is too narrow for that, it lies over the panadapter's upper left
+            // corner, or without one gets a strip of its own above.
+            let room = ui.available_width() - group_w - compass_w - gap;
             // (A K3 also needs the menu row's end for the mouse readout.)
             let classic_beside = room >= CLASSIC_MIN_W
-                && (self.config.radio != Radio::K3 || ui.available_width() >= CLASSIC_K3_W);
+                && (self.config.radio != Radio::K3 || ui.available_width() - compass_w >= CLASSIC_K3_W);
             classic_over_pan = !classic_beside && self.config.pan_shown();
             let classic = self.config.classic_meter.filter(|_| !classic_over_pan).map(|_| {
                 let w = if classic_beside { room } else { ui.available_width() };
@@ -5338,7 +5339,9 @@ impl eframe::App for ElecraftP3App {
                 rect
             });
 
-            // Row 1: [VFO A] [two rows of buttons] [VFO B], centred in the bar
+            // Row 1: [VFO A] [two rows of buttons] [VFO B], centred in the bar as far as the
+            // classic meter and the compass leave room for it
+            let row_rect = ui.available_rect_before_wrap();
             let mut a_card_rect = egui::Rect::NOTHING;
             let mut centre_col_rect = egui::Rect::NOTHING;
             let mut b_card_rect = egui::Rect::NOTHING;
@@ -5349,9 +5352,8 @@ impl eframe::App for ElecraftP3App {
                 |ui| {
                     let k3 = self.config.radio == Radio::K3;
                     let yaesu = self.config.radio.is_yaesu();
-                    let compass = self.rotator_shown();
-                    // Centre the group, or start it after the classic meter if that is wider
-                    let mut left = ((ui.available_width() - group_w) / 2.0).max(0.0);
+                    let avail = ui.available_width();
+                    let mut left = ((avail - group_w) / 2.0).min(avail - compass_w - group_w).max(0.0);
                     if let (Some(r), true) = (classic, classic_beside) {
                         left = left.max(r.width() + gap);
                     }
@@ -5590,13 +5592,14 @@ impl eframe::App for ElecraftP3App {
                         self.set_two_speakers(two != Some(true));
                     }
 
-                    // Space for the compass (drawn over this row and the one under it)
-                    self.compass_slot = compass.then(|| {
-                        ui.allocate_exact_size(
+                    // The compass, at the right edge (drawn over this row and those under it).
+                    // In a window too narrow for that, after the rest.
+                    let x = (row_rect.right() - COMPASS_SLOT_W).max(ui.cursor().min.x);
+                    self.compass_slot = self.rotator_shown().then(|| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(x, row_rect.top()),
                             egui::vec2(COMPASS_SLOT_W, widgets::VFO_CARD_H),
-                            egui::Sense::hover(),
                         )
-                        .0
                     });
                 },
             );
@@ -5705,7 +5708,7 @@ impl eframe::App for ElecraftP3App {
 
             // Row 2: TX / RX, then the menus and view toggles (the compass hangs over the
             // right of the row)
-            let compact = ui.available_width() < MENU_ROW_COMPACT_W;
+            let compact = ui.available_width() - compass_w < MENU_ROW_COMPACT_W;
             ui.horizontal(|ui| {
                 // TX / RX Indicator Badge
                 let (badge_txt, badge_bg) = if is_tx {

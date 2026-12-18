@@ -651,7 +651,7 @@ near 20.6 MHz from folding onto the display.
 
 ### Rotator compass (PstRotatorAz)
 
-A compass to the right of **SPKRS**, above the spectrum, shows where the antenna points,
+A compass at the window's right edge, above the spectrum, shows where the antenna points,
 with buttons to turn it. It talks to **PstRotatorAz** over UDP:
 
 - **Orange**: the antenna's actual heading. **Green**: the bearing N3FJP looked up for the
