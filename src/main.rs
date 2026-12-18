@@ -3390,6 +3390,19 @@ impl ElecraftP3App {
             self.send_cat(sw.ntch);
             self.send_cat(comms::NR_NTCH_QUERY);
         }
+
+        // Yaesu: the attenuator, lit while it is on
+        if let Some(model) = self.config.radio.yaesu() {
+            let att = self.rig_state.lock().unwrap().front_end.map(|(_, att)| att);
+            let name = att.map_or("ATT --", |a| crate::yaesu::attenuator_name(model, a));
+            let tip = match model {
+                crate::yaesu::Model::Ft710 => "Attenuator, as the radio has it. Click for the next of 18, 12, 6 dB, off.",
+                crate::yaesu::Model::Ft891 => "Attenuator (12 dB), as the radio has it. Click to turn it on or off.",
+            };
+            if widgets::pill_button_w(ui, name, att > Some(0), ATT_W, tip).clicked() {
+                self.send_cat("RA+;");
+            }
+        }
     }
 
     /// The line between the I/Q spectrum and waterfall: drag it up or down to share the
@@ -4019,6 +4032,8 @@ const CALL_HISTORY_MAX: usize = 20;
 const CALL_HISTORY_ASK: usize = 200;
 /// Headings (actual / target) between the compass and its buttons.
 const COMPASS_NUM_W: f32 = 50.0;
+/// Width of the Yaesu attenuator button ("ATT OFF")
+const ATT_W: f32 = 70.0;
 /// Width kept in the top row for the compass, its headings and buttons.
 const COMPASS_SLOT_W: f32 =
     COMPASS_PAD + COMPASS_D + 6.0 + COMPASS_NUM_W + 6.0 + widgets::PILL_W + COMPASS_PAD;
@@ -5460,20 +5475,16 @@ impl eframe::App for ElecraftP3App {
                                 }
                                 self.tune_seen_tx = false;
                             }
-                            // In SUB's place on a Yaesu: the receiver's front end
+                            // In SUB's place on a Yaesu: the preamp (ATT is under it)
                             if let Some(model) = self.config.radio.yaesu() {
                                 let now = self.rig_state.lock().ok().and_then(|s| s.front_end);
-                                let (name, all) = match now {
-                                    Some((pre, att)) => crate::yaesu::front_end_names(model, pre, att),
-                                    None => ("--", "not read from the radio yet".into()),
+                                let name = now.map_or("--", |(pre, _)| crate::yaesu::preamp_name(model, pre));
+                                let tip = match model {
+                                    crate::yaesu::Model::Ft710 => "Preamp, as the radio has it. Click for the next of IPO (none), AMP1, AMP2.",
+                                    crate::yaesu::Model::Ft891 => "Preamp, as the radio has it. Click to change between IPO (none) and AMP.",
                                 };
-                                let round = match model {
-                                    crate::yaesu::Model::Ft710 => "ATT, IPO, AMP1, AMP2",
-                                    crate::yaesu::Model::Ft891 => "ATT, IPO, AMP",
-                                };
-                                let tip = format!("Receiver front end: {}. Click for the next of {}.", all, round);
-                                if widgets::pill_button(ui, name, false, &tip).clicked() {
-                                    self.send_cat("FE+;");
+                                if widgets::pill_button(ui, name, false, tip).clicked() {
+                                    self.send_cat("PA+;");
                                 }
                             }
                             // Sub receiver on/off (needs the KRX3 sub receiver in the K3);
@@ -5579,9 +5590,14 @@ impl eframe::App for ElecraftP3App {
                         self.filter_control(ui, ctx, rect, dark, TuneTarget::B);
                     }
                 }
+                // (a Yaesu has a fourth button, ATT, under VFO B)
+                let mut buttons = centre_col_rect.x_range();
+                if self.config.radio.is_yaesu() {
+                    buttons.max += ui.spacing().item_spacing.x + ATT_W;
+                }
                 let mut btn_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(egui::Rect::from_x_y_ranges(centre_col_rect.x_range(), row.y_range()))
+                        .max_rect(egui::Rect::from_x_y_ranges(buttons, row.y_range()))
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 self.noise_buttons(&mut btn_ui);
