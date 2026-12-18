@@ -323,9 +323,11 @@ pub fn draw_meter_row_sized(
             (5.0 / 21.0, "5", false),
             (7.0 / 21.0, "7", false),
             (9.0 / 21.0, "9", false),
-            (11.2 / 21.0, "+20", true),
-            (15.2 / 21.0, "+40", true),
-            (19.2 / 21.0, "+60", true),
+            // Each bar above S9 is 5 dB (Elecraft: S9 = 9, +20 = 13, +40 = 17, +60 = 21;
+            // yaesu.rs counts the same)
+            (13.0 / 21.0, "+20", true),
+            (17.0 / 21.0, "+40", true),
+            (21.0 / 21.0, "+60", true),
         ];
         draw_analog_meter(
             height,
