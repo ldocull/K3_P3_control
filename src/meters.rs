@@ -1,5 +1,6 @@
 //! K3 triple-meter support: ballistics (smoothing / peak hold) and analog meter drawing.
 
+use crate::config::ClassicMeter;
 use eframe::egui;
 use std::{f32::consts::PI, time::Instant};
 
@@ -17,6 +18,8 @@ pub const FILTER_ALPHA_SWR: f32 = 0.70;
 
 /// Values ready to be drawn by the meter row.
 pub struct MeterReadings {
+    /// Transmitting, or only just stopped
+    pub tx: bool,
     pub s_ratio: f32,
     pub s_txt: String,
     pub pwr_ratio: f32,
@@ -37,6 +40,9 @@ pub struct MeterBallistics {
     /// Time of the previous update; the ballistics are tuned in 60 fps "frames",
     /// scaled by real elapsed time so they behave the same at any redraw rate.
     last_update: Instant,
+    /// Where the classic meter's needle is, on its way to the reading
+    classic: f32,
+    classic_at: Instant,
 }
 
 impl Default for MeterBallistics {
@@ -55,6 +61,8 @@ impl MeterBallistics {
             smooth_pwr_watts: 0.0,
             full_scale_w: K3_FULL_SCALE_W,
             last_update: Instant::now(),
+            classic: CLASSIC_REST,
+            classic_at: Instant::now(),
         }
     }
 
@@ -124,6 +132,7 @@ impl MeterBallistics {
         };
 
         MeterReadings {
+            tx: in_tx_window,
             s_ratio,
             s_txt,
             pwr_ratio,
@@ -131,6 +140,149 @@ impl MeterBallistics {
             swr_txt,
         }
     }
+}
+
+// --- CLASSIC METER: one needle over two scales, S on top and SWR or PO under it ---
+
+/// Its size in the upper left corner: the height of the two top rows
+pub const CLASSIC_SIZE: egui::Vec2 = egui::vec2(222.0, 88.0);
+/// The size its drawing is laid out in
+const CLASSIC_BASE: egui::Vec2 = egui::vec2(270.0, 107.0);
+
+/// The scales: (reading, place along the arc from -1 at the left to 1 at the right, label).
+type Scale = [(f32, f32, &'static str)];
+const CLASSIC_REST: f32 = -0.97;
+/// S units to 9, then 5 dB for each one more (how the radios' bars count)
+const CLASSIC_S: [(f32, f32, &str); 9] = [
+    (0.0, CLASSIC_REST, ""), (1.0, -0.86, "1"), (3.0, -0.64, "3"), (5.0, -0.42, "5"), (7.0, -0.21, "7"),
+    (9.0, 0.0, "9"), (13.0, 0.35, "+20"), (17.0, 0.66, "+40"), (21.0, 0.97, "+60"),
+];
+const CLASSIC_PO_100: [(f32, f32, &str); 5] =
+    [(0.0, -0.95, "0"), (10.0, -0.42, "10"), (50.0, 0.12, "50"), (100.0, 0.55, "100"), (150.0, 0.92, "150")];
+/// For the KX3, and the K3 on 2 m
+const CLASSIC_PO_10: [(f32, f32, &str); 5] =
+    [(0.0, -0.95, "0"), (1.0, -0.42, "1"), (5.0, 0.12, "5"), (10.0, 0.55, "10"), (15.0, 0.92, "15")];
+/// Read through `swr_scale`, which brings infinity to 10
+const CLASSIC_SWR: [(f32, f32, &str); 6] =
+    [(1.0, -0.95, "1.0"), (1.5, -0.6, "1.5"), (2.0, -0.33, "2"), (3.0, 0.0, "3"), (5.0, 0.3, "5"), (10.0, 0.95, "∞")];
+
+fn swr_scale(swr: f32) -> f32 {
+    if swr <= 5.0 { swr } else { 10.0 - 25.0 / swr }
+}
+
+/// Where the needle points for a reading
+fn place(scale: &Scale, v: f32) -> f32 {
+    let mut last = scale[0];
+    for &p in scale {
+        if v < p.0 {
+            let t = ((v - last.0) / (p.0 - last.0).max(1e-6)).clamp(0.0, 1.0);
+            return last.1 + (p.1 - last.1) * t;
+        }
+        last = p;
+    }
+    last.1
+}
+
+/// The power scale that suits the radio
+fn po_scale(full_scale_w: f32) -> &'static Scale {
+    if full_scale_w > 20.0 { &CLASSIC_PO_100 } else { &CLASSIC_PO_10 }
+}
+
+fn classic_target(which: ClassicMeter, b: &MeterBallistics, r: &MeterReadings) -> f32 {
+    match which {
+        _ if !r.tx => place(&CLASSIC_S, r.s_ratio * 21.0),
+        ClassicMeter::Po => place(po_scale(b.full_scale_w), b.peak_power_watts),
+        ClassicMeter::Swr => place(&CLASSIC_SWR, swr_scale(b.smooth_swr)),
+    }
+}
+
+/// Draw the classic meter, as large as fits in `rect` (top left). Its face is black in both
+/// themes.
+pub fn draw_classic_meter(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    which: ClassicMeter,
+    b: &mut MeterBallistics,
+    r: &MeterReadings,
+) {
+    let sc = (rect.width() / CLASSIC_BASE.x).min(rect.height() / CLASSIC_BASE.y);
+    let face = egui::Rect::from_min_size(rect.min, CLASSIC_BASE * sc);
+    let at = |x: f32, y: f32| face.min + egui::vec2(x, y) * sc;
+
+    // The needle takes about a tenth of a second to get there
+    let now = Instant::now();
+    let dt = now.duration_since(b.classic_at).as_secs_f32().min(0.2);
+    b.classic_at = now;
+    b.classic += (classic_target(which, b, r) - b.classic) * (1.0 - (-dt / 0.07).exp());
+
+    let white = egui::Color32::from_rgb(240, 242, 246);
+    let blue = egui::Color32::from_rgb(105, 125, 255);
+    painter.rect(
+        face,
+        6.0 * sc,
+        egui::Color32::from_rgb(6, 7, 10),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 76, 88)),
+    );
+    // Drawn twice a little apart, for a bolder figure
+    let text = |x: f32, y: f32, s: &str, size: f32, color: egui::Color32| {
+        for dx in [0.0, 0.6] {
+            painter.text(
+                at(x + dx, y),
+                egui::Align2::CENTER_CENTER,
+                s,
+                egui::FontId::proportional(size * sc),
+                color,
+            );
+        }
+    };
+    let upper = |f: f32| (135.0 + 114.0 * f, 38.0 + 17.0 * f * f);
+    let lower = |f: f32| (135.0 + 92.0 * f, 75.0 + 13.0 * f * f);
+    let arc = |shape: &dyn Fn(f32) -> (f32, f32), from: f32, to: f32, color| {
+        let pts = (0..=32)
+            .map(|i| {
+                let (x, y) = shape(from + (to - from) * i as f32 / 32.0);
+                at(x, y)
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, egui::Stroke::new((1.8 * sc).max(1.0), color)));
+    };
+    let ticks = |shape: &dyn Fn(f32) -> (f32, f32), scale: &Scale, size: f32, over_s9: bool| {
+        for &(v, f, label) in scale {
+            if label.is_empty() {
+                continue;
+            }
+            let color = if over_s9 && v > 9.0 { blue } else { white };
+            let (x, y) = shape(f);
+            painter.line_segment(
+                [at(x, y), at(x, y - 4.0)],
+                egui::Stroke::new((1.8 * sc).max(1.0), color),
+            );
+            text(x, y - 12.5, label, if label == "∞" { size * 1.5 } else { size }, color);
+        }
+    };
+    arc(&upper, -0.9, 0.0, white);
+    arc(&upper, 0.0, 0.99, blue);
+    ticks(&upper, &CLASSIC_S, 15.0, true);
+    arc(&lower, -0.95, 0.95, white);
+    let (scale, name): (&Scale, _) = match which {
+        ClassicMeter::Po => (po_scale(b.full_scale_w), "PO"),
+        ClassicMeter::Swr => (&CLASSIC_SWR, "SWR"),
+    };
+    ticks(&lower, scale, 14.0, false);
+    text(13.0, 22.0, "S", 22.0, white);
+    text(253.0, 16.0, "dB", 14.0, blue);
+    text(22.0, 94.0, name, 15.0, white);
+    if which == ClassicMeter::Po {
+        text(243.0, 90.0, "W", 15.0, white);
+    }
+
+    // The needle crosses both scales at the same place along each
+    let ((ux, uy), (lx, ly)) = (upper(b.classic), lower(b.classic));
+    let (dx, dy) = (ux - lx, uy - ly);
+    painter.line_segment(
+        [at(ux + dx * 0.5, uy + dy * 0.5), at(lx - dx * 0.35, ly - dy * 0.35)],
+        egui::Stroke::new((3.0 * sc).max(1.5), egui::Color32::from_rgb(225, 25, 30)),
+    );
 }
 
 /// Standard height of a meter card in the bottom deck.
@@ -358,4 +510,36 @@ pub fn draw_analog_meter(
         egui::FontId::monospace(12.5 * sc),
         readout_color,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classic_needle_points_at_the_figures() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        for scale in [&CLASSIC_S as &Scale, &CLASSIC_PO_100, &CLASSIC_PO_10, &CLASSIC_SWR] {
+            for &(v, f, _) in scale {
+                assert!(near(place(scale, v), f));
+            }
+            assert!(near(place(scale, -5.0), scale[0].1) && near(place(scale, 1e6), scale[scale.len() - 1].1));
+        }
+        // S8 is halfway from 7 to 9; SWR 5 and up runs on to infinity
+        assert!(near(place(&CLASSIC_S, 8.0), -0.105));
+        assert!(near(swr_scale(5.0), 5.0) && swr_scale(9.9) > 7.0 && swr_scale(1e9) > 9.99);
+    }
+
+    #[test]
+    fn classic_shows_signal_then_power_or_swr() {
+        let mut b = MeterBallistics::new();
+        let r = b.update(false, 9.0, 0.0, 1.0);
+        assert!(!r.tx && classic_target(ClassicMeter::Po, &b, &r).abs() < 1e-4);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        b.update(true, 0.0, 100.0, 2.0);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let r = b.update(true, 0.0, 100.0, 2.0);
+        assert!((classic_target(ClassicMeter::Po, &b, &r) - 0.55).abs() < 0.02);
+        assert!((classic_target(ClassicMeter::Swr, &b, &r) + 0.33).abs() < 0.02);
+    }
 }

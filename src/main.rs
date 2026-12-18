@@ -31,7 +31,7 @@ mod widgets;
 mod yaesu;
 
 use comms::{serial_worker, RigState, SerialCmd};
-use config::{AppConfig, CatLink, DeckView, IqSource, Radio, VERSION};
+use config::{AppConfig, CatLink, ClassicMeter, DeckView, IqSource, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
 use std::{
@@ -3405,6 +3405,19 @@ impl ElecraftP3App {
         }
     }
 
+    /// The width of the top row: the VFO cards, the buttons and, with it, the compass.
+    fn top_group_w(&self, gap: f32, compass: bool) -> f32 {
+        // (The KX3 has no SPKRS menu entry, so that button goes; a Yaesu has neither that
+        // nor MIC / LINE.)
+        let pills = match self.config.radio {
+            Radio::K3 => 5.0,
+            Radio::KX3 => 4.0,
+            Radio::FT710 | Radio::FT891 => 3.0,
+        };
+        let w = 2.0 * widgets::VFO_CARD_W + pills * widgets::PILL_W + (pills + 1.0) * gap;
+        if compass { w + gap + COMPASS_SLOT_W } else { w }
+    }
+
     /// The line between the I/Q spectrum and waterfall: drag it up or down to share the
     /// height between them (saved). It sits over the tuning area, so it takes the drag
     /// only right at the line.
@@ -4032,6 +4045,12 @@ const CALL_HISTORY_MAX: usize = 20;
 const CALL_HISTORY_ASK: usize = 200;
 /// Headings (actual / target) between the compass and its buttons.
 const COMPASS_NUM_W: f32 = 50.0;
+/// The narrowest the classic meter is drawn beside the top row
+const CLASSIC_MIN_W: f32 = 160.0;
+/// The narrowest window with the classic meter beside a K3's top row
+const CLASSIC_K3_W: f32 = 1110.0;
+/// Below this width the menu row leaves out what it can
+const MENU_ROW_COMPACT_W: f32 = 990.0;
 /// Width of the Yaesu attenuator button ("ATT OFF")
 const ATT_W: f32 = 70.0;
 /// Width kept in the top row for the compass, its headings and buttons.
@@ -5278,6 +5297,8 @@ impl eframe::App for ElecraftP3App {
             pwr_bars,
         };
 
+        let mut classic_over_pan = false;
+
         // If TUNE was ended at the radio, un-highlight the button (only once TX has been seen)
         if self.tune_on {
             if is_tx {
@@ -5294,6 +5315,29 @@ impl eframe::App for ElecraftP3App {
             let dark = self.config.dark_mode;
             ui.add_space(6.0);
 
+            // The whole of row 1: MIC button, 2 cards, a 3-button-wide column, SPKRS button,
+            // the compass, and the gaps between them
+            let gap = ui.spacing().item_spacing.x;
+            let group_w = self.top_group_w(gap, self.rotator_shown());
+            // The classic meter goes in the upper left corner, beside that group (with the
+            // compass counted in also while it is hidden, so the meter stays put). Where the
+            // window is too narrow for that, it lies over the panadapter's upper left corner,
+            // or without one gets a strip of its own above.
+            let room = ui.available_width() - self.top_group_w(gap, self.rotator.is_running()) - gap;
+            // (A K3 also needs the menu row's end for the mouse readout.)
+            let classic_beside = room >= CLASSIC_MIN_W
+                && (self.config.radio != Radio::K3 || ui.available_width() >= CLASSIC_K3_W);
+            classic_over_pan = !classic_beside && self.config.pan_shown();
+            let classic = self.config.classic_meter.filter(|_| !classic_over_pan).map(|_| {
+                let w = if classic_beside { room } else { ui.available_width() };
+                let size = meters::CLASSIC_SIZE * (w / meters::CLASSIC_SIZE.x).min(1.0);
+                let rect = egui::Rect::from_min_size(ui.cursor().min, size);
+                if !classic_beside {
+                    ui.allocate_exact_size(size, egui::Sense::hover());
+                }
+                rect
+            });
+
             // Row 1: [VFO A] [two rows of buttons] [VFO B], centred in the bar
             let mut a_card_rect = egui::Rect::NOTHING;
             let mut centre_col_rect = egui::Rect::NOTHING;
@@ -5303,25 +5347,15 @@ impl eframe::App for ElecraftP3App {
                 row_size,
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    // Centre the whole group: MIC button, 2 cards, a 3-button-wide column,
-                    // SPKR button, and the gaps between them
-                    let gap = ui.spacing().item_spacing.x;
-                    // (The KX3 has no SPKRS menu entry, so that button goes.)
                     let k3 = self.config.radio == Radio::K3;
                     let yaesu = self.config.radio.is_yaesu();
-                    let mut group_w = if yaesu {
-                        2.0 * widgets::VFO_CARD_W + 3.0 * widgets::PILL_W + 4.0 * gap
-                    } else if k3 {
-                        2.0 * widgets::VFO_CARD_W + 5.0 * widgets::PILL_W + 6.0 * gap
-                    } else {
-                        2.0 * widgets::VFO_CARD_W + 4.0 * widgets::PILL_W + 5.0 * gap
-                    };
-                    // The rotator compass and its buttons go at the right end
                     let compass = self.rotator_shown();
-                    if compass {
-                        group_w += gap + COMPASS_SLOT_W;
+                    // Centre the group, or start it after the classic meter if that is wider
+                    let mut left = ((ui.available_width() - group_w) / 2.0).max(0.0);
+                    if let (Some(r), true) = (classic, classic_beside) {
+                        left = left.max(r.width() + gap);
                     }
-                    ui.add_space(((ui.available_width() - group_w) / 2.0).max(0.0));
+                    ui.add_space(left);
 
                     // Mic input: MIC or LINE, as last sent from this app (see set_mic_line_in)
                     let line_in = self.config.mic_line_in;
@@ -5605,9 +5639,14 @@ impl eframe::App for ElecraftP3App {
 
             ui.add_space(2.0);
 
+            if let (Some(rect), Some(which)) = (classic, self.config.classic_meter) {
+                meters::draw_classic_meter(ui.painter(), rect, which, &mut self.meters, &readings);
+            }
+
             // What the mouse tunes, with the cursor readout above it: at the far left, over
             // the TX / RX badge (click-to-tune is a panadapter feature, P3 or I/Q)
-            if self.config.pan_shown() {
+            // With the classic meter there, it goes under VFO B, or on a K3, which has VFO B's
+            // filter there, at the end of the menu row.
             let (tgt_label, tgt_color) = match self.active_marker {
                 ActiveMarker::A => ("MKR A", TuneTarget::A.ui_color(dark)),
                 ActiveMarker::B => ("MKR B", TuneTarget::A.ui_color(dark)),
@@ -5615,6 +5654,29 @@ impl eframe::App for ElecraftP3App {
                     (self.tune_target.label(), self.tune_target.ui_color(dark))
                 }
             };
+            let moved = classic.is_some() && classic_beside;
+            let mouse_in_menu_row = moved && self.config.radio == Radio::K3;
+            if self.config.pan_shown() && moved && !mouse_in_menu_row {
+                let locked = if self.mouse_target_locked() { " (locked)" } else { "" };
+                let at = b_card_rect.right_bottom() + egui::vec2(-4.0, 4.0);
+                let r = ui.painter().text(
+                    at,
+                    egui::Align2::RIGHT_TOP,
+                    format!("Mouse: {}{}", tgt_label, locked),
+                    egui::FontId::proportional(11.0),
+                    tgt_color,
+                );
+                if let Some(h_freq) = self.hover_freq {
+                    ui.painter().text(
+                        egui::pos2(at.x, r.bottom()),
+                        egui::Align2::RIGHT_TOP,
+                        widgets::format_freq(h_freq),
+                        egui::FontId::monospace(11.0),
+                        ui.visuals().weak_text_color(),
+                    );
+                }
+            }
+            if self.config.pan_shown() && !moved {
                 let left = ui.max_rect().left() + 2.0;
                 let mut y = ui.cursor().min.y - 3.0;
                 let mouse = if self.mouse_target_locked() {
@@ -5643,6 +5705,7 @@ impl eframe::App for ElecraftP3App {
 
             // Row 2: TX / RX, then the menus and view toggles (the compass hangs over the
             // right of the row)
+            let compact = ui.available_width() < MENU_ROW_COMPACT_W;
             ui.horizontal(|ui| {
                 // TX / RX Indicator Badge
                 let (badge_txt, badge_bg) = if is_tx {
@@ -5716,10 +5779,15 @@ impl eframe::App for ElecraftP3App {
                     // asked the least (best for digital modes).
                     let current = self.config.deck_view();
                     let mut chosen = current;
-                    ui.label("Deck:");
+                    if !compact {
+                        ui.label("Deck:");
+                    }
                     egui::ComboBox::from_id_salt("deck_combo")
                         .width(110.0)
-                        .selected_text(current.label())
+                        .selected_text(match current {
+                            DeckView::None if compact => "No deck",
+                            _ => current.label(),
+                        })
                         .show_ui(ui, |ui| {
                             for &v in self.config.deck_choices() {
                                 ui.selectable_value(&mut chosen, v, v.label());
@@ -5727,17 +5795,40 @@ impl eframe::App for ElecraftP3App {
                         })
                         .response
                         .on_hover_text(
-                            "What the deck shows. None turns the meters and the LCD off, so \
-                             the app polls the radio the least (best for digital modes).",
+                            "What the deck shows. With None here and for Gauge, the app polls the \
+                             radio the least (best for digital modes).",
                         );
-                    if chosen != current {
-                        self.config.set_deck_view(chosen);
+
+                    // The meter in the upper left corner, with any deck
+                    if !compact {
+                        ui.label("Gauge:");
+                    }
+                    let mut gauge = self.config.classic_meter;
+                    egui::ComboBox::from_id_salt("gauge_combo")
+                        .width(95.0)
+                        .selected_text(gauge.map_or(if compact { "No gauge" } else { "None" }, ClassicMeter::label))
+                        .show_ui(ui, |ui| {
+                            for v in ClassicMeter::ALL {
+                                ui.selectable_value(&mut gauge, Some(v), v.label());
+                            }
+                            ui.selectable_value(&mut gauge, None, "None");
+                        })
+                        .response
+                        .on_hover_text(
+                            "A meter in the upper left corner, with any deck: the signal in \
+                             receive, and the SWR or the power (PO) in transmit.",
+                        );
+                    if chosen != current || gauge != self.config.classic_meter {
+                        if chosen != current {
+                            self.config.set_deck_view(chosen);
+                        }
+                        self.config.classic_meter = gauge;
                         self.sync_display_flags();
                         self.config.save();
                     }
 
                     if ui
-                        .checkbox(&mut self.config.stay_on_top, "Stay on Top")
+                        .checkbox(&mut self.config.stay_on_top, if compact { "On Top" } else { "Stay on Top" })
                         .changed()
                     {
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
@@ -5761,6 +5852,23 @@ impl eframe::App for ElecraftP3App {
                         self.config.save();
                     }
 
+                    if self.config.pan_shown() && mouse_in_menu_row {
+                        let locked = if self.mouse_target_locked() { " (locked)" } else { "" };
+                        ui.label(
+                            egui::RichText::new(format!("Mouse: {}{}", tgt_label, locked))
+                                .size(11.0)
+                                .color(tgt_color),
+                        )
+                        .on_hover_text("What the mouse tunes: click, drag or scroll");
+                        if let Some(h_freq) = self.hover_freq {
+                            ui.label(
+                                egui::RichText::new(widgets::format_freq(h_freq))
+                                    .size(11.0)
+                                    .monospace()
+                                    .weak(),
+                            );
+                        }
+                    }
                 });
             });
             // The compass hangs below the top rows: start the spectrum under it
@@ -6471,6 +6579,15 @@ impl eframe::App for ElecraftP3App {
                 } else {
                     None
                 };
+
+                // Over the spectrum; clicks go through to it
+                if let Some(which) = self.config.classic_meter.filter(|_| classic_over_pan) {
+                    let at = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(34.0, 22.0),
+                        meters::CLASSIC_SIZE,
+                    );
+                    meters::draw_classic_meter(ui.painter(), at, which, &mut self.meters, &readings);
+                }
 
                 // The second click of a double-click that started on a spot flag belongs to
                 // that flag, wherever it has moved: send the call to N3FJP (making sure the rig

@@ -296,28 +296,40 @@ radio's display flicks into its menu for a moment when you click one.
 
 The **Deck** dropdown, in the menu row above the spectrum, chooses what sits under the panadapter:
 
-- **Meters**: analog S-meter, power (with peak hold) and SWR meters.
+- **3-Meters**: analog S-meter, power (with peak hold) and SWR meters.
 - **K3 LCD**: a compact version of the K3 display described below.
 - **None**: nothing, so the panadapter gets the most room.
 
 With **Panadapter: None**, the deck fills the window instead, and has one more choice:
 
-- **K3 LCD**, or **LCD + Meters** with the meters under it. Both grow to fill the window.
-- **Meters** alone, as large as the window's width allows.
-- **None**: nothing but the controls, and the window can shrink to just those. No meter
-  or LCD readings are polled, so the app asks the radio the least: best for digital
+- **K3 LCD**, or **LCD + 3-Meters** with the meters under it. Both grow to fill the window.
+- **3-Meters** alone, as large as the window's width allows.
+- **None**: nothing but the controls, and the window can shrink to just those. With
+  **Gauge: None** too, no meter or LCD readings are polled, so the app asks the radio the least: best for digital
   modes, where WSJT-X and others share the radio through this app.
 
 Each panadapter setting remembers its own deck choice.
 
+### The gauge
+
+**Gauge**, next to **Deck**, puts a classic one-needle meter in the upper left corner of the
+window, with any deck. In receive it shows the signal. In transmit it shows:
+
+- **Classic-SWR**: the SWR.
+- **Classic-PO**: the power, with peak hold (to 150 W; to 15 W on the KX3 and on a K3's 2 m).
+
+It stays in place when the rotator compass comes and goes. In a window too narrow for it there,
+it lies over the upper left of the panadapter, and clicks go through it. Each saved rig
+remembers its own.
+
 ![P3 panadapter with the analog K3 meters in the bottom deck](docs/p3-deck-meters.jpg)
 
-*P3 mode with **Deck: Meters**, reading S8 on the signal at VFO A.*
+*P3 mode with **Deck: 3-Meters**, reading S8 on the signal at VFO A.*
 
 ### K3 LCD
 
 The LCD is shown in the bottom deck when you pick **Deck: K3 LCD**, or fills the window
-with **Panadapter: None** and **Deck: K3 LCD** or **LCD + Meters**. It looks like the
+with **Panadapter: None** and **Deck: K3 LCD** or **LCD + 3-Meters**. It looks like the
 K3's own display:
 
 ![The K3 LCD filling the window with no P3, during TUNE](docs/no-p3-lcd.jpg)
@@ -356,8 +368,8 @@ will change.*
 With the meters or the LCD on screen, the app keeps the K3's meter in **SWR/RF** mode
 (`TM0;`), so the power reading is real RF output rather than ALC. It sends this when the
 meters are turned on, when the radio connects, and at the start of each transmission.
-With the meters off, the radio's METER button works as normal. With **Deck: None** no
-meter readings are asked for at all.
+With the meters off, the radio's METER button works as normal. With **Deck: None** and
+**Gauge: None** no meter readings are asked for at all.
 
 ### KX3
 

@@ -35,6 +35,20 @@ struct FrontEnd {
     since: Option<Instant>,
 }
 
+/// After A/B or A>B the radio needs a moment, longer when it changes bands, and until then it
+/// still answers with the old frequencies. So the app is told the outcome at once, and the
+/// radio's answers count again once they agree with it (or have had time enough).
+struct VfoChange {
+    since: Instant,
+    asked: Option<Instant>,
+    fa: Option<i64>,
+    fb: Option<i64>,
+}
+
+const VFO_FIRST_ASK: Duration = Duration::from_millis(120);
+const VFO_ASK_AGAIN: Duration = Duration::from_millis(150);
+const VFO_SETTLED: Duration = Duration::from_millis(1000);
+
 /// What the preamp button says
 pub fn preamp_name(model: Model, pre: u8) -> &'static str {
     match (model, pre) {
@@ -216,6 +230,10 @@ pub struct YaesuLink<P> {
     /// FT-891 CAT book has none; the radio's first answer shows which it is)
     narrow: bool,
     front_end: FrontEnd,
+    /// VFO B's mode, as the K3's number
+    mode_b: Option<u8>,
+    /// A/B or A>B was just sent: see `vfo_step`
+    vfos: Option<VfoChange>,
     sh_switch: bool,
     cw: Cw,
     cw_text: String,
@@ -269,6 +287,8 @@ impl<P: Read + Write> YaesuLink<P> {
             model,
             narrow: false,
             front_end: FrontEnd::default(),
+            mode_b: None,
+            vfos: None,
             sh_switch: true,
             cw: Cw::Idle,
             cw_text: String::new(),
@@ -609,6 +629,67 @@ impl<P: Read + Write> YaesuLink<P> {
         }
     }
 
+    /// A/B (or A>B): tell the app how the VFOs stand after it
+    fn vfo_change(&mut self, swap: bool) {
+        if self.fa == 0 || self.fb == 0 {
+            return; // not read yet: the next answers will tell
+        }
+        let mode_a = k3_mode(self.mode);
+        if swap {
+            std::mem::swap(&mut self.fa, &mut self.fb);
+            if let Some(m) = self.mode_b {
+                self.say(&format!("MD{};", m));
+                self.mode = yaesu_mode(&m.to_string()).unwrap_or(self.mode);
+            }
+        } else {
+            self.fb = self.fa;
+        }
+        self.mode_b = mode_a.or(self.mode_b);
+        if let Some(m) = self.mode_b {
+            self.say(&format!("MD${};", m));
+        }
+        self.say_vfos();
+        self.vfos = Some(VfoChange { since: Instant::now(), asked: None, fa: None, fb: None });
+    }
+
+    /// Tell the app both frequencies and their bands
+    fn say_vfos(&mut self) {
+        self.say(&format!("FA{:011};FB{:011};", self.fa, self.fb));
+        for (name, hz) in [("BN", self.fa), ("BN$", self.fb)] {
+            if let Some(b) = Self::band_code(hz) {
+                self.say(&format!("{}{:02};", name, b));
+            }
+        }
+    }
+
+    /// Ask the radio until it has carried out A/B or A>B
+    fn vfo_step(&mut self) -> String {
+        let Some(v) = &mut self.vfos else { return String::new() };
+        let age = v.since.elapsed();
+        if let (Some(fa), Some(fb)) = (v.fa, v.fb) {
+            if (fa, fb) == (self.fa, self.fb) || age >= VFO_SETTLED {
+                self.vfos = None;
+                if (fa, fb) != (self.fa, self.fb) {
+                    // It did something else: the radio is right
+                    (self.fa, self.fb) = (fa, fb);
+                    self.say_vfos();
+                }
+                return match self.model {
+                    Model::Ft710 => "MD0;MD1;".into(),
+                    Model::Ft891 => "MD0;OI;".into(),
+                };
+            }
+        } else if age >= VFO_SETTLED * 2 {
+            self.vfos = None; // no answers
+            return String::new();
+        }
+        if age >= VFO_FIRST_ASK && v.asked.is_none_or(|t| t.elapsed() >= VFO_ASK_AGAIN) {
+            v.asked = Some(Instant::now());
+            return "FA;FB;".into();
+        }
+        String::new()
+    }
+
     /// Carry out clicks on the preamp button (IPO, AMP1, AMP2 and round) and the attenuator
     /// button (18, 12, 6 dB, off and round), from where the radio says each is now.
     fn front_end_step(&mut self) -> String {
@@ -695,6 +776,9 @@ impl<P: Read + Write> YaesuLink<P> {
                 _ => {}
             }
         }
+        if self.vfos.is_some() && matches!(c, "FA" | "FB" | "MD" | "MD$") {
+            return String::new(); // asked by vfo_step
+        }
         match c {
             "FA" | "FB" | "KS" | "LK" | "VX" => return format!("{};", c),
             "MD" => return "MD0;".into(),
@@ -759,8 +843,14 @@ impl<P: Read + Write> YaesuLink<P> {
                 return String::new();
             }
             // The K3's buttons
-            "SWT11" => return "SV;".into(),
-            "SWT13" => return "AB;".into(),
+            "SWT11" => {
+                self.vfo_change(true);
+                return "SV;".into();
+            }
+            "SWT13" => {
+                self.vfo_change(false);
+                return "AB;".into();
+            }
             "SWH13" => {
                 self.split = !self.split;
                 return format!("ST{};", on(self.split));
@@ -797,6 +887,7 @@ impl<P: Read + Write> YaesuLink<P> {
             match name {
                 "FA" | "FB" if digits(arg) => {
                     let hz: i64 = arg.parse().unwrap_or(0);
+                    self.vfos = None; // tuned since: no longer the outcome told
                     if name == "FA" {
                         self.fa = hz;
                     } else {
@@ -898,6 +989,13 @@ impl<P: Read + Write> YaesuLink<P> {
         match name {
             "FA" | "FB" => {
                 if let Ok(hz) = arg.trim().parse::<i64>() {
+                    if let Some(v) = &mut self.vfos {
+                        // (an answer to a question from before the change does not count)
+                        if v.asked.is_some() {
+                            *(if name == "FA" { &mut v.fa } else { &mut v.fb }) = Some(hz);
+                        }
+                        return;
+                    }
                     if name == "FA" {
                         self.fa = hz;
                     } else {
@@ -910,13 +1008,21 @@ impl<P: Read + Write> YaesuLink<P> {
                 let mut ch = arg.chars();
                 if let (Some(side), Some(m)) = (ch.next(), ch.next()) {
                     if side == '0' {
-                        self.mode = m;
                         self.got_mode = Some(m);
+                    }
+                    if self.vfos.is_some() {
+                        return; // maybe still the old one
+                    }
+                    if side == '0' {
+                        self.mode = m;
                         if self.tune != Tune::Off {
                             return; // TUNE's own mode: the app need not know
                         }
                     }
                     if let Some(k) = k3_mode(m) {
+                        if side != '0' {
+                            self.mode_b = Some(k);
+                        }
                         self.say(&format!("MD{}{};", if side == '0' { "" } else { "$" }, k));
                     }
                 }
@@ -982,7 +1088,8 @@ impl<P: Read + Write> YaesuLink<P> {
             "NA" => self.narrow = flag(&arg[1..]) == '1',
             // VFO B: memory channel, frequency, clarifier (5) and its two switches, then mode
             "OI" => {
-                if let Some(k) = arg.chars().nth(19).and_then(k3_mode) {
+                if let (Some(k), None) = (arg.chars().nth(19).and_then(k3_mode), &self.vfos) {
+                    self.mode_b = Some(k);
                     self.say(&format!("MD${};", k));
                 }
             }
@@ -1086,6 +1193,8 @@ impl<P: Read + Write> Read for YaesuLink<P> {
         let step = self.cw_step();
         self.send(&step)?;
         let step = self.front_end_step();
+        self.send(&step)?;
+        let step = self.vfo_step();
         self.send(&step)?;
         if self.out.is_empty() {
             let mut tmp = [0u8; 512];
@@ -1221,6 +1330,82 @@ mod tests {
         assert_eq!([0, 1, 2].map(|p| preamp_name(Model::Ft710, p)), ["IPO", "AMP1", "AMP2"]);
         assert_eq!([0, 1, 2, 3].map(|a| attenuator_name(Model::Ft710, a)), ["ATT OFF", "ATT6", "ATT12", "ATT18"]);
         assert_eq!((preamp_name(Model::Ft891, 1), attenuator_name(Model::Ft891, 1)), ("AMP", "ATT12"));
+    }
+
+    /// A radio that takes `lag` to swap or copy its VFOs, polled as the app does. Returns every
+    /// frequency and mode the app was told after the click.
+    fn vfo_click(l: &mut YaesuLink<Fake>, click: &str, lag: u64, mut v: [i64; 2], mut m: [char; 2]) -> Vec<String> {
+        let ft891 = l.model == Model::Ft891;
+        let mut told = String::new();
+        let mut due: Option<(Instant, String)> = None;
+        let start = Instant::now();
+        let mut polls = 0;
+        l.port.sent.clear();
+        l.write_all(format!("FA;FB;{};FA;FB;", click).as_bytes()).unwrap();
+        while start.elapsed() < Duration::from_millis(1500) {
+            if start.elapsed().as_millis() / 100 > polls {
+                polls += 1;
+                l.write_all(b"FA;FB;MD;MD$;").unwrap();
+            }
+            if let Some((_, c)) = due.take_if(|(t, _)| Instant::now() >= *t) {
+                if c == "SV" {
+                    v.swap(0, 1);
+                    m.swap(0, 1);
+                } else {
+                    (v[1], m[1]) = (v[0], m[0]);
+                }
+            }
+            for c in std::mem::take(&mut l.port.sent).split(';') {
+                let r = match c {
+                    "FA" => format!("FA{:09};", v[0]),
+                    "FB" => format!("FB{:09};", v[1]),
+                    "MD0" => format!("MD0{};", m[0]),
+                    "MD1" if !ft891 => format!("MD1{};", m[1]),
+                    "OI" if ft891 => format!("OI000{:09}+000000{}0000;", v[1], m[1]),
+                    "SV" | "AB" => {
+                        due = Some((Instant::now() + Duration::from_millis(lag), c.into()));
+                        continue;
+                    }
+                    "" => continue,
+                    _ => "?;".into(),
+                };
+                l.port.reply.extend(r.bytes());
+            }
+            told += &heard(l, "");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        told.split(';').filter(|s| !s.is_empty()).map(String::from).collect()
+    }
+
+    #[test]
+    fn vfo_buttons_never_show_the_old_state_again() {
+        for mut l in [link(), link_891()] {
+            for (lag, click) in [(0, "SWT11"), (300, "SWT11"), (300, "SWT13")] {
+                heard(&mut l, "FA014074000;FB007030000;MD02;");
+                l.mode_b = Some(3);
+                let told = vfo_click(&mut l, click, lag, [14_074_000, 7_030_000], ['2', '3']);
+                let want = if click == "SWT11" {
+                    ["FA00007030000", "FB00014074000", "BN03", "BN$05", "MD3", "MD$2"]
+                } else {
+                    ["FA00014074000", "FB00014074000", "BN05", "BN$05", "MD2", "MD$2"]
+                };
+                // Told at once, and nothing else after it
+                assert!(told.iter().all(|s| want.contains(&s.as_str())), "{} {}: {:?}", click, lag, told);
+                assert!(told[..4].iter().any(|s| s == want[1]), "{:?}", told);
+                assert!(l.vfos.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn vfo_button_the_radio_did_not_follow() {
+        // (locked, say) The app goes back to what the radio has
+        let mut l = link();
+        heard(&mut l, "FA014074000;FB007030000;MD02;");
+        let told = vfo_click(&mut l, "SWT11", 60_000, [14_074_000, 7_030_000], ['2', '3']);
+        assert!(told.iter().any(|s| s == "FA00007030000"));
+        assert_eq!(told.iter().rfind(|s| s.starts_with("FA")).unwrap(), "FA00014074000");
+        assert_eq!(told.iter().rfind(|s| s.starts_with("MD") && !s.contains('$')).unwrap(), "MD2");
     }
 
     #[test]

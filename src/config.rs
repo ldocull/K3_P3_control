@@ -28,6 +28,9 @@ pub struct AppConfig {
     // older configs, where the LCD shows, with the meters if show_meters is on.
     #[serde(default)]
     pub bare_deck: Option<DeckView>,
+    // The classic meter in the upper left corner, whatever the deck shows (None: off)
+    #[serde(default)]
+    pub classic_meter: Option<ClassicMeter>,
     // Last mic input / speaker count sent to the K3 from this app (None: never sent). The
     // K3 cannot report these over CAT, so this is not necessarily what the radio is set to.
     #[serde(default)]
@@ -406,6 +409,7 @@ impl Default for AppConfig {
             p3_present: true,
             p3_deck: None,
             bare_deck: None,
+            classic_meter: None,
             mic_line_in: None,
             two_speakers: None,
             cw_decode_enabled: false,
@@ -574,10 +578,10 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_" or "rtl_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 15] = [
+const RIG_SETTINGS: [&str; 16] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
-    "scope_avg",
+    "scope_avg", "classic_meter",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.
@@ -639,14 +643,33 @@ impl DeckView {
     pub fn label(self) -> &'static str {
         match self {
             DeckView::None => "None",
-            DeckView::Meters => "Meters",
+            DeckView::Meters => "3-Meters",
             DeckView::Lcd => "K3 LCD",
-            DeckView::LcdMeters => "LCD + Meters",
+            DeckView::LcdMeters => "LCD + 3-Meters",
         }
     }
 
     pub fn has_lcd(self) -> bool {
         matches!(self, DeckView::Lcd | DeckView::LcdMeters)
+    }
+}
+
+/// The meter in the window's upper left corner: one needle that shows the signal in receive,
+/// and the SWR or the power in transmit.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ClassicMeter {
+    Swr,
+    Po,
+}
+
+impl ClassicMeter {
+    pub const ALL: [ClassicMeter; 2] = [ClassicMeter::Swr, ClassicMeter::Po];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ClassicMeter::Swr => "Classic-SWR",
+            ClassicMeter::Po => "Classic-PO",
+        }
     }
 }
 
@@ -898,9 +921,9 @@ impl AppConfig {
     }
 
     /// Rig meter readings (BG; / SW;) are needed: by the meters or by the LCD bargraph.
-    /// With Deck: None nothing is, so the radio is polled least.
+    /// With Deck: None and no classic meter nothing is, so the radio is polled least.
     pub fn meters_polled(&self) -> bool {
-        self.deck_view() != DeckView::None
+        self.deck_view() != DeckView::None || self.classic_meter.is_some()
     }
 
     /// The panadapter spot filter from these settings.
@@ -977,6 +1000,22 @@ mod tests {
         assert!(c.set_radio(Radio::K3) && c.comm_port == "COM4");
         assert_eq!((c.rtl_if_hz, c.rtl_direct, c.rtl_swap, c.rtl_offsets.clone()), k3);
         assert!(c.set_radio(Radio::FT891) && c.comm_port == "COM20" && c.rtl_if_hz == 69_451_000);
+    }
+
+    #[test]
+    fn classic_meter_goes_with_any_deck() {
+        let mut c = AppConfig::default();
+        c.set_deck_view(DeckView::None);
+        assert!(!c.meters_polled());
+        c.classic_meter = Some(ClassicMeter::Po);
+        assert!(c.meters_polled() && c.deck_view() == DeckView::None);
+        c.set_deck_view(DeckView::Meters);
+        assert_eq!(c.classic_meter, Some(ClassicMeter::Po));
+        // A settings file from before it, with the deck's stored name
+        let mut v = serde_json::to_value(&c).unwrap();
+        v.as_object_mut().unwrap().remove("classic_meter");
+        let c: AppConfig = serde_json::from_value(v).unwrap();
+        assert!(c.classic_meter.is_none() && c.deck_view() == DeckView::Meters);
     }
 
     #[test]
