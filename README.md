@@ -50,7 +50,7 @@ lit.*
 
 ## Download
 
-From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
+From the [Releases](https://github.com/ldocull/Radio_Head_control/releases) page:
 
 - **`Radio_Head-windows-x64.zip`**: unzip it (right-click > **Extract All**) and run `Radio_Head.exe`
   from the extracted `Radio_Head` folder; running it from inside the zip leaves the
@@ -83,7 +83,7 @@ expected to work on Debian 12+, Mint 21+ and other current distros with X11 or W
 
 ### Install
 
-From the [Releases](https://github.com/ldocull/K3_P3_control/releases) page:
+From the [Releases](https://github.com/ldocull/Radio_Head_control/releases) page:
 
 - **`radio-head-control_<version>_amd64.deb`** (Debian, Ubuntu, Mint, Raspberry Pi OS on x86):
   `sudo apt install ./radio-head-control_<version>_amd64.deb`. It puts `Radio_Head` in `/usr/bin` and adds
