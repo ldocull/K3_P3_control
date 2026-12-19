@@ -333,8 +333,9 @@ fn open_device(name: &str, rate: u32) -> Result<(cpal::Device, cpal::SupportedSt
     Ok((device, config))
 }
 
-/// Build an input stream that sends (I, Q) pairs, as f32, in blocks.
-fn build_stream(
+/// Build an input stream that sends (I, Q) pairs, as f32, in blocks (the first two channels;
+/// a mono input's only one twice).
+pub fn build_stream(
     device: &cpal::Device,
     config: &cpal::SupportedStreamConfig,
     tx: mpsc::SyncSender<Vec<f32>>,
@@ -352,7 +353,7 @@ fn build_stream(
                     let mut out = Vec::with_capacity(data.len() / ch * 2);
                     for frame in data.chunks_exact(ch) {
                         out.push($conv(frame[0]));
-                        out.push($conv(frame[1]));
+                        out.push($conv(frame[(ch > 1) as usize]));
                     }
                     let _ = tx.try_send(out);
                 },

@@ -477,6 +477,15 @@ impl Default for RigState {
 }
 
 impl RigState {
+    /// Add decoded CW, and keep the last 240 characters.
+    pub fn add_cw_text(&mut self, text: &str) {
+        self.cw_text.push_str(text);
+        let n = self.cw_text.chars().count();
+        if n > 240 {
+            self.cw_text = self.cw_text.chars().skip(n - 240).collect();
+        }
+    }
+
     /// Split is on when transmitting on VFO B while receiving on VFO A.
     pub fn is_split(&self) -> bool {
         self.tx_vfo_b && !self.rx_vfo_b
@@ -1135,12 +1144,7 @@ pub fn serial_worker(
                                 if tb_slice.len() > 6 && tb_slice.ends_with(';') {
                                     let decoded = &tb_slice[5..tb_slice.len() - 1];
                                     if !decoded.is_empty() {
-                                        st.cw_text.push_str(decoded);
-                                        let char_len = st.cw_text.chars().count();
-                                        if char_len > 240 {
-                                            st.cw_text =
-                                                st.cw_text.chars().skip(char_len - 240).collect();
-                                        }
+                                        st.add_cw_text(decoded);
                                     }
                                 }
                             }

@@ -604,6 +604,16 @@ near 20.6 MHz from folding onto the display.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
+  - **From sound:** the app can also decode CW itself, from the radio's received audio. This
+    is how it works on the Yaesus, which send no decoded text. In **Setup**, pick the sound
+    input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
+    *USB Audio CODEC*), on an FT-891 the one its interface is on. The level shows below it
+    while CW Decode is on in CW. On a K3 or KX3, **CW decode: From sound** uses it in place
+    of the radio's own decoder.
+  - It follows the strongest tone within 300 Hz of the radio's CW pitch and the sender's
+    speed (8 to 50 WPM, shown beside the button), prints nothing on plain noise, and does not
+    listen while the radio transmits. Text comes about two characters behind the sound.
+    WSJT-X can use the same input at the same time.
 - **Antennas**: opens the station window, with the WR9R antenna selector (5 antennas) and
   the KAT500 tuner remote. **Stay on top** keeps the window above other windows.
   - **Switch IP**, then **Save**: the switch's address or host name (e.g.
@@ -916,7 +926,7 @@ the folder it was started from is still read the first time, then saved to the n
 
 | File | What it stores |
 |---|---|
-| `p3_config.json` | The saved rigs, radio, COM port, baud rate, panadapter choice, video source, I/Q input, rate and calibration (swap, offset per mode, gain / phase, learned image correction), FT-710 scope averaging, RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
+| `p3_config.json` | The saved rigs, radio, COM port, baud rate, panadapter choice, video source, I/Q input, sound input for CW decode, rate and calibration (swap, offset per mode, gain / phase, learned image correction), FT-710 scope averaging, RTL-SDR (rtl_tcp address, auto-start and path, IF frequency, direct sampling, AGC, swap, offset per mode), I/Q span and levels, deck choice, last mic / speaker setting sent, window size and position, theme, sliders, Hamlib and N3FJP settings, spot feeds and filters (including the DX cluster password, in plain text), CW messages and serial number, lightning grid square and radius |
 | `dx_spots.json` | The newest 100 DX spots, restored at the next start |
 | `station_config.json` | IP addresses of the antenna switch and the KAT500, direct connect, the band table, stay on top |
 
@@ -937,6 +947,8 @@ src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
   yaesu.rs      Yaesu radios: K3 CAT to Yaesu CAT and back
+  audio.rs      The radio's received audio, from a sound-card input
+  cwdecode.rs   CW decoder working on that audio; cwlisten.rs runs it for the decode line
   ft710.rs      The FT-710's scope over USB (LibFT4222)
   rotator.rs    PstRotatorAz link and compass
   logline.rs    The log line (N3FJP's entry boxes)
