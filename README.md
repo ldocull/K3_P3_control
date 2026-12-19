@@ -601,16 +601,16 @@ near 20.6 MHz from folding onto the display.
 
 ### Other
 
-- **CW decode**: a ticker of the K3's decoded CW (`TB;`), shown in CW and CW-REV only.
+- **CW decode**: a ticker of decoded CW, shown in CW and CW-REV only.
   Turn it on with the **CW Decode** button. In other modes the line goes, the decoder is
   turned off (no `TB;` polling) and the text is cleared; back in CW the line returns, and
   the decoder comes back on if it was on before.
-  - **From sound:** the app can also decode CW itself, from the radio's received audio. This
-    is how it works on the Yaesus, which send no decoded text. In **Setup**, pick the sound
+  - The app decodes CW itself, from the radio's received audio, on any radio. In **Setup**,
+    under **CW decode, sound**, pick the sound
     input that carries the radio's audio: on an FT-710 the one its USB cable brings (usually
-    *USB Audio CODEC*), on an FT-891 the one its interface is on. The level shows below it
-    while CW Decode is on in CW. On a K3 or KX3, **CW decode: From sound** uses it in place
-    of the radio's own decoder.
+    *USB Audio CODEC*), on an FT-891, K3 or KX3 the one its interface or cable is on. The
+    level shows below it while CW Decode is on in CW. With no input picked, a K3 or KX3 shows
+    the text of its own decoder (`TB;`); a Yaesu has none.
   - It follows the strongest tone within 300 Hz of the radio's CW pitch and the sender's
     speed (8 to 50 WPM, shown beside the button), prints nothing on plain noise, and does not
     listen while the radio transmits. Text comes about two characters behind the sound.

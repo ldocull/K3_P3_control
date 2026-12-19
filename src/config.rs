@@ -39,12 +39,10 @@ pub struct AppConfig {
     pub two_speakers: Option<bool>,
     #[serde(default)]
     pub cw_decode_enabled: bool,
-    // The sound input that carries the radio's received audio ("" = none), and on an
-    // Elecraft whether to decode CW from it rather than show the radio's own decoding
+    // The sound input that carries the radio's received audio, to decode CW from ("" = none:
+    // an Elecraft's own decoding is shown then)
     #[serde(default)]
     pub cw_audio_in: String,
-    #[serde(default)]
-    pub cw_from_audio: bool,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -420,7 +418,6 @@ impl Default for AppConfig {
             two_speakers: None,
             cw_decode_enabled: false,
             cw_audio_in: String::new(),
-            cw_from_audio: false,
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -586,10 +583,10 @@ pub struct Rig {
 
 /// The settings a rig keeps, with everything that starts "iq_" or "rtl_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
-const RIG_SETTINGS: [&str; 18] = [
+const RIG_SETTINGS: [&str; 17] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
     "p3_present", "p3_deck", "bare_deck", "show_meters", "mic_line_in", "two_speakers", "has_2m",
-    "scope_avg", "classic_meter", "cw_audio_in", "cw_from_audio",
+    "scope_avg", "classic_meter", "cw_audio_in",
 ];
 
 /// What goes with a make of radio: its COM port and the way its spectrum is shown.

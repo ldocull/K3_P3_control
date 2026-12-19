@@ -4080,78 +4080,72 @@ impl ElecraftP3App {
         matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
     }
 
-    /// Setup's rows for the CW decoder: whose (on an Elecraft), and the sound it listens to.
+    /// Setup's rows for the CW decoder: the sound it listens to, and how loud that is.
     fn cw_decode_setup(&mut self, ui: &mut egui::Ui) {
-        let was = (self.config.cw_from_audio, self.config.cw_audio_in.clone());
-        if !self.config.radio.is_yaesu() {
-            ui.label("CW decode:");
-            ui.horizontal(|ui| {
-                ui.radio_value(&mut self.config.cw_from_audio, false, "Radio's own")
-                    .on_hover_text("The text the radio's decoder sends over CAT");
-                ui.radio_value(&mut self.config.cw_from_audio, true, "From sound").on_hover_text(
-                    "This app decodes the radio's received audio, from the sound input chosen below",
-                );
-            });
-            ui.end_row();
+        let was = self.config.cw_audio_in.clone();
+        if self.iq_devices.is_empty() {
+            self.iq_devices = iq::input_devices();
         }
-        if self.cw_from_audio() {
-            if self.iq_devices.is_empty() {
+        ui.label("CW decode, sound:");
+        ui.horizontal(|ui| {
+            let none = if self.config.radio.is_yaesu() {
+                "None (no CW decode)"
+            } else {
+                "None (radio's own decoder)"
+            };
+            let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
+            egui::ComboBox::from_id_salt("cw_audio_combo")
+                .width(190.0)
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.config.cw_audio_in, String::new(), none);
+                    for d in &self.iq_devices {
+                        ui.selectable_value(&mut self.config.cw_audio_in, d.clone(), d);
+                    }
+                })
+                .response
+                .on_hover_text(
+                    "The sound input that carries the radio's received audio. FT-710: its USB cable \
+                     brings one, usually called \"USB Audio CODEC\". Other radios: the input \
+                     their data jack or line output is connected to. It is only listened to, and \
+                     other programs (WSJT-X) can use it at the same time. With None, a K3 or KX3 \
+                     shows the text of its own decoder.",
+                );
+            if ui.button("Rescan").clicked() {
                 self.iq_devices = iq::input_devices();
             }
-            ui.label(if self.config.radio.is_yaesu() { "CW decode, sound:" } else { "Sound input:" });
-            ui.horizontal(|ui| {
-                let none = "None (no CW decode)";
-                let shown = if self.config.cw_audio_in.is_empty() { none } else { &self.config.cw_audio_in }.to_string();
-                egui::ComboBox::from_id_salt("cw_audio_combo")
-                    .width(190.0)
-                    .selected_text(shown)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.config.cw_audio_in, String::new(), none);
-                        for d in &self.iq_devices {
-                            ui.selectable_value(&mut self.config.cw_audio_in, d.clone(), d);
-                        }
-                    })
-                    .response
-                    .on_hover_text(
-                        "The sound input that carries the radio's received audio. FT-710: its USB cable \
-                         brings one, usually called \"USB Audio CODEC\". Other radios: the input \
-                         their data jack or line output is connected to. It is only listened to, and \
-                         other programs (WSJT-X) can use it at the same time.",
-                    );
-                if ui.button("Rescan").clicked() {
-                    self.iq_devices = iq::input_devices();
-                }
-            });
-            ui.end_row();
+        });
+        ui.end_row();
 
-            ui.label("");
-            let st = self.cw_listener.status();
-            let amber = egui::Color32::from_rgb(230, 150, 40);
-            ui.scope(|ui| {
-                // Narrow: a long line here would widen the window
-                ui.set_max_width(280.0);
-                if !self.cw_listener.is_running() {
-                    ui.label(
-                        egui::RichText::new("Listens in CW with CW Decode on; the level shows here then")
-                            .small()
-                            .weak(),
-                    );
-                } else if !st.ok {
-                    ui.label(egui::RichText::new(st.text).small().color(amber));
-                } else {
-                    let db = st.heard.level_db;
-                    let (note, bad) = match db {
-                        _ if db < -75.0 => (": no sound? Wrong input, or its level is at zero", true),
-                        _ if db > -6.0 => (": too loud, turn the input's level down", true),
-                        _ => (": good", false),
-                    };
-                    let text = egui::RichText::new(format!("Level {:.0} dBFS{}", db, note)).small();
-                    ui.label(if bad { text.color(amber) } else { text });
-                }
-            });
-            ui.end_row();
-        }
-        if was != (self.config.cw_from_audio, self.config.cw_audio_in.clone()) {
+        ui.label("");
+        let st = self.cw_listener.status();
+        let amber = egui::Color32::from_rgb(230, 150, 40);
+        ui.scope(|ui| {
+            // Narrow: a long line here would widen the window
+            ui.set_max_width(280.0);
+            if self.config.cw_audio_in.is_empty() {
+                // nothing to say
+            } else if !self.cw_listener.is_running() {
+                ui.label(
+                    egui::RichText::new("Listens in CW with CW Decode on; the level shows here then")
+                        .small()
+                        .weak(),
+                );
+            } else if !st.ok {
+                ui.label(egui::RichText::new(st.text).small().color(amber));
+            } else {
+                let db = st.heard.level_db;
+                let (note, bad) = match db {
+                    _ if db < -75.0 => (": no sound? Wrong input, or its level is at zero", true),
+                    _ if db > -6.0 => (": too loud, turn the input's level down", true),
+                    _ => (": good", false),
+                };
+                let text = egui::RichText::new(format!("Level {:.0} dBFS{}", db, note)).small();
+                ui.label(if bad { text.color(amber) } else { text });
+            }
+        });
+        ui.end_row();
+        if was != self.config.cw_audio_in {
             self.config.save();
         }
     }
@@ -4162,9 +4156,9 @@ impl ElecraftP3App {
     }
 
     /// CW is decoded here, from the radio's audio: always for a Yaesu (it sends no decoded
-    /// text), for an Elecraft when so chosen in Setup.
+    /// text), for an Elecraft once its sound input is chosen in Setup.
     fn cw_from_audio(&self) -> bool {
-        self.config.radio.is_yaesu() || self.config.cw_from_audio
+        self.config.radio.is_yaesu() || !self.config.cw_audio_in.is_empty()
     }
 
     /// Run a text decoder (the K3's, or ours) only in CW mode, and only when CW Decode is
