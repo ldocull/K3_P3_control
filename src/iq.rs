@@ -939,7 +939,7 @@ fn run_ft710(
                 slow.add(&f, avg.load(Ordering::Relaxed));
                 sh.spectrum = Some(Arc::new(Spectrum {
                     db: slow.db.clone(),
-                    rate: f.span_hz as u32,
+                    rate: f.width_hz as u32,
                     seq: slow.lines,
                     center_hz: Some(f.center_hz),
                 }));

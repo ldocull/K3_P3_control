@@ -6578,7 +6578,7 @@ impl eframe::App for ElecraftP3App {
                     if self.config.iq_source == IqSource::Scope {
                         // Show the span the radio is sending
                         if let Some(s) = &spec {
-                            self.span_hz = (s.rate as i64 / 2).max(1);
+                            self.span_hz = (ft710::named_span(s.rate as i64) / 2).max(1);
                         }
                     }
                     // Where the spectrum's middle is, when it says so

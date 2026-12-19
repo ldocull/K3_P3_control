@@ -39,11 +39,23 @@ pub const SPANS: [(&str, i64, u8); 10] = [
     ("1M", 1_000_000, 9),
 ];
 
+/// The points cover this much more than the span the radio names, at every span: taken as
+/// the span itself, signals show 6.5% too close to the middle, and clicks miss them by more
+/// the farther out they are. (Measured with a signal generator on another FT-710:
+/// github.com/mm5agm/Yaesu_Web_Control, pull request 188.)
+const COVERS: f64 = 1.0695;
+
+/// The span the radio names, for a spectrum `width_hz` wide
+pub fn named_span(width_hz: i64) -> i64 {
+    (width_hz as f64 / COVERS).round() as i64
+}
+
 pub struct Frame {
     /// Level per point, lowest frequency first. The radio gives 0-255 with no scale; these
     /// are spread so the usual RANGE and REF settings suit (not calibrated dB).
     pub db: Vec<f32>,
-    pub span_hz: i64,
+    /// What the points cover, a little more than the radio's span
+    pub width_hz: i64,
     /// Frequency at the middle of the spectrum
     pub center_hz: i64,
 }
@@ -62,7 +74,7 @@ pub fn decode(raw: &[u8]) -> Option<Frame> {
     // Fixed mode starts at a set frequency; the others follow VFO A
     let center_hz = if raw[STATUS + 52] == 2 { be(144) + span_hz / 2 } else { be(132) };
     let db = raw[..BINS].iter().map(|&b| -131.5 + (255 - b) as f32 * 0.385).collect();
-    Some(Frame { db, span_hz, center_hz })
+    Some(Frame { db, width_hz: (span_hz as f64 * COVERS).round() as i64, center_hz })
 }
 
 /// Where the last frame boundary in a misaligned block is: reading that many bytes more
@@ -87,11 +99,11 @@ pub struct Smoother {
 impl Smoother {
     pub fn add(&mut self, f: &Frame, n: u32) {
         let n = n.max(1);
-        if self.at.1 != f.span_hz || self.db.len() != f.db.len() {
+        if self.at.1 != f.width_hz || self.db.len() != f.db.len() {
             self.db = f.db.clone();
         } else {
             // Tuned: move the average along, so signals stay sharp instead of smearing
-            let by = ((f.center_hz - self.at.0) as f64 / f.span_hz as f64 * f.db.len() as f64).round() as i64;
+            let by = ((f.center_hz - self.at.0) as f64 / f.width_hz as f64 * f.db.len() as f64).round() as i64;
             let old = std::mem::take(&mut self.db);
             self.db = f
                 .db
@@ -103,7 +115,7 @@ impl Smoother {
                 })
                 .collect();
         }
-        self.at = (f.center_hz, f.span_hz);
+        self.at = (f.center_hz, f.width_hz);
         self.frames += 1;
         if self.frames >= n {
             self.frames = 0;
@@ -348,11 +360,15 @@ mod tests {
     #[test]
     fn decodes_a_frame() {
         let f = decode(&frame(5, 0, 14_074_000, 0)).unwrap();
-        assert_eq!((f.span_hz, f.center_hz, f.db.len()), (50_000, 14_074_000, 850));
+        assert_eq!((f.width_hz, f.center_hz, f.db.len()), (53_475, 14_074_000, 850));
         assert!(f.db[425] > -35.0 && f.db[424] < -130.0);
         // Fixed mode: from the start frequency (the high half of the span byte is the mode)
         let f = decode(&frame(0x87, 2, 7_074_000, 7_000_000)).unwrap();
-        assert_eq!((f.span_hz, f.center_hz), (200_000, 7_100_000));
+        assert_eq!((f.width_hz, f.center_hz), (213_900, 7_100_000));
+        // The display goes by the radio's own span
+        for (_, span, n) in SPANS {
+            assert_eq!(named_span(decode(&frame(n, 0, 14_074_000, 0)).unwrap().width_hz), span);
+        }
     }
 
     #[test]
@@ -377,7 +393,7 @@ mod tests {
         let f = |center_hz: i64, at: usize| {
             let mut db = vec![-120.0f32; BINS];
             db[at] = -40.0;
-            Frame { db, span_hz: 850_000, center_hz }
+            Frame { db, width_hz: 850_000, center_hz }
         };
         let mut s = Smoother::default();
         for _ in 0..8 {

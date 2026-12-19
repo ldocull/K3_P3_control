@@ -398,6 +398,8 @@ The Elecraft's port and panadapter choice are kept for when you switch back.
   beside the program (or in the folder it is started from); Linux needs `libft4222.so`.
   Only one program at a time can read the scope.
 - **SPAN** sets the radio's span. The levels are not calibrated in dB.
+- For clicks to land, the radio's scope should be on **CENTER**, **SCOPE CTR** (DISPLAY
+  SETTING > SCOPE) on **CAR POINT** and **CW FREQ DISPLAY** on **DIRECT FREQ**.
 - **AVG** averages the scope: 4 (the default) draws a waterfall line for every fourth frame.
 - **TUNE** sends a carrier at 10 W (or less, if the radio is set lower) until it is clicked
   again. It switches the radio to CW and lowers the power, keys only once the radio
