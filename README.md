@@ -447,6 +447,29 @@ the radio, its connection, panadapter, deck and RTL-SDR or sound card settings t
 reconnects. Each rig keeps what you change while it is in use. The window, logger, spots, CW
 messages, rotator and amplifier settings are shared.
 
+### Remote: the radio at another PC
+
+Use the radio in the shack from a laptop elsewhere in the house. Both PCs run this program, in
+the same version: the one at the radio is the **base**, the laptop the **remote**. This is the
+first step: **control, meters, spectrum and decoded CW. No sound yet, and the remote cannot
+transmit:** the base passes on only commands that cannot key the radio.
+
+1. At the base, in **Setup** under **Remote**, type a password and tick **Share this radio**.
+   The line below shows this PC's address. Windows may ask whether to let the program through
+   its firewall: allow private networks.
+2. On the laptop, in **Setup**, set **The radio is** to **at another PC**, and type that address
+   and the password. **Apply & Save**, then **Save as...** to keep it as a rig.
+
+- The remote takes over the base's radio type and panadapter. A P3's picture is not sent.
+- Span, deck, levels and markers are the laptop's own, except an FT-710's span, which is the
+  radio's. Both PCs can tune at any time.
+- CW is decoded at the base (pick its sound input there), and shown at both.
+- The laptop's own Hamlib server works for frequency, mode and split. PTT is refused.
+- **Disconnect remote** at the bottom of the base's window sends the remote away and keeps it out
+  until **Allow remote** is clicked. After a dropped connection the remote tries again by itself.
+- One remote at a time, from private (home network) addresses only. The password is never sent,
+  but what follows it is not encrypted. Do not forward the port (4540) to the internet.
+
 ### 2 m
 
 For a KX3 with the KX3-2M module, a K3 / K3S with the K144XV, or a transverter set up in the
@@ -950,6 +973,7 @@ src/
   main.rs       Main window, Setup window, VFO dialog, panadapter tuning
   comms.rs      Serial CAT thread, rig state, band/mode tables
   yaesu.rs      Yaesu radios: K3 CAT to Yaesu CAT and back
+  remote.rs     The link between two PCs: sharing the radio, and using a shared one
   audio.rs      The radio's received audio, from a sound-card input
   cwdecode.rs   CW decoder working on that audio; cwlisten.rs runs it for the decode line
   ft710.rs      The FT-710's scope over USB (LibFT4222)

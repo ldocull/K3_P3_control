@@ -1,6 +1,7 @@
 //! Serial CAT communications with the K3 / P3 and shared rig state.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serialport::SerialPort;
 use std::{
     io::{Read, Write},
@@ -45,6 +46,8 @@ pub enum CatTarget {
     /// `yaesu`: which Yaesu radio, if one, behind the translator in yaesu.rs
     Serial { port: String, rate: u32, yaesu: Option<crate::yaesu::Model> },
     Hamlib { host: String, port: u16 },
+    /// Another PC running this program has the radio (see remote.rs)
+    Remote { host: String, port: u16, password: String },
 }
 
 impl CatTarget {
@@ -57,6 +60,7 @@ impl CatTarget {
         match self {
             CatTarget::Serial { port, .. } => port.clone(),
             CatTarget::Hamlib { host, port } => format!("Hamlib {}:{}", host, port),
+            CatTarget::Remote { host, .. } => host.clone(),
         }
     }
 }
@@ -277,6 +281,7 @@ fn open_link(target: &CatTarget) -> Option<Box<dyn CatPort>> {
         CatTarget::Hamlib { host, port } => {
             HamlibLink::connect(host, *port).map(|l| Box::new(l) as Box<dyn CatPort>)
         }
+        CatTarget::Remote { .. } => None, // (cat_worker never gets here with one)
     }
 }
 
@@ -337,7 +342,8 @@ fn is_band_change(cmd: &str, fa_hz: i64, fb_hz: i64) -> bool {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RigState {
     pub frequency: i64,
     pub frequency_b: i64,
@@ -363,10 +369,15 @@ pub struct RigState {
     // these stay put so other threads (the rigctl server) can read them.
     pub band_a: Option<u8>,
     pub mode_a: Option<u8>,
+    #[serde(skip)]
     pub band_id: Option<u8>,
+    #[serde(skip)]
     pub mode_id: Option<u8>,
+    #[serde(skip)]
     pub span_val: Option<u32>,
+    #[serde(skip)]
     pub scale_val: Option<f32>,
+    #[serde(skip)]
     pub ref_val: Option<f32>,
     pub connected: bool,
     pub status_msg: String,
@@ -408,7 +419,9 @@ pub struct RigState {
     pub keyer_wpm: Option<u32>,
     // KY; reply: the K3's CW text buffer is full. ky_replies counts the replies, so the
     // keyer can tell a fresh answer from an old one.
+    #[serde(skip)]
     pub ky_full: bool,
+    #[serde(skip)]
     pub ky_replies: u64,
 }
 
@@ -615,10 +628,51 @@ pub fn band_default_hz(band_id: u8) -> i64 {
     }
 }
 
+/// The CAT thread: the radio on this PC, or the link to the PC that has it.
 #[allow(clippy::too_many_arguments)]
-pub fn serial_worker(
-    mut target: CatTarget,
+pub fn cat_worker(
+    target: CatTarget,
     rx: Receiver<SerialCmd>,
+    rig_state: Arc<Mutex<RigState>>,
+    cw_decode_active: Arc<AtomicBool>,
+    meter_poll_active: Arc<AtomicBool>,
+    p3_active: Arc<AtomicBool>,
+    lcd_active: Arc<AtomicBool>,
+    passband_active: Arc<AtomicBool>,
+    kx3_active: Arc<AtomicBool>,
+    link: crate::remote::Link,
+    running: Arc<AtomicBool>,
+) {
+    let mut next = Some(target);
+    while let Some(target) = next {
+        next = if let CatTarget::Remote { host, port, password } = &target {
+            let next = link.run(host, *port, password, &rx, &rig_state, &running);
+            // Nothing of the other radio stays behind
+            let mut st = rig_state.lock().unwrap();
+            *st = RigState { has_2m: st.has_2m, ..RigState::default() };
+            next
+        } else {
+            serial_worker(
+                target,
+                &rx,
+                Arc::clone(&rig_state),
+                Arc::clone(&cw_decode_active),
+                Arc::clone(&meter_poll_active),
+                Arc::clone(&p3_active),
+                Arc::clone(&lcd_active),
+                Arc::clone(&passband_active),
+                Arc::clone(&kx3_active),
+                Arc::clone(&running),
+            )
+        };
+    }
+}
+
+/// Work with the radio until told to end, or to connect to another PC instead (returned).
+#[allow(clippy::too_many_arguments)]
+fn serial_worker(
+    mut target: CatTarget,
+    rx: &Receiver<SerialCmd>,
     rig_state: Arc<Mutex<RigState>>,
     cw_decode_active: Arc<AtomicBool>,
     meter_poll_active: Arc<AtomicBool>,
@@ -631,7 +685,7 @@ pub fn serial_worker(
     // The radio is a KX3: no TM, no R/T flag in BG (TX from TQ), power from PO
     kx3_active: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
-) {
+) -> Option<CatTarget> {
     let re_fa = Regex::new(r"FA0[^;]*;").unwrap();
     let re_fb = Regex::new(r"FB0[^;]*;").unwrap();
     let re_ft = Regex::new(r"FT[01];").unwrap();
@@ -792,6 +846,7 @@ pub fn serial_worker(
                 SerialCmd::Wake => {
                     active_until = Instant::now() + ACTIVE_HOLD;
                 }
+                SerialCmd::Reconnect(new_target @ CatTarget::Remote { .. }) => return Some(new_target),
                 SerialCmd::Reconnect(new_target) => {
                     target = new_target;
                     read_buf.clear();
@@ -1342,6 +1397,7 @@ pub fn serial_worker(
 
         thread::sleep(Duration::from_millis(8));
     }
+    None
 }
 
 #[cfg(test)]

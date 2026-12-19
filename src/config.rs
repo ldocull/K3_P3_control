@@ -43,6 +43,26 @@ pub struct AppConfig {
     // an Elecraft's own decoding is shown then)
     #[serde(default)]
     pub cw_audio_in: String,
+    // The radio is at another PC running this program (the base): where, and its password.
+    // While on, the radio and panadapter kind below follow the base; remote_was holds this
+    // PC's own.
+    #[serde(default)]
+    pub remote_on: bool,
+    #[serde(default)]
+    pub remote_host: String,
+    #[serde(default = "default_remote_port")]
+    pub remote_port: u16,
+    #[serde(default)]
+    pub remote_password: String,
+    #[serde(default)]
+    pub remote_was: Option<RemoteWas>,
+    // This PC's radio is shared with one remote on the home network
+    #[serde(default)]
+    pub share_enabled: bool,
+    #[serde(default = "default_remote_port")]
+    pub share_port: u16,
+    #[serde(default)]
+    pub share_password: String,
     pub window_x: f32,
     pub window_y: f32,
     pub window_width: f32,
@@ -291,6 +311,10 @@ pub fn rtl_default_offset(mode: &str) -> i32 {
     }
 }
 
+fn default_remote_port() -> u16 {
+    crate::remote::DEFAULT_PORT
+}
+
 fn default_rtl_addr() -> String {
     "127.0.0.1:1234".into()
 }
@@ -418,6 +442,14 @@ impl Default for AppConfig {
             two_speakers: None,
             cw_decode_enabled: false,
             cw_audio_in: String::new(),
+            remote_on: false,
+            remote_host: String::new(),
+            remote_port: default_remote_port(),
+            remote_password: String::new(),
+            remote_was: None,
+            share_enabled: false,
+            share_port: default_remote_port(),
+            share_password: String::new(),
             window_x: 100.0,
             window_y: 100.0,
             window_width: 920.0,
@@ -574,6 +606,16 @@ impl Radio {
     }
 }
 
+/// What this PC had set before it became a remote (the base's settings take their place)
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct RemoteWas {
+    radio: Radio,
+    has_2m: bool,
+    p3_present: bool,
+    iq_pan: bool,
+    iq_source: IqSource,
+}
+
 /// A saved rig: a name, and the settings that belong to that radio and its station.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Rig {
@@ -581,7 +623,7 @@ pub struct Rig {
     pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
-/// The settings a rig keeps, with everything that starts "iq_" or "rtl_". The rest (window,
+/// The settings a rig keeps, with everything that starts "iq_", "rtl_" or "remote_". The rest (window,
 /// logger, spots, CW messages, rotator, amplifier, ...) is the same for every rig.
 const RIG_SETTINGS: [&str; 17] = [
     "radio", "comm_port", "comm_rate", "cat_link", "rigctld_host", "rigctld_port", "video_source",
@@ -694,7 +736,7 @@ impl AppConfig {
             return Default::default();
         };
         all.into_iter()
-            .filter(|(k, _)| RIG_SETTINGS.contains(&k.as_str()) || k.starts_with("iq_") || k.starts_with("rtl_"))
+            .filter(|(k, _)| RIG_SETTINGS.contains(&k.as_str()) || ["iq_", "rtl_", "remote_"].iter().any(|p| k.starts_with(p)))
             .collect()
     }
 
@@ -702,6 +744,11 @@ impl AppConfig {
     /// alone until the user says which rig this is.
     pub fn rig_radio_differs(&self) -> bool {
         self.rig.and_then(|i| self.rigs.get(i)).is_some_and(|r| {
+            // (a remote rig is whatever the base has)
+            let remote = r.settings.get("remote_on").and_then(|v| v.as_bool()).unwrap_or(false);
+            if remote || self.remote_on {
+                return remote != self.remote_on;
+            }
             r.settings.get("radio") != serde_json::to_value(self.radio).ok().as_ref()
         })
     }
@@ -826,8 +873,49 @@ impl AppConfig {
         true
     }
 
+    /// The radio is at another PC (true), or here: puts back what this PC had then.
+    pub fn set_remote(&mut self, on: bool) {
+        if on == self.remote_on {
+            return;
+        }
+        self.remote_on = on;
+        if on {
+            self.remote_was = Some(RemoteWas {
+                radio: self.radio,
+                has_2m: self.has_2m,
+                p3_present: self.p3_present,
+                iq_pan: self.iq_pan,
+                iq_source: self.iq_source,
+            });
+            self.p3_present = false;
+        } else if let Some(w) = self.remote_was.take() {
+            (self.radio, self.has_2m) = (w.radio, w.has_2m);
+            (self.p3_present, self.iq_pan, self.iq_source) = (w.p3_present, w.iq_pan, w.iq_source);
+        }
+    }
+
+    /// Show the base's radio and panadapter. Returns whether anything changed.
+    pub fn follow_base(&mut self, b: &crate::remote::BaseInfo) -> bool {
+        use crate::remote::Pan;
+        // (the base puts its I/Q right itself, so it is drawn like an RTL-SDR's: no trims)
+        let want = (b.radio, b.has_2m, b.pan != Pan::None, if b.pan == Pan::Scope { IqSource::Scope } else { IqSource::Rtl });
+        if want == (self.radio, self.has_2m, self.iq_pan, self.iq_source) && !self.p3_present {
+            return false;
+        }
+        (self.radio, self.has_2m, self.iq_pan, self.iq_source) = want;
+        self.p3_present = false;
+        true
+    }
+
     /// Where the CAT worker connects
     pub fn cat_target(&self) -> crate::comms::CatTarget {
+        if self.remote_on {
+            return crate::comms::CatTarget::Remote {
+                host: self.remote_host.trim().to_string(),
+                port: self.remote_port,
+                password: self.remote_password.clone(),
+            };
+        }
         // (The Hamlib link passes K3 commands through, so a Yaesu is always on a COM port)
         let link = if self.radio.is_yaesu() { CatLink::ComPort } else { self.cat_link };
         match link {
@@ -892,13 +980,17 @@ impl AppConfig {
 
     /// The I/Q offset for VFO A's mode (each source keeps its own).
     pub fn iq_offset(&self) -> i32 {
+        self.iq_offset_in(&self.mode)
+    }
+
+    pub fn iq_offset_in(&self, mode: &str) -> i32 {
         if self.iq_source == IqSource::Scope {
             return 0; // it knows its own frequencies
         }
         if self.iq_source == IqSource::Rtl {
-            self.rtl_offsets.get(&self.mode).copied().unwrap_or(rtl_default_offset(&self.mode))
+            self.rtl_offsets.get(mode).copied().unwrap_or(rtl_default_offset(mode))
         } else {
-            self.iq_offsets.get(&self.mode).copied().unwrap_or(self.iq_offset_hz)
+            self.iq_offsets.get(mode).copied().unwrap_or(self.iq_offset_hz)
         }
     }
 

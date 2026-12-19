@@ -24,6 +24,7 @@ mod meters;
 mod logline;
 mod n3fjp;
 mod platform;
+mod remote;
 mod rigctl;
 mod rotator;
 mod spotparse;
@@ -33,7 +34,7 @@ mod video;
 mod widgets;
 mod yaesu;
 
-use comms::{serial_worker, RigState, SerialCmd};
+use comms::{cat_worker, RigState, SerialCmd};
 use config::{AppConfig, CatLink, ClassicMeter, DeckView, IqSource, Radio, VERSION};
 use eframe::egui;
 use meters::MeterBallistics;
@@ -325,6 +326,11 @@ struct ElecraftP3App {
     active_span_label: String,
     // I/Q panadapter (sound card): capture / FFT worker, waterfall, input names for Setup
     iq: iq::IqMonitor,
+    // Two PCs (remote.rs): the link to the base when this is the remote; sharing this PC's
+    // radio when this is the base, and what its remote last wanted read from the radio
+    link: remote::Link,
+    base: remote::Base,
+    base_wants: remote::Wants,
     iq_view: iq::IqView,
     iq_devices: Vec<String>,
     // CW decoded from the radio's audio (see sync_cw_decode)
@@ -495,9 +501,12 @@ impl ElecraftP3App {
         let passband_serial = Arc::clone(&passband_active);
         let kx3_serial = Arc::clone(&kx3_active);
         let init_target = config.cat_target();
+        let iq = iq::IqMonitor::new();
+        let link = remote::Link::new(iq.tap(), cc.egui_ctx.clone());
+        let link_serial = link.clone();
 
         thread::spawn(move || {
-            serial_worker(
+            cat_worker(
                 init_target,
                 serial_rx,
                 rig_clone,
@@ -507,6 +516,7 @@ impl ElecraftP3App {
                 lcd_serial,
                 passband_serial,
                 kx3_serial,
+                link_serial,
                 run_serial,
             );
         });
@@ -563,7 +573,10 @@ impl ElecraftP3App {
             available_cameras,
             span_hz: 50_000,
             active_span_label: "100K".to_string(),
-            iq: iq::IqMonitor::new(),
+            iq,
+            link,
+            base: Default::default(),
+            base_wants: Default::default(),
             iq_view: iq::IqView::new(),
             iq_devices: Vec::new(),
             cw_listener: Default::default(),
@@ -660,10 +673,77 @@ impl ElecraftP3App {
         if app.config.lightning_enabled {
             app.start_lightning();
         }
+        if app.config.share_enabled {
+            app.start_sharing();
+        }
         if app.config.iq_active() {
             app.start_iq();
         }
         app
+    }
+
+    /// Let a remote in (see remote.rs), with the current settings.
+    fn start_sharing(&mut self) {
+        self.base.start(
+            self.config.share_port,
+            &self.config.share_password,
+            Arc::clone(&self.rig_state),
+            self.serial_tx.clone(),
+            self.iq.tap(),
+            self.egui_ctx.clone(),
+        );
+    }
+
+    /// Every frame, with two PCs. The remote takes over what radio the base has and tells it
+    /// what is on this screen; the base says what it has, and reads for the remote too.
+    fn remote_frame(&mut self) {
+        if self.config.remote_on {
+            if self.link.is_connected() && self.link.info().is_some_and(|i| self.config.follow_base(&i)) {
+                self.apply_p3_present();
+            }
+            self.link.set_wants(remote::Wants {
+                meters: self.config.meters_polled(),
+                lcd: self.config.lcd_shown(),
+                passband: self.config.iq_active(),
+                cw_decode: self.config.cw_decode_enabled,
+                half_span: self.span_hz,
+                on_b: self.tune_target == TuneTarget::B,
+            });
+            return;
+        }
+        if !self.base.is_running() {
+            return;
+        }
+        let wants = self.base.wants();
+        if wants != self.base_wants {
+            self.base_wants = wants;
+            self.sync_display_flags();
+        }
+        let (pan_status, pan_ok) = self.iq.status();
+        let scope = self.config.iq_source == IqSource::Scope;
+        let cw = self.cw_listener.status();
+        self.base.set_info(remote::BaseInfo {
+            radio: self.config.radio,
+            has_2m: self.config.has_2m,
+            pan: match (self.config.iq_active(), scope) {
+                (false, _) => remote::Pan::None,
+                (true, true) => remote::Pan::Scope,
+                (true, false) => remote::Pan::Iq,
+            },
+            pan_rate: 0, // (remote.rs knows it)
+            pan_problem: if self.config.iq_active() && !pan_ok { pan_status } else { String::new() },
+            cw_problem: if !self.cw_from_audio() {
+                String::new()
+            } else if self.config.cw_audio_in.is_empty() {
+                "Choose the radio's sound input in Setup at the base (CW decode)".into()
+            } else if !cw.ok {
+                cw.text
+            } else {
+                String::new()
+            },
+            cw_wpm: cw.heard.wpm.map(|w| w.round() as u32),
+            offsets: comms::mode_list().iter().map(|&(name, id)| (id, self.config.iq_offset_in(name))).collect(),
+        });
     }
 
     fn iq_trims(&self) -> iq::Trims {
@@ -682,6 +762,7 @@ impl ElecraftP3App {
     /// (Re)start the I/Q panadapter with the Setup choices, and show its span.
     fn start_iq(&mut self) {
         let source = match self.config.iq_source {
+            _ if self.config.remote_on => iq::Source::Remote,
             IqSource::Sound => iq::Source::Sound {
                 device: self.config.iq_device.clone(),
                 rate: self.config.iq_rate,
@@ -1375,6 +1456,121 @@ impl ElecraftP3App {
             });
     }
 
+    /// Setup's rows for a radio at another PC. Returns whether that was turned on or off.
+    fn remote_setup(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.label("The radio is:");
+        let mut on = self.config.remote_on;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut on, false, "at this PC");
+            ui.radio_value(&mut on, true, "at another PC").on_hover_text(
+                "On your home network, with this program running there and sharing turned on in \
+                 its Setup. Save it as a rig to switch between the two.",
+            );
+        });
+        ui.end_row();
+        let changed = on != self.config.remote_on;
+        if changed {
+            self.cw_stop();
+            self.stop_tune_if_active();
+            self.config.set_remote(on);
+            if on {
+                self.base.stop();
+            } else if self.config.share_enabled {
+                self.start_sharing();
+            }
+            let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
+        }
+        if !self.config.remote_on {
+            return changed;
+        }
+        let mut reconnect = false;
+        ui.label("Its address:");
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.config.remote_host).hint_text("192.168.1.20").desired_width(130.0),
+            );
+            r.clone().on_hover_text("As the Setup window there shows it, or that PC's name");
+            reconnect |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.label("Port:");
+            ui.add(egui::DragValue::new(&mut self.config.remote_port).range(1024..=65535));
+        });
+        ui.end_row();
+        ui.label("Password:");
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.config.remote_password).password(true).desired_width(130.0),
+        );
+        reconnect |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        ui.end_row();
+        if reconnect {
+            self.config.save();
+            let _ = self.serial_tx.send(SerialCmd::Reconnect(self.config.cat_target()));
+        }
+        ui.label("");
+        ui.vertical(|ui| {
+            ui.set_max_width(280.0);
+            let (text, color) = if self.link.is_connected() {
+                let radio = self.link.info().map_or("", |i| i.radio.label());
+                (format!("Connected: {}", radio), egui::Color32::from_rgb(60, 190, 110))
+            } else {
+                (self.rig_state.lock().unwrap().status_msg.clone(), egui::Color32::from_rgb(230, 170, 40))
+            };
+            status_line(ui, color, &text);
+            ui.label(
+                egui::RichText::new(
+                    "Control, meters and spectrum. Sound and transmitting are not there yet: \
+                     nothing here can key the radio.",
+                )
+                .small()
+                .weak(),
+            );
+        });
+        ui.end_row();
+        changed
+    }
+
+    /// Setup: share this PC's radio with a remote.
+    fn share_setup(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Remote: use this radio from another PC (optional)").strong());
+        ui.label(
+            egui::RichText::new(
+                "For a laptop on your home network running this program, with \"at another PC\" \
+                 chosen in its Setup. One at a time; it cannot transmit yet.",
+            )
+            .small()
+            .weak(),
+        );
+        ui.add_space(4.0);
+        let mut on = self.base.is_running();
+        let mut restart = false;
+        ui.horizontal(|ui| {
+            ui.label("Password:");
+            ui.add(egui::TextEdit::singleline(&mut self.config.share_password).password(true).desired_width(120.0))
+                .on_hover_text("Any words you like; the same at both ends. It is kept in the settings file.");
+            ui.label("Port:");
+            ui.add(egui::DragValue::new(&mut self.config.share_port).range(1024..=65535));
+            if on && ui.button("Apply").clicked() {
+                restart = true;
+            }
+        });
+        if ui.checkbox(&mut on, "Share this radio").changed() || restart {
+            if on {
+                self.start_sharing();
+            } else {
+                self.base.stop();
+            }
+            self.config.share_enabled = self.base.is_running();
+            self.config.save();
+        }
+        let (status, ok) = self.base.status();
+        let color = if ok { egui::Color32::from_rgb(60, 190, 110) } else { egui::Color32::from_rgb(230, 70, 70) };
+        if self.base.is_running() {
+            let at = remote::my_address().map_or(String::new(), |ip| format!("   |   this PC is {}", ip));
+            status_line(ui, color, &format!("{}{}", status, at));
+        } else if !status.is_empty() {
+            status_line(ui, color, &status);
+        }
+    }
+
     /// Setup window: radio serial port, video source and the optional Hamlib server.
     fn show_setup_window(&mut self, ctx: &egui::Context) {
         if !self.setup_open {
@@ -1404,6 +1600,10 @@ impl ElecraftP3App {
                             .num_columns(2)
                             .spacing([10.0, 6.0])
                             .show(ui, |ui| {
+                                p3_changed |= self.remote_setup(ui);
+                                if self.config.remote_on {
+                                    return;
+                                }
                                 ui.label("Radio:");
                                 let before = self.config.radio;
                                 let mut radio = before;
@@ -2059,6 +2259,12 @@ impl ElecraftP3App {
                     ui.add_space(8.0);
                     let right = ui.vertical(|ui| {
                         ui.set_max_width(400.0);
+                        if !self.config.remote_on {
+                            self.share_setup(ui);
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.add_space(4.0);
+                        }
                         // ---- Hamlib-compatible network server ----
                         ui.label(egui::RichText::new("Hamlib network server (optional)").strong());
                         ui.label(
@@ -2291,6 +2497,11 @@ impl ElecraftP3App {
         if !self.config.use_rig(i) {
             return;
         }
+        if self.config.remote_on {
+            self.base.stop();
+        } else if self.config.share_enabled && !self.base.is_running() {
+            self.start_sharing();
+        }
         self.rig_name = None;
         self.scope_avg.store(self.config.scope_avg, Ordering::Relaxed);
         self.rig_state.lock().unwrap().has_2m = self.config.has_2m;
@@ -2390,16 +2601,17 @@ impl ElecraftP3App {
     /// Tell the serial worker what the screen now needs polled (meters, LCD annunciators).
     fn sync_display_flags(&self) {
         self.meter_poll_active
-            .store(self.config.meters_polled(), Ordering::Relaxed);
+            .store(self.config.meters_polled() || self.base_wants.meters, Ordering::Relaxed);
         self.kx3_active
             .store(self.config.radio != Radio::K3, Ordering::Relaxed);
-        let lcd_was = self.lcd_active.swap(self.config.lcd_shown(), Ordering::Relaxed);
-        if self.config.lcd_shown() && !lcd_was {
+        let lcd = self.config.lcd_shown() || self.base_wants.lcd;
+        let lcd_was = self.lcd_active.swap(lcd, Ordering::Relaxed);
+        if lcd && !lcd_was {
             self.send_cat(comms::LCD_STATUS_QUERY);
         }
-        let iq = self.config.iq_active();
+        let iq = self.config.iq_active() || self.base_wants.passband;
         let passband_was = self.passband_active.swap(iq, Ordering::Relaxed);
-        if iq && !passband_was && !self.config.lcd_shown() {
+        if iq && !passband_was && !lcd {
             self.send_cat(comms::PASSBAND_QUERY);
         }
     }
@@ -3335,6 +3547,9 @@ impl ElecraftP3App {
     ///   bit 0) off; MIC turns both on. MP sets only the entry's own bits, but MIC BTN's
     ///   own bits include its UP/DN buttons (bit 2), which this leaves off.
     fn set_mic_line_in(&mut self, line_in: bool) {
+        if self.config.remote_on {
+            return self.link.set_note("MIC / LINE is set at the base");
+        }
         self.send_cat(match (self.config.radio, line_in) {
             (Radio::K3, true) => "MN015;MP000;MN053;UP;UP;UP;MN255;",
             (Radio::K3, false) => "MN015;MP000;MN053;DN;DN;DN;MN255;",
@@ -3869,6 +4084,9 @@ impl ElecraftP3App {
 
     /// Speakers: 1 or 2 (CONFIG:SPKRS, stepped to the end of its list through the menu).
     fn set_two_speakers(&mut self, two: bool) {
+        if self.config.remote_on {
+            return self.link.set_note("SPKRS is set at the base");
+        }
         self.send_cat(if two { "MN069;UP;MN255;" } else { "MN069;DN;MN255;" });
         self.config.two_speakers = Some(two);
         self.config.save();
@@ -4075,6 +4293,9 @@ impl ElecraftP3App {
     /// VFO A is in a mode the K3 keys KY text in: CW / CW-REV, or DATA / DATA-REV (the
     /// K3 sends the text as RTTY or PSK31 there).
     fn cw_mode_ok(&self) -> bool {
+        if self.config.remote_on {
+            return false; // (nothing is transmitted from a remote yet)
+        }
         let mode = self.rig_state.lock().unwrap().mode_a;
         // (a Yaesu's keyer memories are CW only)
         matches!(mode, Some(3) | Some(7)) || (!self.config.radio.is_yaesu() && matches!(mode, Some(6) | Some(9)))
@@ -4165,7 +4386,13 @@ impl ElecraftP3App {
     /// on: leaving CW turns it off (the K3's: TT0;, no more TB; polls) and clears the line;
     /// coming back turns it on again if it was on before.
     fn sync_cw_decode(&mut self, ctx: &egui::Context) {
-        let on = self.config.cw_decode_enabled && self.cw_decode_mode();
+        if self.config.remote_on {
+            // The base decodes, and its text comes with the radio's state
+            self.cw_listener.set(None, &self.rig_state, ctx);
+            self.cw_decode_active.store(false, Ordering::SeqCst);
+            return;
+        }
+        let on = (self.config.cw_decode_enabled || self.base_wants.cw_decode) && self.cw_decode_mode();
         let ours = self.cw_from_audio();
         let input = Some(self.config.cw_audio_in.as_str()).filter(|_| on && ours);
         self.cw_listener.set(input, &self.rig_state, ctx);
@@ -4262,6 +4489,10 @@ impl ElecraftP3App {
         };
         if m.text.trim().is_empty() {
             self.cw_set_note(&format!("F{} has no message (CW messages…)", n));
+            return;
+        }
+        if self.config.remote_on {
+            self.link.set_note("CW cannot be sent from the remote yet");
             return;
         }
         if !self.cw_mode_ok() {
@@ -4379,7 +4610,7 @@ impl ElecraftP3App {
         for n in pressed {
             self.fire_cw_macro(n);
         }
-        if f12 {
+        if f12 && !self.config.remote_on {
             self.cw_type_open = !self.cw_type_open;
         }
         // Esc stops CW first; with no CW going it clears N3FJP's entry (when turned on)
@@ -5273,6 +5504,8 @@ impl eframe::App for ElecraftP3App {
             }
         }
 
+        self.remote_frame();
+
         // 2. Sync polled rig state into UI controls
         let mut read_filter = false;
         let mut read_filter_b = false;
@@ -5595,6 +5828,8 @@ impl eframe::App for ElecraftP3App {
                                 if self.tune_on {
                                     self.send_cat("RX;");
                                     self.tune_on = false;
+                                } else if self.config.remote_on {
+                                    self.link.set_note("TUNE is not available from the remote yet");
                                 } else {
                                     self.send_cat(&format!("SWH{};", sw.tune));
                                     self.tune_on = true;
@@ -6030,14 +6265,21 @@ impl eframe::App for ElecraftP3App {
                         self.sync_cw_decode(ui.ctx());
                         self.config.save();
                     }
-                    let ours = self.cw_from_audio();
+                    let remote = self.config.remote_on;
+                    let ours = self.cw_from_audio() || remote;
                     let listener = self.cw_listener.status();
+                    let base = self.link.info().filter(|_| remote).unwrap_or_default();
                     if ours {
                         // The speed heard
-                        let (wpm, tip) = match listener.heard.wpm {
+                        let wpm = if remote { base.cw_wpm.map(|w| w as f32) } else { listener.heard.wpm };
+                        let (wpm, tip) = match wpm {
                             Some(w) => (
                                 format!("{:>2.0} WPM", w),
-                                format!("The sender's speed; the tone is at {:.0} Hz", listener.heard.tone_hz),
+                                if remote {
+                                    "The sender's speed".to_string()
+                                } else {
+                                    format!("The sender's speed; the tone is at {:.0} Hz", listener.heard.tone_hz)
+                                },
                             ),
                             None => ("-- WPM".to_string(), "The sender's speed, when CW is heard".to_string()),
                         };
@@ -6070,9 +6312,11 @@ impl eframe::App for ElecraftP3App {
                     let max_chars = (ticker_width / (7.5 * CW_DECODE_SCALE)).max(12.0) as usize;
                     let display_cw = if !self.config.cw_decode_enabled && cw_text.is_empty() {
                         "CW decode OFF".to_string()
-                    } else if ours && self.config.cw_audio_in.is_empty() {
+                    } else if remote && self.config.cw_decode_enabled && !base.cw_problem.is_empty() {
+                        format!("⚠ {}", base.cw_problem)
+                    } else if ours && !remote && self.config.cw_audio_in.is_empty() {
                         "Choose the radio's sound input in Setup (CW decode)".to_string()
-                    } else if ours && self.config.cw_decode_enabled && !listener.ok && !listener.text.is_empty() {
+                    } else if ours && !remote && self.config.cw_decode_enabled && !listener.ok && !listener.text.is_empty() {
                         format!("⚠ {}", listener.text)
                     } else if ours && cw_text.is_empty() {
                         "Listening for CW...".to_string()
@@ -6115,6 +6359,9 @@ impl eframe::App for ElecraftP3App {
                         if let Ok(mut st) = self.rig_state.lock() {
                             st.cw_text.clear();
                         }
+                        if remote {
+                            self.link.clear_cw();
+                        }
                     }
                 });
             }
@@ -6130,14 +6377,42 @@ impl eframe::App for ElecraftP3App {
                 {
                     self.setup_open = !self.setup_open;
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "COM {} @ {}",
-                        self.config.comm_port, self.config.comm_rate
-                    ))
-                    .small()
-                    .weak(),
-                );
+                let place = if self.config.remote_on {
+                    format!("Remote of {}", self.config.remote_host.trim())
+                } else {
+                    format!("COM {} @ {}", self.config.comm_port, self.config.comm_rate)
+                };
+                ui.label(egui::RichText::new(place).small().weak());
+                if let Some(note) = self.link.note().filter(|_| self.config.remote_on) {
+                    ui.label(egui::RichText::new(note).small().color(egui::Color32::from_rgb(230, 170, 40)));
+                }
+                if self.base.is_running() {
+                    ui.separator();
+                    if let Some(peer) = self.base.peer() {
+                        ui.label(
+                            egui::RichText::new(format!("Remote: {}", peer))
+                                .small()
+                                .color(egui::Color32::from_rgb(60, 190, 110)),
+                        );
+                        if ui
+                            .small_button("Disconnect remote")
+                            .on_hover_text("Send it away and keep it out until allowed again")
+                            .clicked()
+                        {
+                            self.base.hold(true);
+                        }
+                    } else if self.base.held() {
+                        if ui
+                            .small_button("Allow remote")
+                            .on_hover_text("The remote was disconnected here: let it in again")
+                            .clicked()
+                        {
+                            self.base.hold(false);
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("Shared, no remote").small().weak());
+                    }
+                }
                 if self.rigctl.is_running() {
                     ui.separator();
                     ui.label(
@@ -6228,7 +6503,11 @@ impl eframe::App for ElecraftP3App {
                 ui.separator();
 
                 // Row 2: Span Controls
-                let iq_rate = self.iq.spectrum().map(|s| s.rate as i64);
+                let iq_rate = if self.config.remote_on {
+                    self.link.info().map(|i| i.pan_rate as i64).filter(|&r| r > 0)
+                } else {
+                    self.iq.spectrum().map(|s| s.rate as i64)
+                };
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("SPAN:").strong());
                     let scope = self.config.iq_active() && self.config.iq_source == IqSource::Scope;
@@ -6242,9 +6521,13 @@ impl eframe::App for ElecraftP3App {
                                 self.send_cat(&format!("~SS05{}0000;", n));
                             }
                         }
-                        ui.separator();
-                        ui.label(egui::RichText::new("AVG:").strong());
-                        for n in [1u32, 2, 4, 8, 16, 32] {
+                        // (the base averages)
+                        let avg: &[u32] = if self.config.remote_on { &[] } else { &[1, 2, 4, 8, 16, 32] };
+                        if !avg.is_empty() {
+                            ui.separator();
+                            ui.label(egui::RichText::new("AVG:").strong());
+                        }
+                        for &n in avg {
                             if ui
                                 .selectable_label(self.config.scope_avg == n, format!(" {} ", n))
                                 .on_hover_text(
@@ -6283,7 +6566,7 @@ impl eframe::App for ElecraftP3App {
                             }
                         }
                     }
-                    if self.config.iq_active() && !scope {
+                    if self.config.iq_active() && !scope && !self.config.remote_on {
                         ui.separator();
                         if ui
                             .checkbox(self.config.iq_swap_mut(), "Swap I/Q")
@@ -6885,6 +7168,8 @@ impl eframe::App for ElecraftP3App {
             .unwrap_or((None, None));
         // Above 6 m the HF antenna switch and tuner are left as they were: no band, no
         // frequency
+        // At a remote these belong to the base
+        let (k3_band, vfo_a) = if self.config.remote_on { (None, None) } else { (k3_band, vfo_a) };
         let above_6m = vfo_a.is_some_and(|hz| hz > comms::TOP_OF_6M_HZ);
         let (hf_band, hf_hz) = if above_6m { (None, None) } else { (k3_band, vfo_a) };
         self.station.follow_band(hf_band, hf_hz);
@@ -6894,7 +7179,7 @@ impl eframe::App for ElecraftP3App {
         // Above 6 m the amp is never keyed (see rig_feed).
         let (tx_hz, is_tx) = self.rig_state.lock().map_or((None, false), |st| {
             let tx_hz = if st.tx_vfo_b { st.frequency_b } else { st.frequency };
-            (Some(tx_hz), st.connected && st.is_tx)
+            (Some(tx_hz), st.connected && st.is_tx && !self.config.remote_on)
         });
         self.amp.feed(vfo_a, tx_hz, is_tx);
         // Keep CAT polling fast while the KAT500 tunes, so TX / power / SWR show at once.
@@ -6929,6 +7214,7 @@ impl eframe::App for ElecraftP3App {
         self.cluster.stop();
         self.pota.stop();
         self.lightning.stop();
+        self.base.stop();
         self.iq.stop();
         self.running.store(false, Ordering::SeqCst);
         self.config.save();
